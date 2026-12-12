@@ -94,7 +94,51 @@ static inline UIColor *SFPBlendColorTowardWhite(uint32_t hex, CGFloat amount, CG
     return [UIColor colorWithRed:r green:g blue:b alpha:alpha];
 }
 
+// ----------------------------------------------------------------------------
+// Render-cost helpers
+//
+// The tweak's UI sits on top of the game's live EAGL view, so every extra
+// Core Animation offscreen pass costs GPU time the game needs. Two patterns
+// force one on every composite and are avoided here:
+//   * `cornerRadius` + `masksToBounds`/`clipsToBounds` on a layer with content
+//     (e.g. a UIButton's background image view) -> offscreen mask pass.
+//   * `shadowOpacity` without `shadowPath` -> offscreen pass to derive the
+//     shadow shape from the layer's alpha.
+// Buttons therefore get pre-rendered, cached, resizable rounded images (fill +
+// 1pt border baked in), and shadows always get an explicit `shadowPath`.
+// All helpers are main-thread only (UIKit).
+// ----------------------------------------------------------------------------
+
+static inline NSMutableDictionary *SFPMaterialImageCache(void) {
+    static NSMutableDictionary *cache = nil;
+    if (!cache) {
+        cache = [[NSMutableDictionary alloc] init];
+    }
+    if (cache.count > 256) {
+        // Bounded: roles x radii x states is ~60 entries; only runaway callers hit this.
+        [cache removeAllObjects];
+    }
+    return cache;
+}
+
+static inline NSString *SFPMaterialColorKey(UIColor *color) {
+    CGFloat r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
+    if (!color) return @"nil";
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat w = 0.0f;
+        if ([color getWhite:&w alpha:&a]) {
+            r = g = b = w;
+        }
+    }
+    return [NSString stringWithFormat:@"%.3f,%.3f,%.3f,%.3f", (double)r, (double)g, (double)b, (double)a];
+}
+
 static inline UIImage *SFPMaterialImageWithColor(UIColor *color) {
+    NSString *key = [@"solid|" stringByAppendingString:SFPMaterialColorKey(color)];
+    NSMutableDictionary *cache = SFPMaterialImageCache();
+    UIImage *hit = [cache objectForKey:key];
+    if (hit) return hit;
+
     CGRect rect = CGRectMake(0.0f, 0.0f, 1.0f, 1.0f);
     UIGraphicsBeginImageContextWithOptions(rect.size, NO, 0.0f);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -104,7 +148,51 @@ static inline UIImage *SFPMaterialImageWithColor(UIColor *color) {
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
+    if (img) [cache setObject:img forKey:key];
     return img;
+}
+
+// Resizable rounded-rect image (fill + optional 1pt inner border), cached by
+// colours/radius. Cap insets equal the radius, so it stretches to any size
+// >= 2*radius+1 without distorting the corners.
+static inline UIImage *SFPMaterialRoundedImage(UIColor *fill, UIColor *stroke, CGFloat radius) {
+    if (radius < 0.0f) radius = 0.0f;
+    radius = (CGFloat)ceil((double)radius);
+    BOOL hasStroke = (stroke != nil);
+    NSString *key = [NSString stringWithFormat:@"round|%@|%@|%.0f",
+                     SFPMaterialColorKey(fill), hasStroke ? SFPMaterialColorKey(stroke) : @"-", (double)radius];
+    NSMutableDictionary *cache = SFPMaterialImageCache();
+    UIImage *hit = [cache objectForKey:key];
+    if (hit) return hit;
+
+    CGFloat side = radius * 2.0f + 1.0f;
+    CGRect rect = CGRectMake(0.0f, 0.0f, side, side);
+    UIGraphicsBeginImageContextWithOptions(rect.size, NO, 0.0f);
+    if (fill) {
+        [fill setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius] fill];
+    }
+    if (hasStroke) {
+        // Matches CALayer.borderWidth = 1: a 1pt line fully inside the bounds.
+        CGRect inner = CGRectInset(rect, 0.5f, 0.5f);
+        UIBezierPath *edge = [UIBezierPath bezierPathWithRoundedRect:inner cornerRadius:MAX(0.0f, radius - 0.5f)];
+        edge.lineWidth = 1.0f;
+        [stroke setStroke];
+        [edge stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    img = [img resizableImageWithCapInsets:UIEdgeInsetsMake(radius, radius, radius, radius)
+                              resizingMode:UIImageResizingModeStretch];
+    if (img) [cache setObject:img forKey:key];
+    return img;
+}
+
+// Keeps a shadow's explicit path in sync with the view's current bounds.
+// Call again whenever the view's *size* changes (moving it needs nothing).
+static inline void SFPMaterialSyncShadowPath(UIView *v, CGFloat cornerRadius) {
+    if (!v) return;
+    v.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:v.bounds cornerRadius:cornerRadius].CGPath;
 }
 
 static inline void SFPMaterialStyleButton(UIButton *b, SFPMaterialRole role, CGFloat cornerRadius) {
@@ -181,13 +269,23 @@ static inline void SFPMaterialStyleButton(UIButton *b, SFPMaterialRole role, CGF
         ? SFPColorFromHex(SFP_M3_CONTAINER_HIGH_HEX, 0.55f)
         : SFPBlendColorTowardWhite(bgHex, pressLift, 1.0f);
 
+    // Rounded fill + border are baked into cached stretchable images instead of
+    // layer cornerRadius/border + clipsToBounds, which forced an offscreen mask
+    // pass per button per frame. Clamp like Core Animation does for short buttons.
+    CGFloat radius = cornerRadius;
+    CGSize bs = b.bounds.size;
+    if (bs.width > 0.0f && bs.height > 0.0f) {
+        radius = MIN(radius, MIN(bs.width, bs.height) * 0.5f - 0.5f);
+    }
+    UIColor *stroke = (bdAlpha > 0.01f) ? SFPColorFromHex(bdHex, bdAlpha) : nil;
+
     b.backgroundColor = [UIColor clearColor];
-    b.clipsToBounds = YES;
-    b.layer.cornerRadius = cornerRadius;
-    b.layer.borderWidth = (bdAlpha > 0.01f) ? 1.0f : 0.0f;
-    b.layer.borderColor = SFPColorFromHex(bdHex, bdAlpha).CGColor;
-    [b setBackgroundImage:SFPMaterialImageWithColor(normalBg) forState:UIControlStateNormal];
-    [b setBackgroundImage:SFPMaterialImageWithColor(highBg) forState:UIControlStateHighlighted];
+    b.clipsToBounds = NO;
+    b.layer.cornerRadius = 0.0f;
+    b.layer.borderWidth = 0.0f;
+    b.adjustsImageWhenHighlighted = NO;
+    [b setBackgroundImage:SFPMaterialRoundedImage(normalBg, stroke, radius) forState:UIControlStateNormal];
+    [b setBackgroundImage:SFPMaterialRoundedImage(highBg, stroke, radius) forState:UIControlStateHighlighted];
     [b setTitleColor:SFPColorFromHex(fgHex, 1.0f) forState:UIControlStateNormal];
     [b setTitleColor:SFPColorFromHex(fgHex, 0.72f) forState:UIControlStateHighlighted];
 }
@@ -223,12 +321,16 @@ static inline UIView *SFPMaterialMakeCard(CGRect frame, uint32_t bgHex, CGFloat 
     return [card autorelease];
 }
 
-static inline void SFPMaterialApplyShadow(UIView *v, CGFloat radius, float opacity) {
+// `blurRadius` is the shadow softness; `cornerRadius` is the shape of the view
+// casting it (the card inside a clear shadow host). The explicit path avoids an
+// offscreen pass; call SFPMaterialSyncShadowPath again if `v` is resized.
+static inline void SFPMaterialApplyShadow(UIView *v, CGFloat blurRadius, float opacity, CGFloat cornerRadius) {
     if (!v) return;
     v.layer.shadowColor = [UIColor blackColor].CGColor;
     v.layer.shadowOffset = CGSizeMake(0.0f, 10.0f);
-    v.layer.shadowRadius = radius;
+    v.layer.shadowRadius = blurRadius;
     v.layer.shadowOpacity = opacity;
+    SFPMaterialSyncShadowPath(v, cornerRadius);
 }
 
 static inline UIVisualEffectView *SFPMaterialAddFrostedBackdrop(UIView *rootView, id dismissTarget, SEL dismissSel) {

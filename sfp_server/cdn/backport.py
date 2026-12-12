@@ -293,6 +293,49 @@ class SbinDoc:
         ]
 
 
+def _struct_stride(doc: SbinDoc, struct_idx: int) -> tuple[int, int]:
+    """Return `(max_end, stride)` for an inline struct array element of `structs[struct_idx]`.
+
+    `stride` is the 4-byte aligned element size; `max_end` is the last byte actually
+    covered by a field (the final element in DATA may omit trailing alignment padding).
+    """
+    flds = doc.structs[struct_idx][1]
+    if not flds:
+        return 0, 0
+    max_end = max(fo + _OT1_FIELD_SIZES.get(ft, 4) for _fn, ft, fo, _fe in flds)
+    return max_end, (max_end + 3) & ~3
+
+
+def _collect_inline_struct_field(doc: SbinDoc, struct_name: str, field: str) -> set[str]:
+    """Collect every value of `struct_name.field` across all inline struct arrays in `doc`."""
+    out: set[str] = set()
+    si = doc.struct_idx_by_name.get(struct_name)
+    if si is None or field not in {fn for fn, _ft, _fo, _fe in doc.structs[si][1]}:
+        return out
+    max_end, stride = _struct_stride(doc, si)
+    if stride == 0:
+        return out
+    for oid in range(len(doc.ohdr)):
+        off, ot, nxt = doc.obj_bounds(oid)
+        if ot != 2 or off + 8 > nxt:
+            continue
+        et, cnt = struct.unpack_from("<II", doc.data, off)
+        if (et & 0xFFFF) != 0x0010 or (et >> 16) != si:
+            continue
+        for i in range(cnt):
+            base = off + 8 + i * stride
+            if base + max_end > nxt:
+                break
+            out.add(str(doc.read_fields_at(si, base).get(field, "")))
+    return out
+
+
+# InterestPoint fields written by `merge_objects_v3` (v5.26.1 layout, 24-byte stride).
+_IP_REQUIRED_FIELDS = frozenset(
+    {"x", "y", "floor", "facing", "posture_direction", "type", "actor", "extra"}
+)
+
+
 def remap_enum_bitmask(
     mask: int,
     src_names: list[str],
@@ -526,8 +569,14 @@ def merge_objects_v3(
 
     obj_type_si = doc.struct_idx_by_name["ObjectType"]
     thumb_si = doc.struct_idx_by_name["Thumbnail"]
+    ip_si = doc.struct_idx_by_name.get("InterestPoint")
     obj_flds = {fn: (ft, fo) for fn, ft, fo, _fe in doc.structs[obj_type_si][1]}
     thumb_flds = {fn: (ft, fo) for fn, ft, fo, _fe in doc.structs[thumb_si][1]}
+    ip_flds = (
+        {fn: (ft, fo) for fn, ft, fo, _fe in doc.structs[ip_si][1]}
+        if ip_si is not None
+        else {}
+    )
 
     old_arr_oid, root_voff = doc.find_root_array_oid("object_types")
     existing_oids = doc.read_obj_ref_array_oids(old_arr_oid)
@@ -590,6 +639,26 @@ def merge_objects_v3(
             extra_tbl_bytes = struct.pack("<HH HHHHI", 1, 16, k_tex_ov, 0x000F, 12, 0, ov_arr_oid)
             extra_oid = builder.append_object(1, extra_tbl_bytes)
 
+        # 2b. Optional InterestPoint inline struct array (ot == 2, 24-byte stride in v5.26.1)
+        ip_oid = 0xFFFFFFFF
+        ip_list = obj.get("interest_points") or []
+        if ip_list and ip_si is not None and _IP_REQUIRED_FIELDS <= ip_flds.keys():
+            _ip_end, ip_stride = _struct_stride(doc, ip_si)
+            ip_elems = bytearray()
+            for ip in ip_list:
+                row = bytearray(ip_stride)
+                row[ip_flds["x"][1]] = int(ip.get("x", 0)) & 0xFF
+                row[ip_flds["y"][1]] = int(ip.get("y", 0)) & 0xFF
+                row[ip_flds["floor"][1]] = int(ip.get("floor", 0)) & 0xFF
+                struct.pack_into("<H", row, ip_flds["facing"][1], int(ip.get("facing", 0)) & 0xFFFF)
+                struct.pack_into("<I", row, ip_flds["posture_direction"][1], int(ip.get("posture_direction", 0)) & 0xFFFFFFFF)
+                struct.pack_into("<H", row, ip_flds["type"][1], builder.intern(str(ip.get("type", ""))))
+                struct.pack_into("<I", row, ip_flds["actor"][1], int(ip.get("actor", 0)) & 0xFFFFFFFF)
+                struct.pack_into("<I", row, ip_flds["extra"][1], 0xFFFFFFFF)
+                ip_elems.extend(row)
+            ip_arr_bytes = struct.pack("<II", (ip_si << 16) | 0x0010, len(ip_list)) + bytes(ip_elems)
+            ip_oid = builder.append_object(2, ip_arr_bytes)
+
         # 3. ObjectType struct (ot == 0, 2B struct_idx + 104B body = 106 bytes)
         body = bytearray(104)
         for fn in (
@@ -637,7 +706,7 @@ def merge_objects_v3(
             )
 
         for ref_fn, ref_val in (
-            ("interest_points", 0xFFFFFFFF),
+            ("interest_points", ip_oid),
             ("interest_point_groups", 0xFFFFFFFF),
             ("actions", 0xFFFFFFFF),
             ("extra", extra_oid),
@@ -1290,6 +1359,113 @@ def _read_v119_texture_overrides(
     return ov_list
 
 
+def _read_v119_interest_points(
+    doc: SbinDoc,
+    ip_oid: int,
+    pd3_map: dict[str, int],
+    af3_map: dict[str, int],
+    valid_ip_types: set[str],
+) -> list[dict[str, Any]]:
+    """Decode a v119 inline `InterestPoint` struct array into v5.26.1-compatible dicts."""
+    if ip_oid == 0xFFFFFFFF or ip_oid >= len(doc.ohdr):
+        return []
+    off, ot, nxt = doc.obj_bounds(ip_oid)
+    if ot != 2 or off + 8 > nxt:
+        return []
+    et, cnt = struct.unpack_from("<II", doc.data, off)
+    if (et & 0xFFFF) != 0x0010 or cnt == 0:
+        return []
+    si = et >> 16
+    if si >= len(doc.structs) or doc.structs[si][0] != "InterestPoint":
+        return []
+    # 28-byte stride in v119, 24 bytes in v5.26.1.
+    max_end, stride = _struct_stride(doc, si)
+    if stride == 0:
+        return []
+    pd_names = doc.enums.get("PostureDirection", [])
+    af_names = doc.enums.get("ActorFlag", [])
+    out: list[dict[str, Any]] = []
+    for i in range(cnt):
+        base = off + 8 + i * stride
+        if base + max_end > nxt:
+            break
+        rec = doc.read_fields_at(si, base)
+        raw_type = str(rec.get("type", ""))
+        if raw_type not in valid_ip_types:
+            # Unknown v119-only IP type: drop it rather than emit an untyped IP that
+            # v5.26.1 could pick via `random_interest_points`.
+            continue
+        raw_pd = int(rec.get("posture_direction", 0))
+        if 0 <= raw_pd < len(pd_names) and pd_names[raw_pd] in pd3_map:
+            dst_pd = pd3_map[pd_names[raw_pd]]
+        else:
+            # Never reuse the raw index: it may name an unrelated v5.26.1 posture.
+            dst_pd = 0
+        raw_actor = int(rec.get("actor", 0))
+        dst_actor = remap_enum_bitmask(raw_actor, af_names, af3_map) if raw_actor and af_names else 0
+        out.append(
+            {
+                "x": int(rec.get("x", 0)) & 0xFF,
+                "y": int(rec.get("y", 0)) & 0xFF,
+                "floor": int(rec.get("floor", 0)) & 0xFF,
+                "facing": int(rec.get("facing", 0)) & 0xFFFF,
+                "posture_direction": dst_pd,
+                "type": raw_type,
+                "actor": dst_actor,
+            }
+        )
+    return out
+
+
+def _chain_footprint_byte(chain: list[tuple[dict[str, Any], SbinDoc]], fn: str) -> int:
+    """Return the first concrete footprint byte (1..254) along a v119 chain, or 255 to inherit.
+
+    255 is v5.26.1's own "inherit from supertype" sentinel: 3,066 of the IPA's objects.sb
+    ObjectTypes store 255/255 and resolve their footprint via their supertype.
+    """
+    for node, _ndoc in chain:
+        v = int(node.get(fn, 255)) & 0xFF
+        if v not in (0, 255):
+            return v
+    return 255
+
+
+def _select_chain_interest_points(
+    chain: list[tuple[dict[str, Any], SbinDoc]],
+    *,
+    ipa_anc: str,
+    ipa_action_ids: set[str],
+    pd3_map: dict[str, int],
+    af3_map: dict[str, int],
+    valid_ip_types: set[str],
+) -> list[dict[str, Any]]:
+    """Return the nearest v119 InterestPoint array along `chain`, or `[]` to inherit from IPA.
+
+    Keeps Sims interacting at the right tile & facing (toddler pools, benches, sofas, beds).
+    Guard: if an OBJECT_ABSTRACT_TOWEL descendant declares v119-only actions (e.g.
+    ACTION_WATER_PLAY_*), its IPs serve those actions, so inherit OBJECT_ABSTRACT_TOWEL's
+    sunbathing IPs (which include OBJECT_EVENT_EXIT) instead.
+    """
+    if ipa_anc == "OBJECT_ABSTRACT_TOWEL":
+        for node, ndoc in chain:
+            aoid = node.get("actions", 0xFFFFFFFF)
+            if aoid != 0xFFFFFFFF:
+                node_acts = ndoc.read_string_index_array(aoid)
+                if node_acts and any(a not in ipa_action_ids for a in node_acts):
+                    return []
+    for node, ndoc in chain:
+        ips = _read_v119_interest_points(
+            ndoc,
+            int(node.get("interest_points", 0xFFFFFFFF)),
+            pd3_map,
+            af3_map,
+            valid_ip_types,
+        )
+        if ips:
+            return ips
+    return []
+
+
 def select_compatible_v119_objects(
     *,
     ipa_objects_v3: bytes,
@@ -1329,8 +1505,8 @@ def select_compatible_v119_objects(
             o4_nodes.setdefault(tid, (rec, o4b_doc))
 
     oe4_map = {r["objectid"]: r for r in oe4_doc.read_inline_array("objects_economy")}
-    ipa_action_ids = set(a3_doc.strs)
-    _ = ipa_action_ids
+    ipa_action_ids = _collect_inline_struct_field(a3_doc, "Action", "actionid")
+    ipa_action_ids.discard("")
 
     v119_models = _index_files_ci(v119_cache_root / "published" / "models")
     v119_tex = _index_files_ci(v119_cache_root / "published.texture_astc" / "textures")
@@ -1347,7 +1523,12 @@ def select_compatible_v119_objects(
     fp3_map = o3_doc.enum_name_to_idx["FootprintFlags"]
     of3_map = o3_doc.enum_name_to_idx["ObjectFlags"]
     bf3_map = o3_doc.enum_name_to_idx["BuildFlags"]
+    pd3_map = o3_doc.enum_name_to_idx.get("PostureDirection", {})
+    af3_map = o3_doc.enum_name_to_idx.get("ActorFlag", {})
     disabled_bit3 = bc3_map.get("Disabled", 0)
+
+    # Collect all InterestPoint.type strings actually recognized by v5.26.1
+    valid_ip_types = _collect_inline_struct_field(o3_doc, "InterestPoint", "type")
 
     def resolve_tex_dep(tex_m3g_name: str, out_tex: dict[str, Path]) -> bool:
         low = tex_m3g_name.lower()
@@ -1419,12 +1600,14 @@ def select_compatible_v119_objects(
         if unsafe:
             continue
 
-        def _first_nonzero_int(fn: str, default: int = 0) -> int:
-            for node, _ndoc in chain:
-                v = int(node.get(fn, 0))
-                if v:
-                    return v
-            return default
+        chain_ips = _select_chain_interest_points(
+            chain,
+            ipa_anc=ipa_anc,
+            ipa_action_ids=ipa_action_ids,
+            pd3_map=pd3_map,
+            af3_map=af3_map,
+            valid_ip_types=valid_ip_types,
+        )
 
         def _first_str(fn: str) -> str:
             for node, _ndoc in chain:
@@ -1557,9 +1740,11 @@ def select_compatible_v119_objects(
             "buy_category_ext": buy_cat_ext,
             "sell_category": sell_cat,
             "sell_category_ext": sell_cat_ext,
-            "occupied_count": _first_nonzero_int("occupied_count", 1),
-            "footprint_width": _first_nonzero_int("footprint_width", 1),
-            "footprint_height": _first_nonzero_int("footprint_height", 1),
+            # Not inherited in v5.26.1 (children of multi-seat parents mostly store 1, and 0
+            # marks non-occupiable decor), so take the leaf's own value verbatim.
+            "occupied_count": int(rec.get("occupied_count", 1)),
+            "footprint_width": _chain_footprint_byte(chain, "footprint_width"),
+            "footprint_height": _chain_footprint_byte(chain, "footprint_height"),
             "footprint_flags": fp_flags,
             "mesh": mesh,
             "locator": _first_str("locator"),
@@ -1572,6 +1757,7 @@ def select_compatible_v119_objects(
             "cas_mesh_group": str(rec.get("cas_mesh_group", "")),
             "thumbnail": thumb_dict,
             "texture_overrides": chain_tex_ovs,
+            "interest_points": chain_ips,
         }
         econ_out = {
             "objectid": tid,

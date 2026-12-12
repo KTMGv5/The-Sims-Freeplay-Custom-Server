@@ -946,6 +946,52 @@ static void SFPInstallCrashHandlers(void) {
 // ============================================================================
 typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
+// ----------------------------------------------------------------------------
+// HUD pill rendering
+// The pill floats over the game's EAGL view for the whole session, so it must
+// composite in a single pass: its rounded gradient is a pre-rendered image at the
+// pill's exact size (no masksToBounds), and its shadow uses an explicit path.
+// ----------------------------------------------------------------------------
+#define SFP_HUD_PILL_RADIUS 17.0f
+
+static UIImage *SFPHUDPillBackgroundImage(CGSize size) {
+    static NSMutableDictionary *cache = nil;
+    if (size.width < 1.0f || size.height < 1.0f) return nil;
+    if (!cache) cache = [[NSMutableDictionary alloc] init];
+    NSString *key = [NSString stringWithFormat:@"%.0fx%.0f", (double)size.width, (double)size.height];
+    UIImage *hit = [cache objectForKey:key];
+    if (hit) return hit;
+
+    CGRect rect = CGRectMake(0.0f, 0.0f, size.width, size.height);
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    UIBezierPath *shape = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:MIN(SFP_HUD_PILL_RADIUS, size.height * 0.5f)];
+    [shape addClip];
+    // Same stack as before: solid top colour @0.94 under a diagonal gradient @0.95.
+    [SFPColorFromHex(SFP_M3_PILL_TOP_HEX, 0.94f) setFill];
+    UIRectFill(rect);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGColorRef top = SFPColorFromHex(SFP_M3_PILL_TOP_HEX, 0.95f).CGColor;
+    CGColorRef bot = SFPColorFromHex(SFP_M3_PILL_BOT_HEX, 0.95f).CGColor;
+    CFArrayRef colors = (CFArrayRef)[NSArray arrayWithObjects:(id)top, (id)bot, nil];
+    CGGradientRef grad = CGGradientCreateWithColors(cs, colors, NULL);
+    if (ctx && grad) {
+        CGContextDrawLinearGradient(ctx, grad, CGPointMake(0.0f, 0.0f), CGPointMake(size.width, size.height), 0);
+    }
+    if (grad) CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (img) [cache setObject:img forKey:key];
+    return img;
+}
+
+static void SFPHUDPillApplyBackground(UIButton *pill) {
+    if (!pill) return;
+    [pill setBackgroundImage:SFPHUDPillBackgroundImage(pill.bounds.size) forState:UIControlStateNormal];
+    SFPMaterialSyncShadowPath(pill, SFP_HUD_PILL_RADIUS);
+}
+
 @interface SFPPrivateManager : NSObject {
     NSString *_serverURL;
     NSString *_authToken;
@@ -969,7 +1015,6 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
     SFPHUDOverlayView *_hudOverlay;
     UIButton *_hudPill;
-    CAGradientLayer *_hudPillGradient;
     UIView *_hudDotHalo;
     UIView *_hudStatusDot;
     UIView *_snackbarView;
@@ -1217,7 +1262,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
     _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, cardH)];
     _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 20.0f, 0.52f);
+    SFPMaterialApplyShadow(_shadowHost, 20.0f, 0.52f, SFP_M3_RADIUS_SHEET);
     [_scrollView addSubview:_shadowHost];
 
     _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, cardH), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
@@ -1463,7 +1508,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
     _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
     _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f);
+    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f, SFP_M3_RADIUS_SHEET);
     [self.view addSubview:_shadowHost];
 
     _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, h), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
@@ -1782,7 +1827,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
     _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
     _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f);
+    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f, SFP_M3_RADIUS_SHEET);
     [self.view addSubview:_shadowHost];
 
     _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, h), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
@@ -1872,8 +1917,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
         UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
         tb.frame = CGRectMake(4.0f + tabSegW * (CGFloat)t, 4.0f, tabSegW, 30.0f);
         tb.tag = t;
-        tb.layer.cornerRadius = 15.0f;
-        tb.clipsToBounds = YES;
+        tb.layer.cornerRadius = 15.0f;  // backgroundColor honours this without clipping
         tb.titleLabel.font = [UIFont boldSystemFontOfSize:12.5f];
         tb.titleLabel.adjustsFontSizeToFitWidth = YES;
         [tb setTitle:[tabTitles objectAtIndex:(NSUInteger)t] forState:UIControlStateNormal];
@@ -2446,7 +2490,6 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     [_lastReceiptFileURL release];
     [_hudOverlay release];
     [_hudPill release];
-    [_hudPillGradient release];
     [_hudDotHalo release];
     [_hudStatusDot release];
     [_snackbarView release];
@@ -3575,26 +3618,18 @@ static volatile BOOL sSFPCrashUploadDone = NO;
         _hudPill = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
         _hudPill.bounds = CGRectMake(0.0f, 0.0f, pillW, pillH);
         _hudPill.center = CGPointMake(cx, cy);
-        _hudPill.backgroundColor = SFPColorFromHex(SFP_M3_PILL_TOP_HEX, 0.94f);
-        _hudPill.layer.cornerRadius = 17.0f;
+        _hudPill.backgroundColor = [UIColor clearColor];
+        _hudPill.adjustsImageWhenHighlighted = NO;
+        // Border stays on the layer (its colour tracks status); a layer border with
+        // cornerRadius needs no mask, so it composites in the same pass.
+        _hudPill.layer.cornerRadius = SFP_HUD_PILL_RADIUS;
         _hudPill.layer.borderWidth = 1.0f;
         _hudPill.layer.borderColor = SFPColorFromHex(SFP_M3_PRIMARY_HEX, 0.72f).CGColor;
         _hudPill.layer.shadowColor = [UIColor blackColor].CGColor;
         _hudPill.layer.shadowOffset = CGSizeMake(0.0f, 4.0f);
         _hudPill.layer.shadowRadius = 10.0f;
         _hudPill.layer.shadowOpacity = 0.45f;
-
-        _hudPillGradient = [[CAGradientLayer layer] retain];
-        _hudPillGradient.frame = _hudPill.bounds;
-        _hudPillGradient.cornerRadius = 17.0f;
-        _hudPillGradient.masksToBounds = YES;
-        _hudPillGradient.colors = [NSArray arrayWithObjects:
-            (id)SFPColorFromHex(SFP_M3_PILL_TOP_HEX, 0.95f).CGColor,
-            (id)SFPColorFromHex(SFP_M3_PILL_BOT_HEX, 0.95f).CGColor,
-            nil];
-        _hudPillGradient.startPoint = CGPointMake(0.0f, 0.0f);
-        _hudPillGradient.endPoint = CGPointMake(1.0f, 1.0f);
-        [_hudPill.layer insertSublayer:_hudPillGradient atIndex:0];
+        SFPHUDPillApplyBackground(_hudPill);
 
         _hudDotHalo = [[UIView alloc] initWithFrame:CGRectMake(9.0f, 9.0f, 16.0f, 16.0f)];
         _hudDotHalo.layer.cornerRadius = 8.0f;
@@ -3810,7 +3845,8 @@ static volatile BOOL sSFPCrashUploadDone = NO;
 
         UIView *sb = SFPMaterialMakeCard(CGRectMake(sbX, sbY, sbW, sbH), SFP_M3_SNACKBAR_HEX, 16.0f, 0.14f);
         sb.layer.borderColor = SFPColorFromHex(isError ? SFP_M3_ON_ERROR_TONAL_HEX : SFP_M3_PRIMARY_HEX, 0.45f).CGColor;
-        SFPMaterialApplyShadow(sb, 14.0f, 0.45f);
+        // No shadow: the snackbar clips to its rounded bounds, which hid any shadow
+        // anyway while still paying for an offscreen shadow pass.
         sb.clipsToBounds = YES;
 
         UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(10.0f, 10.0f, 4.0f, sbH - 20.0f)];
@@ -3959,8 +3995,9 @@ static volatile BOOL sSFPCrashUploadDone = NO;
             _hudPill.bounds = CGRectMake(0.0f, 0.0f, targetW, b.size.height);
             _hudPill.center = CGPointMake(newCenterX, newCenterY);
         }
-        if (_hudPillGradient) {
-            _hudPillGradient.frame = _hudPill.bounds;
+        if (_hudPill.currentBackgroundImage == nil ||
+            !CGSizeEqualToSize(_hudPill.currentBackgroundImage.size, _hudPill.bounds.size)) {
+            SFPHUDPillApplyBackground(_hudPill);
         }
 
         _hudDimSeq += 1;

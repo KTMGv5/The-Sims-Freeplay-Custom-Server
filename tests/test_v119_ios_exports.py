@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from sfp_server.app import create_app
 from sfp_server.cdn.backport import (
     SbinDoc,
+    _collect_inline_struct_field,
     merge_ambient_sounds_v3,
     merge_cas_economy_v3,
     select_compatible_v119_cas,
@@ -150,6 +151,17 @@ def test_select_compatible_objects_with_objects1(tmp_path: pathlib.Path) -> None
         v119_ios_root=_V119_IOS_APP,
     )
     assert len(rows) > 0 and len(econ) == len(rows)
+
+    # Backported fields stay inside what v5.26.1 understands
+    ipa_doc = SbinDoc(ipa_obj_bytes)
+    valid_types = _collect_inline_struct_field(ipa_doc, "InterestPoint", "type")
+    n_pd = len(ipa_doc.enums.get("PostureDirection", []))
+    for row in rows:
+        assert 0 <= row["footprint_width"] <= 255 and 0 <= row["footprint_height"] <= 255
+        assert row["occupied_count"] >= 0
+        for ip in row["interest_points"]:
+            assert ip["type"] in valid_types
+            assert 0 <= ip["posture_direction"] < max(n_pd, 1)
 
 
 def test_http_soundpacks_range_and_v119_exports(tmp_path: pathlib.Path) -> None:

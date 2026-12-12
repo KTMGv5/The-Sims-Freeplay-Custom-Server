@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${1:-$PROJECT_ROOT/data/tweak}"
 PLUGINS_OUT_DIR="${2:-$PROJECT_ROOT/data/plugins}"
-VER="2.5.3"
+VER="2.5.4"
 
 THEOS="${THEOS:-$HOME/theos}"
 TOOLCHAIN="$THEOS/toolchain/linux/iphone"

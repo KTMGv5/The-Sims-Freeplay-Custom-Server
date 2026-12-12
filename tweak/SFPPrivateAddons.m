@@ -34,7 +34,7 @@
 #import "SFPAddonAPI.h"
 #import "SFPTheme.h"
 
-#define SFP_ADDONS_BUILD_VERSION "2.5.3"
+#define SFP_ADDONS_BUILD_VERSION "2.5.4"
 
 static NSString *const kSFPPref60FPS        = @"sfp_pref_60fps";
 static NSString *const kSFPPrefVRAMSaver    = @"sfp_pref_vram_saver";
@@ -43,6 +43,7 @@ static NSString *const kSFPPrefTurboMode    = @"sfp_pref_turbo_mode";
 static NSString *const kSFPPrefRenderScale  = @"sfp_pref_render_scale";
 static NSString *const kSFPPrefBootStrikes  = @"sfp_addons_boot_strikes";
 static NSString *const kSFPPrefPerfLogger   = @"sfp_pref_perf_logger";
+static NSString *const kSFPPrefUIFastPath   = @"sfp_pref_ui_fastpath";
 
 // ============================================================================
 // Pure-C String / Memory Helpers
@@ -1817,9 +1818,14 @@ static void SFPInstallHomeStoreEngineOptimizations(NSString *bundleID) {
 }
 
 // ============================================================================
-// Engine Lag Optimizers (SBIN Cache + Widget Fast-Path + Async Thumbnails)
+// Engine Lag Optimizers (4-Way SBIN Cache + UI Event Fast-Paths + Async Thumbs)
 // ============================================================================
-#define SFP_SBIN_CACHE_SETS 2048
+#define SFP_SBIN_CACHE_SETS 4096
+#define SFP_SBIN_CACHE_WAYS 4
+#define SFP_SBIN_CACHE_KEY_MAX 56   // incl. NUL; keys >= 55 chars bypass the cache
+_Static_assert((SFP_SBIN_CACHE_SETS & (SFP_SBIN_CACHE_SETS - 1)) == 0, "SBIN cache sets must be a power of two");
+_Static_assert((SFP_SBIN_CACHE_WAYS & (SFP_SBIN_CACHE_WAYS - 1)) == 0, "SBIN cache ways must be a power of two");
+_Static_assert(SFP_SBIN_CACHE_WAYS <= 256, "round-robin index is a uint8_t");
 
 typedef struct {
     void *sbin;
@@ -1830,10 +1836,10 @@ typedef struct {
     int32_t result;
     uint8_t len;
     uint8_t valid;
-    char str[64];
+    char str[SFP_SBIN_CACHE_KEY_MAX];
 } SFPSbinCacheEntry;
 
-static SFPSbinCacheEntry sSFPSbinCache[SFP_SBIN_CACHE_SETS][2];
+static SFPSbinCacheEntry sSFPSbinCache[SFP_SBIN_CACHE_SETS][SFP_SBIN_CACHE_WAYS];
 static uint8_t sSFPSbinCacheRR[SFP_SBIN_CACHE_SETS];
 static pthread_mutex_t sSFPSbinCacheLock = PTHREAD_MUTEX_INITIALIZER;
 typedef int32_t (*SFPSbinFindStringFn)(void *sbin, const char *str);
@@ -1847,7 +1853,7 @@ static int32_t sfp_SbinFindString(void *sbin, const char *str) {
     uint32_t len = 0;
     const uint8_t *p = (const uint8_t *)str;
     while (p[len] != '\0') {
-        if (len >= 63U) {
+        if (len >= (uint32_t)(SFP_SBIN_CACHE_KEY_MAX - 1)) {
             return sOrigSbinFindString ? sOrigSbinFindString(sbin, str) : -1;
         }
         hash ^= (uint32_t)p[len];
@@ -1863,7 +1869,7 @@ static int32_t sfp_SbinFindString(void *sbin, const char *str) {
     uint32_t setIdx = (hash ^ (((uintptr_t)sbin) >> 4)) & (uint32_t)(SFP_SBIN_CACHE_SETS - 1);
 
     if (pthread_mutex_trylock(&sSFPSbinCacheLock) == 0) {
-        for (int w = 0; w < 2; w++) {
+        for (int w = 0; w < SFP_SBIN_CACHE_WAYS; w++) {
             SFPSbinCacheEntry *e = &sSFPSbinCache[setIdx][w];
             if (e->valid &&
                 e->sbin == sbin &&
@@ -1887,13 +1893,16 @@ static int32_t sfp_SbinFindString(void *sbin, const char *str) {
 
     if (pthread_mutex_trylock(&sSFPSbinCacheLock) == 0) {
         int slot = -1;
-        if (!sSFPSbinCache[setIdx][0].valid) {
-            slot = 0;
-        } else if (!sSFPSbinCache[setIdx][1].valid) {
-            slot = 1;
-        } else {
-            sSFPSbinCacheRR[setIdx] ^= 1U;
-            slot = (int)(sSFPSbinCacheRR[setIdx] & 1U);
+        for (int w = 0; w < SFP_SBIN_CACHE_WAYS; w++) {
+            if (!sSFPSbinCache[setIdx][w].valid) {
+                slot = w;
+                break;
+            }
+        }
+        if (slot < 0) {
+            uint8_t rr = (uint8_t)((sSFPSbinCacheRR[setIdx] + 1U) & (uint8_t)(SFP_SBIN_CACHE_WAYS - 1));
+            sSFPSbinCacheRR[setIdx] = rr;
+            slot = (int)rr;
         }
         SFPSbinCacheEntry *dst = &sSFPSbinCache[setIdx][slot];
         dst->sbin = sbin;
@@ -1912,42 +1921,212 @@ static int32_t sfp_SbinFindString(void *sbin, const char *str) {
 
 typedef uint32_t (*SFPEventTypeIdFn)(void);
 typedef uint32_t (*SFPWidgetOnEventFn)(void *widget, void *event);
+
+// Raw engine event type ids (stable constants in the v5.26.1 binary, unlike the
+// press/release/move/4 ids, which are registered at runtime and fetched via getters).
+#define SFP_EVT_BTN_PTR_A        1U
+#define SFP_EVT_BTN_PTR_B        3U
+#define SFP_EVT_BTN_PTR_C        5U
+#define SFP_EVT_BTN_PTR_LONG     1011U
+// Lifecycle/visibility events every widget must always receive (never fast-skipped).
+#define SFP_EVT_LIFECYCLE_31     31U
+#define SFP_EVT_LIFECYCLE_33     33U
+#define SFP_EVT_LIFECYCLE_34     34U
+#define SFP_EVT_LIFECYCLE_35     35U
+// Widget::DispatchEvent always broadcasts 28..35 and 1003/1006/1007/1014/1018 to children.
+#define SFP_EVT_FORCE_BCAST_LO   28U
+#define SFP_EVT_FORCE_BCAST_EXT  1003U
+#define SFP_EVT_FORCE_BCAST_MASK 0x8819U
+
+// Widget object layout offsets (v5.26.1 armv7)
+#define SFP_W_OFF_VISIBLE        0x70U   // u8 visible/enabled
+#define SFP_W_OFF_ALPHA          0x54U   // u32 packed colour, alpha in top byte
+#define SFP_W_OFF_WIDTH          52U     // float width (sign-masked)
+#define SFP_W_OFF_HEIGHT         56U     // float height (sign-masked)
+#define SFP_W_OFF_HIT_ENABLED    112U    // u8 hit-testing enabled
+#define SFP_W_OFF_HOVER          121U    // u8 hover/pressed latch cleared on skip
+#define SFP_W_OFF_CHILD_BEGIN    0x84U
+#define SFP_W_OFF_CHILD_END      0x88U
+#define SFP_W_OFF_LISTENER_A     0x98U
+#define SFP_W_OFF_LISTENER_B     0xb8U
+#define SFP_W_OFF_BTN_STATE      0xc4U
+#define SFP_VT_SLOT_BROADCAST    (0x30U / 4U)
+#define SFP_VT_SLOT_ONEVENT      (0xb4U / 4U)
+
 static SFPEventTypeIdFn sSFPEvtGetPress = NULL;
 static SFPEventTypeIdFn sSFPEvtGetRelease = NULL;
 static SFPEventTypeIdFn sSFPEvtGetMove = NULL;
 static SFPEventTypeIdFn sSFPEvtGet4 = NULL;
+// Getter at 0x00e1c640: an engine event id that, like the lifecycle ids, is always delivered.
+static SFPEventTypeIdFn sSFPEvtGetAlwaysDeliver = NULL;
 static volatile BOOL sSFPEvtIdsReady = NO;
 static uint32_t sSFPEvtIdPress = 0;
 static uint32_t sSFPEvtIdRelease = 0;
 static uint32_t sSFPEvtIdMove = 0;
 static uint32_t sSFPEvtId4 = 0;
+static uint32_t sSFPEvtIdAlwaysDeliver = 0xFFFFFFFFU;
 static SFPWidgetOnEventFn sOrigWidgetOnEvent = NULL;
+static SFPWidgetOnEventFn sOrigButtonWidgetOnEvent = NULL;
+static SFPWidgetOnEventFn sOrigWidgetDispatchEvent = NULL;
+static void *sSFPAddrWidgetOnEvent = NULL;
+static void *sSFPAddrButtonOnEvent = NULL;
+static void *sSFPAddrBaseOnEvent = NULL;
+static void *sSFPAddrBaseOnEvent2 = NULL;
+static void *sSFPAddrBroadcastEvent = NULL;
+// Live kill-switch for the UI event fast-paths (Dev Lab "UI Fast-Path"); hooks pass
+// straight through to the originals when NO, so no reinstall is needed to rule them out.
+static volatile BOOL sSFPUIFastPathEnabled = YES;
+
+static BOOL SFPIsUIFastPathEnabled(void) {
+    id obj = [[NSUserDefaults standardUserDefaults] objectForKey:kSFPPrefUIFastPath];
+    if (obj != nil && [obj respondsToSelector:@selector(boolValue)]) {
+        return [obj boolValue];
+    }
+    return YES;
+}
+
+static void SFPSetUIFastPathEnabled(BOOL enabled) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:enabled forKey:kSFPPrefUIFastPath];
+    [ud synchronize];
+    sSFPUIFastPathEnabled = enabled;
+    OSMemoryBarrier();
+}
+
+static inline void SFPEnsureEventIdsReady(void) {
+    if (!sSFPEvtIdsReady && sSFPEvtGetPress && sSFPEvtGetRelease && sSFPEvtGetMove && sSFPEvtGet4) {
+        sSFPEvtIdPress = sSFPEvtGetPress();
+        sSFPEvtIdRelease = sSFPEvtGetRelease();
+        sSFPEvtIdMove = sSFPEvtGetMove();
+        sSFPEvtId4 = sSFPEvtGet4();
+        if (sSFPEvtGetAlwaysDeliver) {
+            sSFPEvtIdAlwaysDeliver = sSFPEvtGetAlwaysDeliver();
+        }
+        OSMemoryBarrier();
+        sSFPEvtIdsReady = YES;
+    }
+}
+
+static inline uint32_t SFPEventTypeId(const void *event) {
+    return *(const uint32_t *)((const uint8_t *)event + 4);
+}
+
+static inline BOOL SFPEventAlwaysDelivered(uint32_t tid) {
+    return tid == SFP_EVT_LIFECYCLE_31 || tid == SFP_EVT_LIFECYCLE_33 ||
+           tid == SFP_EVT_LIFECYCLE_34 || tid == SFP_EVT_LIFECYCLE_35 ||
+           tid == sSFPEvtIdAlwaysDeliver;
+}
+
+static inline BOOL SFPWidgetHasNoListeners(const uint8_t *w) {
+    return *(void *const *)(w + SFP_W_OFF_LISTENER_A) == NULL &&
+           *(void *const *)(w + SFP_W_OFF_LISTENER_B) == NULL;
+}
+
+// --- Pure predicates: YES when the stock OnEvent would return 0 doing nothing ---------
+// (Widget::OnEvent additionally clears the hover latch; callers replay that themselves.)
+
+static inline BOOL SFPWidgetOnEventSkippable(const uint8_t *w, uint32_t tid) {
+    if (!sSFPEvtIdsReady) return NO;
+    if (tid != sSFPEvtIdPress && tid != sSFPEvtIdRelease && tid != sSFPEvtIdMove && tid != sSFPEvtId4) {
+        return NO;
+    }
+    return w[SFP_W_OFF_HIT_ENABLED] == 0 ||
+           ((*(const uint32_t *)(w + SFP_W_OFF_WIDTH) & 0x7fffffffU) == 0U) ||
+           ((*(const uint32_t *)(w + SFP_W_OFF_HEIGHT) & 0x7fffffffU) == 0U);
+}
+
+static inline BOOL SFPButtonOnEventSkippable(const uint8_t *w, uint32_t tid) {
+    if (!sSFPEvtIdsReady) return NO;
+    BOOL isBtnPtr = (tid == SFP_EVT_BTN_PTR_A || tid == SFP_EVT_BTN_PTR_B ||
+                     tid == SFP_EVT_BTN_PTR_C || tid == SFP_EVT_BTN_PTR_LONG);
+    BOOL btnActive = ((w[SFP_W_OFF_BTN_STATE] & 1U) != 0U) && (w[SFP_W_OFF_VISIBLE] != 0U) &&
+                     (*(const uint32_t *)(w + SFP_W_OFF_ALPHA) >= 0x01000000U);
+    if (isBtnPtr && btnActive) return NO;
+    return !SFPEventAlwaysDelivered(tid) && SFPWidgetHasNoListeners(w);
+}
+
+static inline BOOL SFPBaseOnEventSkippable(const uint8_t *w, uint32_t tid, BOOL needNoListeners) {
+    if (!sSFPEvtIdsReady || SFPEventAlwaysDelivered(tid)) return NO;
+    return needNoListeners ? SFPWidgetHasNoListeners(w) : YES;
+}
+
+// --- Hooks ------------------------------------------------------------------------------
 
 static uint32_t sfp_WidgetOnEvent(void *widget, void *event) {
-    if (widget && event) {
-        if (!sSFPEvtIdsReady && sSFPEvtGetPress && sSFPEvtGetRelease && sSFPEvtGetMove && sSFPEvtGet4) {
-            sSFPEvtIdPress = sSFPEvtGetPress();
-            sSFPEvtIdRelease = sSFPEvtGetRelease();
-            sSFPEvtIdMove = sSFPEvtGetMove();
-            sSFPEvtId4 = sSFPEvtGet4();
-            OSMemoryBarrier();
-            sSFPEvtIdsReady = YES;
-        }
-        if (sSFPEvtIdsReady) {
-            uint32_t tid = *(const uint32_t *)((const uint8_t *)event + 4);
-            if (tid == sSFPEvtIdPress || tid == sSFPEvtIdRelease || tid == sSFPEvtIdMove || tid == sSFPEvtId4) {
-                const uint8_t *w = (const uint8_t *)widget;
-                if (w[112] == 0 ||
-                    ((*(const uint32_t *)(w + 52) & 0x7fffffffU) == 0U) ||
-                    ((*(const uint32_t *)(w + 56) & 0x7fffffffU) == 0U)) {
-                    *((uint8_t *)widget + 121) = 0;
-                    OSAtomicIncrement32Barrier(&sSFPOptWidgetFastSkips);
-                    return 0U;
-                }
-            }
+    if (sSFPUIFastPathEnabled && widget && event) {
+        SFPEnsureEventIdsReady();
+        if (SFPWidgetOnEventSkippable((const uint8_t *)widget, SFPEventTypeId(event))) {
+            ((uint8_t *)widget)[SFP_W_OFF_HOVER] = 0;
+            OSAtomicIncrement32Barrier(&sSFPOptWidgetFastSkips);
+            return 0U;
         }
     }
     return sOrigWidgetOnEvent ? sOrigWidgetOnEvent(widget, event) : 0U;
+}
+
+// ButtonWidget::OnEvent is shared by every button in the game (Home Store cards, dialogs,
+// build menu, HUD), so the skip only fires for events that the stock handler provably
+// ignores: non-pointer events on buttons with no listeners, minus lifecycle events.
+static uint32_t sfp_ButtonWidgetOnEvent(void *widget, void *event) {
+    if (sSFPUIFastPathEnabled && widget && event) {
+        SFPEnsureEventIdsReady();
+        if (SFPButtonOnEventSkippable((const uint8_t *)widget, SFPEventTypeId(event))) {
+            OSAtomicIncrement32Barrier(&sSFPOptWidgetFastSkips);
+            return 0U;
+        }
+    }
+    return sOrigButtonWidgetOnEvent ? sOrigButtonWidgetOnEvent(widget, event) : 0U;
+}
+
+// Widget::DispatchEvent wrapper. It never re-implements dispatch: it only returns 0 early
+// for *leaf* widgets (stock BroadcastEvent + empty child list) whose OnEvent would itself
+// fast-skip, i.e. when the original is guaranteed to return 0. Everything else, including
+// inactive widgets, forced broadcasts and custom OnEvent/BroadcastEvent overrides, goes
+// through the original untouched.
+static uint32_t sfp_WidgetDispatchEvent(void *widget, void *event) {
+    if (!sSFPUIFastPathEnabled || !widget || !event || !sOrigWidgetDispatchEvent) {
+        return sOrigWidgetDispatchEvent ? sOrigWidgetDispatchEvent(widget, event) : 0U;
+    }
+    SFPEnsureEventIdsReady();
+    const uint8_t *w = (const uint8_t *)widget;
+    uint32_t tid = SFPEventTypeId(event);
+
+    BOOL forceBroadcast = ((tid - SFP_EVT_FORCE_BCAST_LO) < 8U) ||
+                          ((tid - SFP_EVT_FORCE_BCAST_EXT) <= 15U &&
+                           (((SFP_EVT_FORCE_BCAST_MASK >> (tid - SFP_EVT_FORCE_BCAST_EXT)) & 1U) != 0U));
+    BOOL active = w[SFP_W_OFF_VISIBLE] != 0U && *(const uint32_t *)(w + SFP_W_OFF_ALPHA) >= 0x01000000U;
+    if (forceBroadcast || !active) {
+        // Forced broadcasts must reach children; inactive widgets are already a cheap
+        // early-return inside the original.
+        return sOrigWidgetDispatchEvent(widget, event);
+    }
+
+    void *const *vtbl = *(void *const *const *)widget;
+    if (vtbl[SFP_VT_SLOT_BROADCAST] != sSFPAddrBroadcastEvent ||
+        *(void *const *)(w + SFP_W_OFF_CHILD_BEGIN) != *(void *const *)(w + SFP_W_OFF_CHILD_END)) {
+        return sOrigWidgetDispatchEvent(widget, event);
+    }
+
+    void *onEvtFn = vtbl[SFP_VT_SLOT_ONEVENT];
+    BOOL skip = NO;
+    BOOL clearHover = NO;
+    if (onEvtFn == sSFPAddrButtonOnEvent) {
+        skip = SFPButtonOnEventSkippable(w, tid);
+    } else if (onEvtFn == sSFPAddrWidgetOnEvent) {
+        skip = clearHover = SFPWidgetOnEventSkippable(w, tid);
+    } else if (onEvtFn == sSFPAddrBaseOnEvent2) {
+        skip = SFPBaseOnEventSkippable(w, tid, NO);
+    } else if (onEvtFn == sSFPAddrBaseOnEvent) {
+        skip = SFPBaseOnEventSkippable(w, tid, YES);
+    }
+    if (!skip) {
+        return sOrigWidgetDispatchEvent(widget, event);
+    }
+    if (clearHover) {
+        ((uint8_t *)widget)[SFP_W_OFF_HOVER] = 0;
+    }
+    OSAtomicIncrement32Barrier(&sSFPOptWidgetFastSkips);
+    return 0U;
 }
 
 typedef void (*SFPThumbnailCacheUpdateFn)(void *cache, void *renderCtx);
@@ -1983,8 +2162,10 @@ static void SFPInstallEnginePerfOptimizations(NSString *bundleID) {
     uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
     char bbuf[96];
     int hookedCount = 0;
+    sSFPUIFastPathEnabled = SFPIsUIFastPathEnabled();
+    OSMemoryBarrier();
 
-    // 1. Hook SBIN::FindString (0x00d9649c) with 2-way cache (caches misses too!)
+    // 1. Hook SBIN::FindString (0x00d9649c) with 4-way 16,384-slot cache (caches misses too!)
     const uint32_t *sbinInsns = (const uint32_t *)(slide + 0x00d9649cUL);
     if (sbinInsns[0] == 0xe92d40f0U && sbinInsns[1] == 0xe28d700cU &&
         sbinInsns[2] == 0xe92d0d00U && sbinInsns[3] == 0xe24dd024U) {
@@ -2000,6 +2181,11 @@ static void SFPInstallEnginePerfOptimizations(NSString *bundleID) {
         sSFPEvtGetRelease = (SFPEventTypeIdFn)(slide + 0x00ce161cUL);
         sSFPEvtGetMove    = (SFPEventTypeIdFn)(slide + 0x00ce18b0UL);
         sSFPEvtGet4       = (SFPEventTypeIdFn)(slide + 0x00ce1b44UL);
+        sSFPEvtGetAlwaysDeliver = (SFPEventTypeIdFn)(slide + 0x00e1c640UL);
+        sSFPAddrWidgetOnEvent = (void *)(slide + 0x00e12758UL);
+        sSFPAddrBaseOnEvent   = (void *)(slide + 0x00e0f4dcUL);
+        sSFPAddrBaseOnEvent2  = (void *)(slide + 0x00e132bcUL);
+        sSFPAddrBroadcastEvent = (void *)(slide + 0x00df50b4UL);
         hookFn((void *)(slide + 0x00e12758UL), (void *)sfp_WidgetOnEvent, (void **)&sOrigWidgetOnEvent);
         hookedCount++;
     }
@@ -2009,6 +2195,23 @@ static void SFPInstallEnginePerfOptimizations(NSString *bundleID) {
     if (tcInsns[0] == 0xe92d40f0U && tcInsns[1] == 0xe28d700cU &&
         tcInsns[2] == 0xe92d0d00U && tcInsns[3] == 0xed2d8b02U) {
         hookFn((void *)(slide + 0x00762574UL), (void *)sfp_ThumbnailCacheUpdate, (void **)&sOrigThumbnailCacheUpdate);
+        hookedCount++;
+    }
+
+    // 4. Hook ButtonWidget::OnEvent (0x002fde20): fast-skip events every button ignores (all buttons, not only Home Store cards)
+    const uint32_t *btnInsns = (const uint32_t *)(slide + 0x002fde20UL);
+    if (btnInsns[0] == 0xe92d40f0U && btnInsns[1] == 0xe28d700cU &&
+        btnInsns[2] == 0xe52d8004U && btnInsns[3] == 0xe1a05000U) {
+        sSFPAddrButtonOnEvent = (void *)(slide + 0x002fde20UL);
+        hookFn((void *)(slide + 0x002fde20UL), (void *)sfp_ButtonWidgetOnEvent, (void **)&sOrigButtonWidgetOnEvent);
+        hookedCount++;
+    }
+
+    // 5. Hook Widget::DispatchEvent (0x002fee70): leaf-widget short-circuit (needs addresses from step 2)
+    const uint32_t *dispInsns = (const uint32_t *)(slide + 0x002fee70UL);
+    if (sSFPAddrBroadcastEvent != NULL && dispInsns[0] == 0xe92d40f0U && dispInsns[1] == 0xe28d700cU &&
+        dispInsns[2] == 0xe1a04001U && dispInsns[3] == 0xe1a05000U) {
+        hookFn((void *)(slide + 0x002fee70UL), (void *)sfp_WidgetDispatchEvent, (void **)&sOrigWidgetDispatchEvent);
         hookedCount++;
     }
 
@@ -3006,6 +3209,7 @@ static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
     UIButton *_vramButton;
     UIButton *_turboButton;
     UIButton *_scaleButton;
+    UIButton *_uiFastBtn;
     UIButton *_perfLogToggleBtn;
     UIButton *_sendPerfLogBtn;
     UIButton *_safeModeButton;
@@ -3091,7 +3295,7 @@ static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
 
     _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
     _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f);
+    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f, SFP_M3_RADIUS_SHEET);
     [self.view addSubview:_shadowHost];
 
     _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, h), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
@@ -3471,7 +3675,7 @@ static void SFPSetTurboMode(int mode) {
 
     _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
     _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f);
+    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f, SFP_M3_RADIUS_SHEET);
     [self.view addSubview:_shadowHost];
 
     _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, h), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
@@ -3516,8 +3720,7 @@ static void SFPSetTurboMode(int mode) {
         UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
         tb.frame = CGRectMake(4.0f + segW * (CGFloat)t, 4.0f, segW, 30.0f);
         tb.tag = t;
-        tb.layer.cornerRadius = 15.0f;
-        tb.clipsToBounds = YES;
+        tb.layer.cornerRadius = 15.0f;  // backgroundColor honours this without clipping
         tb.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
         tb.titleLabel.adjustsFontSizeToFitWidth = YES;
         [tb setTitle:[titles objectAtIndex:(NSUInteger)t] forState:UIControlStateNormal];
@@ -3881,6 +4084,7 @@ static void SFPSetTurboMode(int mode) {
     [_vramButton release];
     [_turboButton release];
     [_scaleButton release];
+    [_uiFastBtn release];
     [_perfLogToggleBtn release];
     [_sendPerfLogBtn release];
     [_safeModeButton release];
@@ -4563,6 +4767,7 @@ static void SFPSetTurboMode(int mode) {
     [_vramButton release]; _vramButton = nil;
     [_turboButton release]; _turboButton = nil;
     [_scaleButton release]; _scaleButton = nil;
+    [_uiFastBtn release]; _uiFastBtn = nil;
     [_perfLogToggleBtn release]; _perfLogToggleBtn = nil;
     [_sendPerfLogBtn release]; _sendPerfLogBtn = nil;
     [_safeModeButton release]; _safeModeButton = nil;
@@ -4626,11 +4831,18 @@ static void SFPSetTurboMode(int mode) {
     y += 48.0f;
 
     _scaleButton = [[self mkRoleBtn:@"Scale: AUTO"
-                              frame:CGRectMake(pad, y, innerW, 40.0f)
+                              frame:CGRectMake(pad, y, halfW, 42.0f)
                                role:SFPMaterialRoleNeutralTonal
                              radius:SFP_M3_RADIUS_TILE
                              action:@selector(onCycleRenderScale)] retain];
     [card addSubview:_scaleButton];
+
+    _uiFastBtn = [[self mkRoleBtn:@"UI Fast-Path: ON"
+                            frame:CGRectMake(pad + halfW + 8.0f, y, halfW, 42.0f)
+                             role:SFPMaterialRoleNeutralTonal
+                           radius:SFP_M3_RADIUS_TILE
+                           action:@selector(onToggleUIFastPath)] retain];
+    [card addSubview:_uiFastBtn];
     y += 48.0f;
 
     _perfLogToggleBtn = [[self mkRoleBtn:@"Perf Log: AUTO"
@@ -4706,14 +4918,19 @@ static void SFPSetTurboMode(int mode) {
     }
     int scaleMode = SFPRenderScaleMode();
     if (_scaleButton) {
-        NSString *sTitle = (scaleMode == 2) ? @"Render Scale: 1.0x" :
-                           ((scaleMode == 1) ? @"Render Scale: 1.5x" :
-                           ((scaleMode == 0) ? @"Render Scale: Native" : @"Render Scale: AUTO"));
+        NSString *sTitle = (scaleMode == 2) ? @"Scale: 1.0x" :
+                           ((scaleMode == 1) ? @"Scale: 1.5x" :
+                           ((scaleMode == 0) ? @"Scale: Native" : @"Scale: AUTO"));
         [_scaleButton setTitle:sTitle forState:UIControlStateNormal];
         float native = SFPGetNativeScreenScale();
         float eff = SFPEffectiveContentScaleFloat();
         BOOL downscaled = (native > 0.5f && eff > 0.5f && (eff + 0.05f < native));
         SFPMaterialStyleButton(_scaleButton, downscaled ? SFPMaterialRoleSecondaryTonal : SFPMaterialRoleNeutralTonal, SFP_M3_RADIUS_TILE);
+    }
+    if (_uiFastBtn) {
+        BOOL uiOn = SFPIsUIFastPathEnabled();
+        [_uiFastBtn setTitle:(uiOn ? @"UI Fast-Path: ON" : @"UI Fast-Path: OFF") forState:UIControlStateNormal];
+        SFPMaterialStyleButton(_uiFastBtn, uiOn ? SFPMaterialRoleTealTonal : SFPMaterialRoleNeutralTonal, SFP_M3_RADIUS_TILE);
     }
     if (_perfLogToggleBtn) {
         BOOL plOn = SFPIsPerfLoggerEnabled();
@@ -4778,6 +4995,16 @@ static void SFPSetTurboMode(int mode) {
     [self refreshAddonUI];
     if (_hintLabel) {
         _hintLabel.text = next ? @"Auto perf logs enabled (every 45s & lag spikes)." : @"Auto perf logs paused (manual Send still works).";
+    }
+}
+
+- (void)onToggleUIFastPath {
+    BOOL next = !SFPIsUIFastPathEnabled();
+    SFPSetUIFastPathEnabled(next);
+    [self refreshAddonUI];
+    if (_hintLabel) {
+        _hintLabel.text = next ? @"UI event fast-paths ON (live, no relaunch)." :
+                                 @"UI fast-paths OFF: stock widget dispatch (live).";
     }
 }
 

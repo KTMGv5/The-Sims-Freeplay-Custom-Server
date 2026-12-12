@@ -668,6 +668,16 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
         "Core/Renderer/Max Skin Weight Count",
         "sfp_WeatherTeardown",
         "0x005d4d68UL",
+        "sfp_ButtonWidgetOnEvent",
+        "sfp_WidgetDispatchEvent",
+        "0x002fde20UL",
+        "0x002fee70UL",
+        "SFP_SBIN_CACHE_WAYS 4",
+        "_Static_assert((SFP_SBIN_CACHE_WAYS & (SFP_SBIN_CACHE_WAYS - 1)) == 0",
+        "sfp_pref_ui_fastpath",
+        "sSFPUIFastPathEnabled",
+        "onToggleUIFastPath",
+        "sSFPEvtGetAlwaysDeliver",
     ):
         assert symbol in addons_src
 
@@ -968,3 +978,34 @@ def test_legacy_ios5_tweak_build_and_download_route(tmp_path: Path) -> None:
     dl = client.get("/tweak/sfp-private-ios5-7-legacy.deb")
     assert dl.status_code == 200
     assert dl.content == dummy_deb
+
+
+def test_ios_tweak_ui_avoids_offscreen_render_passes() -> None:
+    """The tweak UI floats over the game's EAGL view: shadows need explicit paths and
+    rounded buttons/pill must not rely on cornerRadius + masksToBounds clipping."""
+    tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
+    theme_src = (tweak_dir / "SFPTheme.h").read_text(encoding="utf-8")
+    core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    plugin_srcs = [p.read_text(encoding="utf-8") for p in sorted((tweak_dir / "plugins").glob("*.m"))]
+
+    # Shadows: one helper, always with a shadowPath
+    assert "layer.shadowPath = " in theme_src
+    assert "SFPMaterialSyncShadowPath(v, cornerRadius);" in theme_src
+    for src in (core_src, addons_src, *plugin_srcs):
+        for line in src.splitlines():
+            if "SFPMaterialApplyShadow(" in line:
+                assert line.count(",") >= 3, f"shadow without corner radius/path: {line.strip()}"
+
+    # Buttons: rounded fill/border baked into cached resizable images, no clipping
+    style_body = theme_src.split("static inline void SFPMaterialStyleButton(", 1)[1].split("\n}\n", 1)[0]
+    assert "b.clipsToBounds = NO;" in style_body
+    assert "b.clipsToBounds = YES;" not in style_body
+    assert "SFPMaterialRoundedImage(normalBg, stroke, radius)" in style_body
+    assert "resizableImageWithCapInsets:" in theme_src
+    assert "SFPMaterialImageCache()" in theme_src
+
+    # HUD pill: no masked gradient sublayer; pre-rendered background + shadow path
+    assert "_hudPillGradient" not in core_src
+    assert "SFPHUDPillApplyBackground(_hudPill);" in core_src
+    assert "SFPMaterialSyncShadowPath(pill, SFP_HUD_PILL_RADIUS);" in core_src

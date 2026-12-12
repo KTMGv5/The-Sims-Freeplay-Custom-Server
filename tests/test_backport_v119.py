@@ -10,8 +10,12 @@ import pytest
 from sfp_server.cdn.backport import (
     MAX_U16_STRINGS,
     SbinDoc,
+    _chain_footprint_byte,
+    _collect_inline_struct_field,
     _pick_with_pins,
+    _read_v119_interest_points,
     _read_v119_texture_overrides,
+    _select_chain_interest_points,
     extract_m3g_texture_refs,
     merge_objects_economy_v3,
     merge_objects_v3,
@@ -21,6 +25,7 @@ from sfp_server.cdn.backport import (
 )
 from sfp_server.cdn.sbin import (
     SBIN_V4_UNCOMPRESSED_BARG_PREFIX,
+    normalize_animation_clip_extra_v3,
     patch_sbin_community_event_buildables,
     serialize_sbin,
 )
@@ -161,7 +166,21 @@ def _make_synthetic_objects_econ_v3() -> bytes:
     )
 
 
-def _make_synthetic_objects_v3() -> bytes:
+# Real v5.26.1 `InterestPoint` layout (24-byte stride) and v119 layout (+ `name`, 28-byte stride)
+_IP_FIELDS_V3 = [
+    ("x", 0x0001, 0),
+    ("y", 0x0001, 1),
+    ("floor", 0x0001, 2),
+    ("facing", 0x0003, 4),
+    ("posture_direction", 0x0012, 8),
+    ("type", 0x0014, 12),
+    ("actor", 0x0013, 16),
+    ("extra", 0x000F, 20),
+]
+_IP_FIELDS_V119 = [*_IP_FIELDS_V3, ("name", 0x0014, 24)]
+
+
+def _make_synthetic_objects_v3(ip_field_defs: list[tuple[str, int, int]] | None = None) -> bytes:
     obj_field_defs = [
         ("typeid", 0x0014, 0),
         ("supertype", 0x0014, 2),
@@ -217,11 +236,18 @@ def _make_synthetic_objects_v3() -> bytes:
         *(fn for fn, _, _ in obj_field_defs),
         *(fn for fn, _, _ in thumb_field_defs),
     ]
+    ip_defs = ip_field_defs or []
+    if ip_defs:
+        strs.append("InterestPoint")
+        strs.extend(fn for fn, _, _ in ip_defs if fn not in strs)
     si = {s: i for i, s in enumerate(strs)}
     stru = struct.pack("<HHH HHH", si["ObjectType"], 1, len(obj_field_defs), si["Thumbnail"], 1 + len(obj_field_defs), len(thumb_field_defs))
+    if ip_defs:
+        stru += struct.pack("<HHH", si["InterestPoint"], 1 + len(obj_field_defs) + len(thumb_field_defs), len(ip_defs))
     flds = [(0, 0x000F, 0, 0)]
     flds.extend((si[fn], ft, fo, 0) for fn, ft, fo in obj_field_defs)
     flds.extend((si[fn], ft, fo, 0) for fn, ft, fo in thumb_field_defs)
+    flds.extend((si[fn], ft, fo, 0) for fn, ft, fo in ip_defs)
     fiel = b"".join(struct.pack("<HHHH", *f) for f in flds)
 
     data = bytearray()
@@ -665,3 +691,478 @@ def test_remap_enum_bitmask_and_m3g_refs() -> None:
     sec_hdr = struct.pack("<BII", 1, 9 + len(z) + 4, len(inner))
     fake_m3g = b"\xabIM4M3G\xbb\r\n\x1a\n" + sec_hdr + z + b"\x00\x00\x00\x00"
     assert extract_m3g_texture_refs(fake_m3g) == ["texture_lamp_a.m3g"]
+
+
+def test_normalize_animation_clip_extra_v3_converts_v119_floats_and_angles() -> None:
+    from sfp_server.cdn.sbin import normalize_animation_clip_extra_v3
+
+    strs = [
+        "",
+        "AnimationClip",
+        "name",
+        "start",
+        "end",
+        "extra",
+        "AnimationClipExtra",
+        "blendTime",
+        "flags",
+        "repositionOffsetForward",
+        "repositionOffsetLeft",
+        "repositionOffsetAngleAtStart",
+        "repositionOffsetAngleAtEnd",
+        "tags",
+        "ANIM_DIVE_4",
+        "ANIM_POOL_IDLE",
+        "default",
+    ]
+    si = {s: i for i, s in enumerate(strs)}
+    stru = struct.pack(
+        "<HHH HHH",
+        si["AnimationClip"], 0, 4,
+        si["AnimationClipExtra"], 4, 7,
+    )
+    flds = [
+        (si["name"], 13, 0, 0),
+        (si["start"], 10, 4, 0),
+        (si["end"], 10, 8, 0),
+        (si["extra"], 15, 12, 0),
+        (si["blendTime"], 10, 0, 0),
+        (si["flags"], 19, 4, 0),
+        (si["repositionOffsetForward"], 10, 8, 0),
+        (si["repositionOffsetLeft"], 10, 12, 0),
+        (si["repositionOffsetAngleAtStart"], 10, 16, 0),
+        (si["repositionOffsetAngleAtEnd"], 10, 20, 0),
+        (si["tags"], 13, 24, 0),
+    ]
+    fiel = b"".join(struct.pack("<HHHH", *f) for f in flds)
+
+    data = bytearray()
+    ohdr: list[int] = []
+    # obj 0: root table
+    ohdr.append((0 << 3) | 1)
+    data.extend(struct.pack("<HH HHHHI", 1, 16, si["default"], 0x000F, 12, 0, 1))
+    # obj 1: AnimationClip inline array (2 clips, 16B each)
+    ohdr.append((len(data) << 3) | 2)
+    c0 = struct.pack("<H2sffI", si["ANIM_DIVE_4"], b"\x00\x00", 1.0, 4.0, 2)
+    c1 = struct.pack("<H2sffI", si["ANIM_POOL_IDLE"], b"\x00\x00", 5.0, 8.0, 3)
+    data.extend(struct.pack("<II", (0 << 16) | 0x0010, 2) + c0 + c1)
+    # obj 2: AnimationClipExtra for ANIM_DIVE_4 (fwd=4.0f, left=-1.0f, angEnd=180.0f)
+    data.extend(b"\x00\x00")
+    assert len(data) % 4 == 2
+    ohdr.append((len(data) << 3) | 0)
+    data.extend(struct.pack("<H f I f f f f H 2s", 1, 0.2, 2, 4.0, -1.0, 0.0, 180.0, 0, b"\x00\x00"))
+    # obj 3: AnimationClipExtra for ANIM_POOL_IDLE (flags=0 -> override to Looping=1)
+    if len(data) % 4 != 2:
+        data.extend(b"\x00" * ((2 - len(data) % 4) % 4))
+    ohdr.append((len(data) << 3) | 0)
+    data.extend(struct.pack("<H f I f f f f H 2s", 1, 0.2, 0, 0.0, 0.0, 0.0, 0.0, 0, b"\x00\x00"))
+    if len(data) % 4:
+        data.extend(b"\x00" * (4 - len(data) % 4))
+
+    chdr, cdat = _encode_str_table(strs)
+    raw = serialize_sbin(
+        3,
+        [
+            (b"ENUM", b""),
+            (b"STRU", stru),
+            (b"FIEL", fiel),
+            (b"OHDR", b"".join(struct.pack("<I", h) for h in ohdr)),
+            (b"DATA", bytes(data)),
+            (b"CHDR", chdr),
+            (b"CDAT", cdat),
+        ],
+    )
+    fixed = normalize_animation_clip_extra_v3(raw, clip_flag_overrides={"ANIM_POOL_IDLE": 1})
+    doc = SbinDoc(fixed)
+    ex_flds = dict((fn, (ft, fo)) for fn, ft, fo, _ in doc.structs[doc.struct_idx_by_name["AnimationClipExtra"]][1])
+    assert list(ex_flds.keys()) == [
+        "blendTime",
+        "flags",
+        "repositionOffsetForward",
+        "repositionOffsetLeft",
+        "repositionOffsetAngle",
+    ]
+    assert ex_flds["repositionOffsetForward"] == (5, 8)
+    assert ex_flds["repositionOffsetLeft"] == (5, 12)
+    assert ex_flds["repositionOffsetAngle"] == (5, 16)
+
+    _, ex0 = doc.read_struct_at(doc.obj_bounds(2)[0])
+    assert ex0["repositionOffsetForward"] == 4
+    assert ex0["repositionOffsetLeft"] == -1
+    assert ex0["repositionOffsetAngle"] == 180
+    assert ex0["flags"] == 2
+
+    _, ex1 = doc.read_struct_at(doc.obj_bounds(3)[0])
+    assert ex1["flags"] == 1
+
+
+def test_strip_unmapped_animation_channels_supports_non_interleaved() -> None:
+    from sfp_server.cdn.sbin import strip_unmapped_animation_channels
+
+    strs = [
+        "",
+        "AnimationChannel",
+        "target",
+        "id_hash",
+        "encoding",
+        "property",
+        "property_name",
+        "NonInterleavedAnimationChannelKeyframes",
+        "keyframe_count",
+        "times",
+        "values",
+        "NonInterleavedAnimationSource",
+        "keyframes",
+        "channels",
+        "default",
+        "J_pelvis",
+        "J_belly",
+    ]
+    si = {s: i for i, s in enumerate(strs)}
+    stru = struct.pack(
+        "<HHH HHH HHH",
+        si["AnimationChannel"], 0, 5,
+        si["NonInterleavedAnimationChannelKeyframes"], 5, 3,
+        si["NonInterleavedAnimationSource"], 8, 2,
+    )
+    flds = [
+        (si["target"], 13, 0, 0),
+        (si["id_hash"], 5, 4, 0),
+        (si["encoding"], 18, 8, 0),
+        (si["property"], 18, 12, 0),
+        (si["property_name"], 13, 16, 0),
+        (si["keyframe_count"], 5, 0, 0),
+        (si["times"], 22, 4, 0),
+        (si["values"], 22, 8, 0),
+        (si["keyframes"], 17, 0, 0),
+        (si["channels"], 17, 4, 0),
+    ]
+    fiel = b"".join(struct.pack("<HHHH", *f) for f in flds)
+    data = bytearray()
+    ohdr: list[int] = []
+    # obj 0: root
+    ohdr.append((0 << 3) | 1)
+    data.extend(struct.pack("<HH HHHHI", 1, 16, si["default"], 0x000F, 12, 0, 1))
+    # obj 1: NonInterleavedAnimationSource (keyframes=2, channels=3)
+    data.extend(b"\x00\x00")
+    ohdr.append((len(data) << 3) | 0)
+    data.extend(struct.pack("<H II", 2, 2, 3))
+    if len(data) % 4:
+        data.extend(b"\x00" * (4 - len(data) % 4))
+    # obj 2: keyframes array (2 x 12B)
+    ohdr.append((len(data) << 3) | 2)
+    data.extend(struct.pack("<II III III", (1 << 16) | 0x0010, 2, 10, 0, 1, 5, 2, 3))
+    # obj 3: channels array (2 x 20B: J_pelvis + J_belly)
+    ohdr.append((len(data) << 3) | 2)
+    ch0 = struct.pack("<IIIII", si["J_pelvis"], 1234, 2, 0, 0)
+    ch1 = struct.pack("<IIIII", si["J_belly"], 5678, 2, 0, 0)
+    data.extend(struct.pack("<II", (0 << 16) | 0x0010, 2) + ch0 + ch1)
+
+    chdr, cdat = _encode_str_table(strs)
+    raw = serialize_sbin(
+        3,
+        [
+            (b"ENUM", b""),
+            (b"STRU", stru),
+            (b"FIEL", fiel),
+            (b"OHDR", b"".join(struct.pack("<I", h) for h in ohdr)),
+            (b"DATA", bytes(data)),
+            (b"CHDR", chdr),
+            (b"CDAT", cdat),
+            (b"BULK", struct.pack("<II", 0, 16)),
+            (b"ALGN", b""),
+            (b"BARG", b"\x00" * 16),
+        ],
+    )
+    stripped = strip_unmapped_animation_channels(raw, {("J_pelvis", 1234, 0, "")})
+    doc = SbinDoc(stripped)
+    kf_off, _, _ = doc.obj_bounds(2)
+    ch_off, _, _ = doc.obj_bounds(3)
+    assert struct.unpack_from("<II", doc.data, kf_off)[1] == 1
+    assert struct.unpack_from("<II", doc.data, ch_off)[1] == 1
+    assert doc.read_fields_at(0, ch_off + 8)["target"] == "J_pelvis"
+    assert struct.unpack_from("<III", doc.data, kf_off + 8) == (10, 0, 1)
+
+
+# ---------------------------------------------------------------------------
+# InterestPoint backport, footprint inheritance & towel guard
+# ---------------------------------------------------------------------------
+
+
+def _make_v119_ip_doc(
+    ip_rows: list[dict[str, object]],
+    actions: list[str],
+    *,
+    posture_names: list[str],
+    actor_names: list[str],
+) -> SbinDoc:
+    """Synthetic v119-style doc: obj1 = 28-byte `InterestPoint` array, obj2 = action string array."""
+    strs = ["", "InterestPoint", "default", *(fn for fn, _, _ in _IP_FIELDS_V119)]
+    for row in ip_rows:
+        if str(row["type"]) not in strs:
+            strs.append(str(row["type"]))
+    for a in actions:
+        if a not in strs:
+            strs.append(a)
+    si = {s: i for i, s in enumerate(strs)}
+    stru = struct.pack("<HHH", si["InterestPoint"], 0, len(_IP_FIELDS_V119))
+    fiel = b"".join(struct.pack("<HHHH", si[fn], ft, fo, 0) for fn, ft, fo in _IP_FIELDS_V119)
+
+    data = bytearray()
+    ohdr: list[int] = [(0 << 3) | 1]
+    data.extend(struct.pack("<HH HHHHI", 1, 16, si["default"], 0x000F, 12, 0, 1))
+    ohdr.append((len(data) << 3) | 2)
+    data.extend(struct.pack("<II", (0 << 16) | 0x0010, len(ip_rows)))
+    for row in ip_rows:
+        data.extend(
+            struct.pack(
+                "<BBBxHxxIHxxIIH2x",
+                int(row.get("x", 0)),
+                int(row.get("y", 0)),
+                int(row.get("floor", 0)),
+                int(row.get("facing", 0)),
+                int(row.get("posture_direction", 0)),
+                si[str(row["type"])],
+                int(row.get("actor", 0)),
+                0xFFFFFFFF,
+                si["default"],
+            )
+        )
+    ohdr.append((len(data) << 3) | 2)
+    data.extend(struct.pack("<II", 0x0014, len(actions)))
+    data.extend(struct.pack(f"<{len(actions)}H", *(si[a] for a in actions)))
+    if len(data) % 4:
+        data.extend(b"\x00" * (4 - len(data) % 4))
+
+    chdr, cdat = _encode_str_table(strs)
+    raw = serialize_sbin(
+        3,
+        [
+            (b"ENUM", b""),
+            (b"STRU", stru),
+            (b"FIEL", fiel),
+            (b"OHDR", b"".join(struct.pack("<I", h) for h in ohdr)),
+            (b"DATA", bytes(data)),
+            (b"CHDR", chdr),
+            (b"CDAT", cdat),
+        ],
+    )
+    doc = SbinDoc(raw)
+    doc.enums["PostureDirection"] = posture_names
+    doc.enums["ActorFlag"] = actor_names
+    return doc
+
+
+_PD_V119 = ["None", "Left", "Right", "Front", "Behind", "KneelV119Only"]
+_AF_V119 = ["Default", "Infant", "Toddler"]
+_PD3_MAP = {"None": 0, "Left": 1, "Right": 2, "Front": 3, "Behind": 4}
+_AF3_MAP = {"Default": 0, "None": 1, "Infant": 2, "Toddler": 3}
+
+
+def test_read_v119_interest_points_remaps_enums_and_drops_unknown_types() -> None:
+    doc = _make_v119_ip_doc(
+        [
+            {"x": 1, "y": 2, "floor": 0, "facing": 90, "posture_direction": 3, "type": "SIT", "actor": 1 << 1},
+            {"x": 3, "y": 4, "floor": 1, "facing": 180, "posture_direction": 5, "type": "SIT", "actor": 0},
+            {"x": 5, "y": 6, "floor": 0, "facing": 0, "posture_direction": 1, "type": "WATER_PLAY_V119", "actor": 0},
+        ],
+        [],
+        posture_names=_PD_V119,
+        actor_names=_AF_V119,
+    )
+    ips = _read_v119_interest_points(doc, 1, _PD3_MAP, _AF3_MAP, {"SIT", "BED_SIDE"})
+    assert ips == [
+        # Front keeps its name-mapped index; Infant (v119 bit 1) -> v5.26.1 bit 2
+        {"x": 1, "y": 2, "floor": 0, "facing": 90, "posture_direction": 3, "type": "SIT", "actor": 1 << 2},
+        # v119-only posture falls back to 0 instead of reusing raw index 5
+        {"x": 3, "y": 4, "floor": 1, "facing": 180, "posture_direction": 0, "type": "SIT", "actor": 0},
+        # WATER_PLAY_V119 is dropped entirely (unknown to v5.26.1)
+    ]
+    assert _read_v119_interest_points(doc, 0xFFFFFFFF, _PD3_MAP, _AF3_MAP, {"SIT"}) == []
+    assert _read_v119_interest_points(doc, 2, _PD3_MAP, _AF3_MAP, {"SIT"}) == []  # not an IP array
+
+
+def test_select_chain_interest_points_towel_guard() -> None:
+    ip_rows = [{"x": 0, "y": 1, "posture_direction": 0, "type": "SUNBATHE", "actor": 0}]
+    kw = dict(pd3_map=_PD3_MAP, af3_map=_AF3_MAP, valid_ip_types={"SUNBATHE"})
+
+    v119_only = _make_v119_ip_doc(ip_rows, ["ACTION_WATER_PLAY_V119"], posture_names=_PD_V119, actor_names=_AF_V119)
+    node = {"interest_points": 1, "actions": 2}
+    # Towel descendant with v119-only actions -> inherit IPA towel IPs
+    assert _select_chain_interest_points([(node, v119_only)], ipa_anc="OBJECT_ABSTRACT_TOWEL",
+                                         ipa_action_ids={"ACTION_SUNBATHE"}, **kw) == []
+    # Same object under a non-towel anchor keeps its own IPs
+    assert len(_select_chain_interest_points([(node, v119_only)], ipa_anc="OBJECT_ABSTRACT_CHAIR",
+                                             ipa_action_ids={"ACTION_SUNBATHE"}, **kw)) == 1
+
+    known = _make_v119_ip_doc(ip_rows, ["ACTION_SUNBATHE"], posture_names=_PD_V119, actor_names=_AF_V119)
+    assert len(_select_chain_interest_points([(node, known)], ipa_anc="OBJECT_ABSTRACT_TOWEL",
+                                             ipa_action_ids={"ACTION_SUNBATHE"}, **kw)) == 1
+
+    # Nearest node without IPs is skipped in favour of its supertype's IPs
+    empty_leaf = {"interest_points": 0xFFFFFFFF, "actions": 0xFFFFFFFF}
+    chain = [(empty_leaf, known), (node, known)]
+    assert _select_chain_interest_points(chain, ipa_anc="OBJ", ipa_action_ids=set(), **kw)[0]["type"] == "SUNBATHE"
+
+
+def test_chain_footprint_byte_inherits_with_255_sentinel() -> None:
+    doc = _make_v119_ip_doc([], [], posture_names=[], actor_names=[])
+    assert _chain_footprint_byte([], "footprint_width") == 255
+    assert _chain_footprint_byte([({"footprint_width": 0}, doc), ({"footprint_width": 255}, doc)], "footprint_width") == 255
+    assert _chain_footprint_byte([({"footprint_width": 0}, doc), ({"footprint_width": 2}, doc)], "footprint_width") == 2
+    assert _chain_footprint_byte([({"footprint_width": 3}, doc), ({"footprint_width": 2}, doc)], "footprint_width") == 3
+
+
+def test_merge_objects_v3_writes_interest_points_round_trip() -> None:
+    o_raw = _make_synthetic_objects_v3(_IP_FIELDS_V3)
+    ips = [
+        {"x": 1, "y": 2, "floor": 0, "facing": 90, "posture_direction": 3, "type": "SIT", "actor": 4},
+        {"x": 7, "y": 0, "floor": 1, "facing": 270, "posture_direction": 0, "type": "BED_SIDE", "actor": 0},
+    ]
+    merged, cnt = merge_objects_v3(
+        o_raw,
+        [
+            {
+                "typeid": "OBJ_BENCH_V119",
+                "supertype": "OBJ_BASE",
+                "footprint_width": 255,
+                "footprint_height": 255,
+                "occupied_count": 2,
+                "mesh": "bench_v119.m3g",
+                "thumbnail": {"yaw": 0.0, "pitch": 0.0, "fov": 45.0, "anim": "", "root_node": "", "distance": 0.0},
+                "texture_overrides": [],
+                "interest_points": ips,
+            }
+        ],
+    )
+    assert cnt == 1
+    validate_v3_sbin_integrity("objects.sb", merged)
+    doc = SbinDoc(merged)
+    arr_oid, _ = doc.find_root_array_oid("object_types")
+    _sn, rec = doc.read_struct_at(doc.obj_bounds(doc.read_obj_ref_array_oids(arr_oid)[1])[0])
+    assert (rec["footprint_width"], rec["footprint_height"], rec["occupied_count"]) == (255, 255, 2)
+    assert rec["interest_points"] != 0xFFFFFFFF
+
+    ip_si = doc.struct_idx_by_name["InterestPoint"]
+    off, ot, nxt = doc.obj_bounds(rec["interest_points"])
+    et, n = struct.unpack_from("<II", doc.data, off)
+    assert ot == 2 and et == (ip_si << 16) | 0x0010 and n == 2
+    assert nxt - (off + 8) >= 2 * 24
+    rows = [doc.read_fields_at(ip_si, off + 8 + i * 24) for i in range(2)]
+    for got, want in zip(rows, ips):
+        assert {k: got[k] for k in want} == want
+        assert got["extra"] == 0xFFFFFFFF
+
+
+def test_merge_objects_v3_skips_interest_points_when_schema_incomplete() -> None:
+    partial = [f for f in _IP_FIELDS_V3 if f[0] != "extra"]
+    merged, cnt = merge_objects_v3(
+        _make_synthetic_objects_v3(partial),
+        [
+            {
+                "typeid": "OBJ_X",
+                "supertype": "OBJ_BASE",
+                "mesh": "x.m3g",
+                "thumbnail": {"yaw": 0.0, "pitch": 0.0, "fov": 45.0, "anim": "", "root_node": "", "distance": 0.0},
+                "texture_overrides": [],
+                "interest_points": [{"x": 1, "type": "SIT"}],
+            }
+        ],
+    )
+    assert cnt == 1
+    doc = SbinDoc(merged)
+    arr_oid, _ = doc.find_root_array_oid("object_types")
+    _sn, rec = doc.read_struct_at(doc.obj_bounds(doc.read_obj_ref_array_oids(arr_oid)[1])[0])
+    assert rec["interest_points"] == 0xFFFFFFFF
+
+
+def test_collect_inline_struct_field_reads_action_ids_not_all_strings() -> None:
+    strs = ["", "Action", "actionid", "xp", "default", "ACTION_SIT", "ACTION_SLEEP", "ANIM_NOT_AN_ACTION"]
+    si = {s: i for i, s in enumerate(strs)}
+    stru = struct.pack("<HHH", si["Action"], 0, 2)
+    fiel = struct.pack("<HHHH HHHH", si["actionid"], 0x0014, 0, 0, si["xp"], 0x0005, 4, 0)
+    data = bytearray(struct.pack("<HH HHHHI", 1, 16, si["default"], 0x000F, 12, 0, 1))
+    ohdr = [(0 << 3) | 1, (len(data) << 3) | 2]
+    data.extend(struct.pack("<II", 0x0010, 2))
+    data.extend(struct.pack("<H2xi", si["ACTION_SIT"], 5) + struct.pack("<H2xi", si["ACTION_SLEEP"], 9))
+    chdr, cdat = _encode_str_table(strs)
+    doc = SbinDoc(
+        serialize_sbin(
+            3,
+            [
+                (b"ENUM", b""),
+                (b"STRU", stru),
+                (b"FIEL", fiel),
+                (b"OHDR", b"".join(struct.pack("<I", h) for h in ohdr)),
+                (b"DATA", bytes(data)),
+                (b"CHDR", chdr),
+                (b"CDAT", cdat),
+            ],
+        )
+    )
+    assert _collect_inline_struct_field(doc, "Action", "actionid") == {"ACTION_SIT", "ACTION_SLEEP"}
+    assert _collect_inline_struct_field(doc, "Action", "missing") == set()
+    assert _collect_inline_struct_field(doc, "Missing", "actionid") == set()
+
+
+# ---------------------------------------------------------------------------
+# AnimationClipExtra normalisation edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_animation_clip_extra_v3_is_noop_without_clip_extra() -> None:
+    raw = _make_synthetic_objects_v3()
+    assert normalize_animation_clip_extra_v3(raw) is raw
+    assert normalize_animation_clip_extra_v3(raw, clip_flag_overrides={"ANIM_X": 1}) is raw
+
+
+def test_normalize_animation_clip_extra_v3_flag_override_on_v3_layout() -> None:
+    strs = [
+        "", "AnimationClip", "name", "start", "end", "extra", "AnimationClipExtra",
+        "blendTime", "flags", "repositionOffsetForward", "repositionOffsetLeft",
+        "repositionOffsetAngle", "ANIM_POOL_IDLE", "default",
+    ]
+    si = {s: i for i, s in enumerate(strs)}
+    stru = struct.pack("<HHH HHH", si["AnimationClip"], 0, 4, si["AnimationClipExtra"], 4, 5)
+    fiel = b"".join(
+        struct.pack("<HHHH", *f)
+        for f in (
+            (si["name"], 13, 0, 0),
+            (si["start"], 10, 4, 0),
+            (si["end"], 10, 8, 0),
+            (si["extra"], 15, 12, 0),
+            (si["blendTime"], 10, 0, 0),
+            (si["flags"], 19, 4, 0),
+            (si["repositionOffsetForward"], 5, 8, 0),
+            (si["repositionOffsetLeft"], 5, 12, 0),
+            (si["repositionOffsetAngle"], 5, 16, 0),
+        )
+    )
+    data = bytearray(struct.pack("<HH HHHHI", 1, 16, si["default"], 0x000F, 12, 0, 1))
+    ohdr = [(0 << 3) | 1, (len(data) << 3) | 2]
+    data.extend(struct.pack("<II", 0x0010, 1) + struct.pack("<H2xffI", si["ANIM_POOL_IDLE"], 0.0, 2.0, 2))
+    data.extend(b"\x00\x00")
+    ohdr.append((len(data) << 3) | 0)
+    data.extend(struct.pack("<H f I i i i 2x", 1, 0.25, 4, 3, -2, 90))
+    chdr, cdat = _encode_str_table(strs)
+    raw = serialize_sbin(
+        3,
+        [
+            (b"ENUM", b""),
+            (b"STRU", stru),
+            (b"FIEL", fiel),
+            (b"OHDR", b"".join(struct.pack("<I", h) for h in ohdr)),
+            (b"DATA", bytes(data)),
+            (b"CHDR", chdr),
+            (b"CDAT", cdat),
+        ],
+    )
+    # Already v5.26.1 layout and no overrides: untouched
+    assert normalize_animation_clip_extra_v3(raw) is raw
+
+    out = normalize_animation_clip_extra_v3(raw, clip_flag_overrides={"ANIM_POOL_IDLE": 1})
+    doc = SbinDoc(out)
+    _sn, ex = doc.read_struct_at(doc.obj_bounds(2)[0])
+    assert ex["flags"] == 4 | 1
+    assert (ex["repositionOffsetForward"], ex["repositionOffsetLeft"], ex["repositionOffsetAngle"]) == (3, -2, 90)
+    assert ex["blendTime"] == pytest.approx(0.25)

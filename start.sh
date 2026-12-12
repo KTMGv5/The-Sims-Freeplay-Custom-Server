@@ -63,21 +63,35 @@ if [ ! -f "certs/ca.crt" ] || [ ! -f "certs/ca.key" ]; then
   .venv/bin/python run.py init-ca --pre-mint
 fi
 
+HTTP_PORT="${SFP_HTTP_PORT:-80}"
+HTTPS_PORT="${SFP_HTTPS_PORT:-443}"
+HTTP_HOST="$LAN_IP"
+if [ "$HTTP_PORT" != "80" ]; then
+  HTTP_HOST="$LAN_IP:$HTTP_PORT"
+fi
+
 echo "================================================================"
 echo "  The Sims FreePlay v5.26.1 Private Server"
 echo "================================================================"
 echo "  LAN / Wi-Fi DNS IP : $LAN_IP"
-echo "  Admin Dashboard    : http://$LAN_IP/admin"
-echo "  Local VPN Portal   : http://$LAN_IP/vpn"
-echo "  iOS Setup & Tweak  : http://$LAN_IP/tweak"
-echo "  Direct Tweak .deb  : http://$LAN_IP/tweak/sfp-private.deb"
-echo "  Root CA Profile    : http://$LAN_IP/profile.mobileconfig"
+echo "  HTTP Port          : $HTTP_PORT  |  HTTPS Port : $HTTPS_PORT"
+echo "  Admin Dashboard    : http://$HTTP_HOST/admin"
+echo "  Local VPN Portal   : http://$HTTP_HOST/vpn"
+echo "  iOS Setup & Tweak  : http://$HTTP_HOST/tweak"
+echo "  Direct Tweak .deb  : http://$HTTP_HOST/tweak/sfp-private.deb"
+echo "  Root CA Profile    : http://$HTTP_HOST/profile.mobileconfig"
 echo "================================================================"
+if [ "$HTTPS_PORT" != "443" ]; then
+  echo "  WARNING: HTTPS port is $HTTPS_PORT. Game clients reach the server via DNS"
+  echo "  redirection and always connect on 443, so forward 443 -> $HTTPS_PORT"
+  echo "  (e.g. a router/iptables rule) or they will fail to sign in."
+  echo "================================================================"
+fi
 
 exec .venv/bin/python run.py serve \
   --mode multi_domain \
-  --port 80 \
-  --https-port 443 \
+  --port "$HTTP_PORT" \
+  --https-port "$HTTPS_PORT" \
   --no-proxy \
   --with-dns \
   --dns-ip "$LAN_IP" \

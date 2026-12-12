@@ -18,6 +18,7 @@ Reverse-engineered from `SIMS3_UNIVERSAL` v5.26.1 (`0x46de14`, `0x857b30`, `0xd9
 from __future__ import annotations
 
 import ctypes
+import logging
 import struct
 import threading
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from pathlib import Path
 FNV1_32_OFFSET_BASIS = 0x811C9DC5
 FNV1_32_PRIME = 0x01000193
 SBIN_V4_UNCOMPRESSED_BARG_PREFIX = b"\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00"
+
+log = logging.getLogger(__name__)
 
 _FNV1_C_FN = None
 _FNV1_C_LOCK = threading.Lock()
@@ -181,7 +184,241 @@ def downgrade_sbin_v4_to_v3(data: bytes) -> bytes:
         else:
             out_chunks.append((c.tag, c.payload))
 
-    return serialize_sbin(3, out_chunks)
+    return normalize_animation_clip_extra_v3(serialize_sbin(3, out_chunks))
+
+
+def normalize_animation_clip_extra_v3(
+    data: bytes,
+    *,
+    clip_flag_overrides: dict[str, int] | None = None,
+) -> bytes:
+    """Convert v119 `AnimationClipExtra` structs in an SBIN v3 animation to v5.26.1 layout.
+
+    v119 changed `AnimationClipExtra.repositionOffsetForward`/`repositionOffsetLeft` from
+    `int32` (`ftype=5`) to `float32` (`ftype=10`) and replaced `repositionOffsetAngle`
+    (`int32` at +16) with `repositionOffsetAngleAtStart`/`repositionOffsetAngleAtEnd`.
+    v5.26.1 reads those fields as `int32` (`0x3f800000` -> 1B tiles!) and ignores the
+    renamed angle fields, causing Sims to vanish or rotate sideways. Rewriting the first
+    5 `FIEL` entries and first 20 payload bytes in place preserves all `OHDR`/`BULK` offsets.
+    """
+    version, chunks = parse_sbin_chunks(data)
+    ch = {c.tag: c.payload for c in chunks}
+    if not ({b"STRU", b"FIEL", b"OHDR", b"DATA", b"CHDR", b"CDAT"} <= ch.keys()):
+        return data
+
+    chdr = bytearray(ch[b"CHDR"])
+    cdat = bytearray(ch[b"CDAT"])
+    strs = [
+        cdat[o : o + ln].decode("utf-8", errors="replace")
+        for o, ln in struct.iter_unpack("<II", chdr)
+    ]
+    str_to_idx = {s: i for i, s in enumerate(strs)}
+
+    stru = bytearray(ch[b"STRU"])
+    fiel = bytearray(ch[b"FIEL"])
+    ohdr = list(struct.iter_unpack("<I", ch[b"OHDR"]))
+    data_buf = bytearray(ch[b"DATA"])
+
+    ex_si: int | None = None
+    ex_fs = 0
+    ex_fc = 0
+    clip_si: int | None = None
+    clip_stride = 0
+    clip_flds: dict[str, tuple[int, int]] = {}
+    for idx in range(len(stru) // 6):
+        ni, fs, fc = struct.unpack_from("<HHH", stru, idx * 6)
+        sname = strs[ni] if ni < len(strs) else ""
+        if sname == "AnimationClipExtra":
+            ex_si, ex_fs, ex_fc = idx, fs, fc
+        elif sname == "AnimationClip":
+            clip_si = idx
+            clip_end = 0
+            for j in range(fs, fs + fc):
+                fni, ft, fo, _fe = struct.unpack_from("<HHHH", fiel, j * 8)
+                clip_flds[strs[fni]] = (ft, fo)
+                clip_end = max(clip_end, fo + _OT1_FIELD_SIZES.get(ft, 4))
+            clip_stride = (clip_end + 3) & ~3
+
+    if ex_si is None:
+        return data
+
+    ex_flds: dict[str, tuple[int, int, int]] = {}
+    for j in range(ex_fs, ex_fs + ex_fc):
+        fni, ft, fo, _fe = struct.unpack_from("<HHHH", fiel, j * 8)
+        ex_flds[strs[fni]] = (j, ft, fo)
+
+    needs_schema_fix = (
+        "repositionOffsetAngleAtStart" in ex_flds
+        or ex_flds.get("repositionOffsetForward", (0, 0, 0))[1] == 10
+        or ex_flds.get("repositionOffsetLeft", (0, 0, 0))[1] == 10
+    )
+
+    if not needs_schema_fix and not clip_flag_overrides:
+        return data
+
+    # Build clip_extra_oid -> clip_name map if clip_flag_overrides requested
+    extra_oid_to_clip: dict[int, str] = {}
+    if (
+        clip_flag_overrides
+        and clip_si is not None
+        and clip_stride
+        and "name" in clip_flds
+        and "extra" in clip_flds
+    ):
+        name_fo = clip_flds["name"][1]
+        extra_fo = clip_flds["extra"][1]
+        for oid, (h,) in enumerate(ohdr):
+            if (h & 7) != 2:
+                continue
+            off = h >> 3
+            nxt = (ohdr[oid + 1][0] >> 3) if oid + 1 < len(ohdr) else len(data_buf)
+            if off + 8 > nxt:
+                continue
+            et, cnt = struct.unpack_from("<II", data_buf, off)
+            if (et & 0xFFFF) == 0x0010 and (et >> 16) == clip_si and cnt > 0:
+                for i in range(cnt):
+                    base = off + 8 + i * clip_stride
+                    if base + max(name_fo + 2, extra_fo + 4) > nxt:
+                        break
+                    n_idx = struct.unpack_from("<H", data_buf, base + name_fo)[0]
+                    e_oid = struct.unpack_from("<I", data_buf, base + extra_fo)[0]
+                    cname = strs[n_idx] if n_idx < len(strs) else ""
+                    if cname in clip_flag_overrides and e_oid != 0xFFFFFFFF:
+                        extra_oid_to_clip[e_oid] = cname
+
+    changed = False
+
+    if needs_schema_fix and ex_fc >= 5:
+        def _intern(text: str) -> int:
+            idx = str_to_idx.get(text)
+            if idx is not None:
+                return idx
+            # Strip trailing 4-byte zero pad before appending to CDAT? Keep safe: append at end!
+            raw_b = text.encode("utf-8")
+            off = len(cdat)
+            cdat.extend(raw_b)
+            cdat.append(0)
+            chdr.extend(struct.pack("<II", off, len(raw_b)))
+            idx = len(strs)
+            strs.append(text)
+            str_to_idx[text] = idx
+            return idx
+
+        # Read field offsets BEFORE mutating FIEL
+        fwd_ft, fwd_fo = ex_flds.get("repositionOffsetForward", (0, 10, 8))[1:]
+        left_ft, left_fo = ex_flds.get("repositionOffsetLeft", (0, 10, 12))[1:]
+        ang_s_info = ex_flds.get("repositionOffsetAngleAtStart")
+        ang_e_info = ex_flds.get("repositionOffsetAngleAtEnd")
+        ang_orig_info = ex_flds.get("repositionOffsetAngle")
+
+        for oid, (h,) in enumerate(ohdr):
+            if (h & 7) != 0:
+                continue
+            off = h >> 3
+            nxt = (ohdr[oid + 1][0] >> 3) if oid + 1 < len(ohdr) else len(data_buf)
+            if off + 22 > nxt:
+                continue
+            si = struct.unpack_from("<H", data_buf, off)[0]
+            if si != ex_si:
+                continue
+            base = off + 2
+            blend = struct.unpack_from("<f", data_buf, base + 0)[0]
+            flags = struct.unpack_from("<I", data_buf, base + 4)[0]
+            if oid in extra_oid_to_clip:
+                flags |= int(clip_flag_overrides[extra_oid_to_clip[oid]])
+
+            fwd_v = (
+                struct.unpack_from("<f", data_buf, base + fwd_fo)[0]
+                if fwd_ft == 10
+                else float(struct.unpack_from("<i", data_buf, base + fwd_fo)[0])
+            )
+            left_v = (
+                struct.unpack_from("<f", data_buf, base + left_fo)[0]
+                if left_ft == 10
+                else float(struct.unpack_from("<i", data_buf, base + left_fo)[0])
+            )
+            # Prefer AtEnd: v5.26.1's single repositionOffsetAngle is applied when the clip
+            # finishes (rebase at clip end), matching v119's AtEnd; AtStart only covers
+            # clips that rotate purely on entry.
+            ang_v = 0.0
+            if ang_e_info is not None and base + ang_e_info[2] + 4 <= nxt:
+                v_end = struct.unpack_from("<f", data_buf, base + ang_e_info[2])[0]
+                if v_end != 0.0:
+                    ang_v = v_end
+            if ang_v == 0.0 and ang_s_info is not None and base + ang_s_info[2] + 4 <= nxt:
+                ang_v = struct.unpack_from("<f", data_buf, base + ang_s_info[2])[0]
+            if ang_v == 0.0 and ang_orig_info is not None and base + ang_orig_info[2] + 4 <= nxt:
+                ang_v = (
+                    struct.unpack_from("<f", data_buf, base + ang_orig_info[2])[0]
+                    if ang_orig_info[1] == 10
+                    else float(struct.unpack_from("<i", data_buf, base + ang_orig_info[2])[0])
+                )
+
+            if any(abs(v - round(v)) > 1e-3 for v in (fwd_v, left_v, ang_v)):
+                log.debug(
+                    "AnimationClipExtra oid=%d lossy reposition fwd=%.3f left=%.3f angle=%.3f",
+                    oid, fwd_v, left_v, ang_v,
+                )
+            struct.pack_into(
+                "<fIiii",
+                data_buf,
+                base,
+                blend,
+                flags,
+                int(round(fwd_v)),
+                int(round(left_v)),
+                int(round(ang_v)),
+            )
+            if base + 20 < nxt:
+                data_buf[base + 20 : nxt] = b"\x00" * (nxt - (base + 20))
+            changed = True
+
+        # Rewrite first 5 FIEL entries for AnimationClipExtra to exact v5.26.1 schema
+        v3_spec = (
+            (_intern("blendTime"), 10, 0, 0),
+            (_intern("flags"), 19, 4, 0),
+            (_intern("repositionOffsetForward"), 5, 8, 0),
+            (_intern("repositionOffsetLeft"), 5, 12, 0),
+            (_intern("repositionOffsetAngle"), 5, 16, 0),
+        )
+        for i, (fni, ft, fo, fe) in enumerate(v3_spec):
+            struct.pack_into("<HHHH", fiel, (ex_fs + i) * 8, fni, ft, fo, fe)
+        struct.pack_into("<H", stru, ex_si * 6 + 4, 5)
+        changed = True
+    elif extra_oid_to_clip and clip_flag_overrides and "flags" in ex_flds:
+        flags_fo = ex_flds["flags"][2]
+        for oid, cname in extra_oid_to_clip.items():
+            off = ohdr[oid][0] >> 3
+            flags = struct.unpack_from("<I", data_buf, off + 2 + flags_fo)[0]
+            new_flags = flags | int(clip_flag_overrides[cname])
+            if new_flags != flags:
+                struct.pack_into("<I", data_buf, off + 2 + flags_fo, new_flags)
+                changed = True
+
+    if not changed:
+        return data
+
+    crem = len(cdat) % 4
+    if crem:
+        cdat.extend(b"\x00" * (4 - crem))
+
+    out_chunks: list[tuple[bytes, bytes]] = []
+    for c in chunks:
+        if c.tag == b"STRU":
+            out_chunks.append((b"STRU", bytes(stru)))
+        elif c.tag == b"FIEL":
+            out_chunks.append((b"FIEL", bytes(fiel)))
+        elif c.tag == b"DATA":
+            out_chunks.append((b"DATA", bytes(data_buf)))
+        elif c.tag == b"CHDR":
+            out_chunks.append((b"CHDR", bytes(chdr)))
+        elif c.tag == b"CDAT":
+            out_chunks.append((b"CDAT", bytes(cdat)))
+        elif c.tag == b"ALGN":
+            out_chunks.append((b"ALGN", b""))
+        else:
+            out_chunks.append((c.tag, c.payload))
+    return serialize_sbin(version, out_chunks)
 
 
 def parse_sba_texture(data: bytes) -> tuple[str, int, int, bytes]:
@@ -1117,19 +1354,32 @@ def strip_unmapped_animation_channels(
     ]
     stru, fiel, ohdr, db = ch[b"STRU"], ch[b"FIEL"], ch[b"OHDR"], ch[b"DATA"]
 
-    # Parse InterleavedAnimationSource / AnimationData field offsets dynamically via STRU/FIEL
+    # Parse InterleavedAnimationSource / NonInterleavedAnimationSource / AnimationData via STRU/FIEL
     anim_data_si = -1
+    anim_struct_name = ""
     anim_fields: dict[str, int] = {}
     for si in range(len(stru) // 6):
         ni, fs, fc = struct.unpack_from("<HHH", stru, si * 6)
-        if ni < len(strs) and strs[ni] in ("InterleavedAnimationSource", "AnimationData"):
+        if ni < len(strs) and strs[ni] in (
+            "InterleavedAnimationSource",
+            "NonInterleavedAnimationSource",
+            "AnimationData",
+        ):
             anim_data_si = si
+            anim_struct_name = strs[ni]
             for j in range(fs, fs + fc):
                 fni, _ft, fo, _fe = struct.unpack_from("<HHHH", fiel, j * 8)
                 if fni < len(strs):
                     anim_fields[strs[fni]] = fo
             break
-    if anim_data_si < 0 or not {"packets", "snapshots", "snapshot_count", "channels"} <= anim_fields.keys():
+    if anim_data_si < 0:
+        return sb_bytes
+
+    is_non_interleaved = anim_struct_name == "NonInterleavedAnimationSource"
+    if is_non_interleaved:
+        if not {"keyframes", "channels"} <= anim_fields.keys():
+            return sb_bytes
+    elif not {"packets", "snapshots", "snapshot_count", "channels"} <= anim_fields.keys():
         return sb_bytes
 
     # Locate the AnimationData object (typically obj#1)
@@ -1144,9 +1394,6 @@ def strip_unmapped_animation_channels(
     if anim_off < 0:
         return sb_bytes
 
-    pk_idx = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["packets"])[0]
-    sn_idx = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["snapshots"])[0]
-    sn_cnt = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["snapshot_count"])[0]
     ch_oid = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["channels"])[0]
     if ch_oid >= len(ohdr_vals) or (ohdr_vals[ch_oid] & 7) != 2:
         return sb_bytes
@@ -1178,6 +1425,70 @@ def strip_unmapped_animation_channels(
 
     old_to_new = {old_id: new_id for new_id, old_id in enumerate(kept_old_ids)}
     new_cnt = len(kept_old_ids)
+
+    if is_non_interleaved:
+        kf_oid = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["keyframes"])[0]
+        if kf_oid >= len(ohdr_vals) or (ohdr_vals[kf_oid] & 7) != 2:
+            return sb_bytes
+        kf_off = ohdr_vals[kf_oid] >> 3
+        kf_elem_type, kf_old_cnt = struct.unpack_from("<II", db, kf_off)
+        if kf_old_cnt != old_cnt or (kf_elem_type & 0xFFFF) != 0x0010:
+            return sb_bytes
+        # Element stride from the keyframe struct's FIEL entries (12 bytes in v5.26.1/v119)
+        kf_si = kf_elem_type >> 16
+        if kf_si >= len(stru) // 6:
+            return sb_bytes
+        _kni, kf_fs, kf_fc = struct.unpack_from("<HHH", stru, kf_si * 6)
+        kf_end = 0
+        for j in range(kf_fs, kf_fs + kf_fc):
+            _fni, kft, kfo, _kfe = struct.unpack_from("<HHHH", fiel, j * 8)
+            kf_end = max(kf_end, kfo + _OT1_FIELD_SIZES.get(kft, 4))
+        kf_stride = (kf_end + 3) & ~3
+        if kf_stride == 0:
+            return sb_bytes
+        kept_kf_structs = [
+            db[kf_off + 8 + cid * kf_stride : kf_off + 8 + (cid + 1) * kf_stride]
+            for cid in kept_old_ids
+        ]
+
+        # Compact both arrays in descending DATA offset order so earlier offsets stay valid
+        cur_db = db
+        cur_ohdr = list(ohdr_vals)
+        edits = sorted(
+            [
+                (ch_off, 8 + old_cnt * 20, struct.pack("<II", ch_elem_type, new_cnt) + b"".join(kept_structs)),
+                (kf_off, 8 + kf_old_cnt * kf_stride, struct.pack("<II", kf_elem_type, new_cnt) + b"".join(kept_kf_structs)),
+            ],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+        for arr_off, old_len, new_payload in edits:
+            following = [(v >> 3) for v in cur_ohdr if (v >> 3) > arr_off]
+            old_next = min(following) if following else len(cur_db)
+            pad = max(0, old_next - (arr_off + old_len))
+            repl = new_payload + (b"\x00" * pad)
+            delta = len(repl) - (old_next - arr_off)
+            cur_db = cur_db[:arr_off] + repl + cur_db[old_next:]
+            cur_ohdr = [
+                (((v >> 3) + delta) << 3) | (v & 7) if (v >> 3) > arr_off else v
+                for v in cur_ohdr
+            ]
+        new_ohdr_ni = struct.pack(f"<{len(cur_ohdr)}I", *cur_ohdr)
+        out_ni: list[tuple[bytes, bytes]] = []
+        for c in chunks:
+            if c.tag == b"OHDR":
+                out_ni.append((b"OHDR", new_ohdr_ni))
+            elif c.tag == b"DATA":
+                out_ni.append((b"DATA", cur_db))
+            elif c.tag == b"ALGN":
+                out_ni.append((b"ALGN", b""))
+            else:
+                out_ni.append((c.tag, c.payload))
+        return serialize_sbin(ver, out_ni)
+
+    pk_idx = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["packets"])[0]
+    sn_idx = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["snapshots"])[0]
+    sn_cnt = struct.unpack_from("<I", db, anim_off + 2 + anim_fields["snapshot_count"])[0]
 
     # Rebuild packets (BULK[pk_idx]) & snapshots (BULK[sn_idx])
     bulk_list = list(struct.iter_unpack("<II", ch[b"BULK"]))

@@ -37,6 +37,7 @@ sudo ./start.sh
 
 - Uses SQLite (`data/sfp_server.db`) out of the box—no external database required.
 - Optional PostgreSQL support: set `SFP_DATABASE_URL` or migrate an existing SQLite DB with `tools/migrate_sqlite_to_postgres.py`.
+- Custom ports: `SFP_HTTP_PORT=8080 SFP_HTTPS_PORT=8443 sudo -E ./start.sh`. Game clients always connect on `443`, so forward `443` to your HTTPS port if you change it.
 - Want it to run 24/7 on Linux? Install the `systemd` service: `sudo bash install_service.sh`.
 
 ### 3. Add Your Own Game DLC Files
@@ -74,9 +75,9 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 - **Private Edition Studio:** Toggle 12-SBIN gameplay rules (1s actions, free build, free store, XP/town multipliers, walk speed, unlocked lots) from `/admin`.
 - **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players.
 - **Playtime Rewards & Free Store:** Earn Playtime Points automatically while playing and redeem currency/bundles in the in-game SFP Hub.
-- **Modular iOS Tweaks (`v2.5.3`):**
+- **Modular iOS Tweaks (`v2.5.4`):**
   - `SFPPrivateCore.dylib`: Accounts, RBAC, Cloud Saves, Party Boat, Free Store, Mod Catalog, Plugin Loader, Crash Reporter.
-  - `SFPPrivateAddons.dylib`: `30/60 FPS` pacer, `Perf Graph`, `VRAM Saver`, `Turbo`, `Render Scale`, `Run Loop` stall watchdog, SBIN/UI lag optimizers, and `Dev Lab`.
+  - `SFPPrivateAddons.dylib`: `30/60 FPS` pacer, `Perf Graph`, `VRAM Saver`, `Turbo`, `Render Scale`, `Run Loop` stall watchdog, SBIN/UI lag optimizers (live **UI Fast-Path** toggle), and `Dev Lab`.
   - Optional Plugins (`tweak/plugins/`): `FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`.
 - **Built-in Diagnostics:** Automatic crash log uploads and frame/GL/CPU lag analyzer in `/admin`.
 

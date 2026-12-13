@@ -1223,7 +1223,9 @@ static void SFPThumbUnwant(NSString *tid) {
     _gen = gen;
     _haveItems = YES;
     _listVisible = YES;
-    _suppressedByTap = NO;
+    // Selecting an item makes the game re-populate the list right away, a tick before its
+    // placement tool shows up: keep the tap's hide until the tool starts (or the fallback).
+    if (_hiddenSinceTap) _suppressedByTap = NO;
     [_cv reloadData];
     if ([_items count]) [_cv setContentOffset:CGPointZero animated:NO];
     [self updateShown];

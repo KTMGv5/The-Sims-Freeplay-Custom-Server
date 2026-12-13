@@ -132,6 +132,10 @@ class ServerSettings(BaseSettings):
     rolling_backup_mirror_dir: str = ""
     rolling_backup_mirror_keep: int = 28
 
+    # Crash/perf reports are only stored when the client says the player agreed (Core 2.6.5+)
+    diagnostics_require_consent: bool = True
+    diagnostics_retention_days: int = 30
+
     def current_server_time(self) -> float:
         """Return the effective Unix timestamp in seconds."""
         if self.frozen_unix_time is not None:

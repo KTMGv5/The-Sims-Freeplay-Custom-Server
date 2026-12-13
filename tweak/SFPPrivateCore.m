@@ -124,6 +124,8 @@ static SFPMSHookFunctionFn SFPResolveMSHookFunction(void) {
     return fn;
 }
 
+#import "SFPProfiler.h"
+
 static char kSFPRequestedProductIDsKey;
 static char kSFPCancelledRequestKey;
 static NSBundle *sSFPMainBundle = nil;
@@ -1364,6 +1366,14 @@ static id SFPJSONSafeObject(id obj) {
 - (void)uploadPendingCrashReports;
 - (NSString *)devDeviceIdentifier;
 
+// Diagnostics (crash + performance reports): off until the player agrees
+- (BOOL)diagnosticsEnabled;
+- (BOOL)diagnosticsConsentAsked;
+- (void)setDiagnosticsEnabled:(BOOL)enabled;
+- (void)applyDiagnosticsState;
+- (void)askDiagnosticsConsentIfNeeded;
+- (void)uploadPerfLogWithTrigger:(NSString *)trigger;
+
 // Addon host support
 - (void)registerAddonPanelDelegate:(id<SFPAddonPanelDelegate>)delegate;
 - (NSArray *)panelDelegatesSnapshot;
@@ -1728,6 +1738,9 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
             if (done) {
                 done(YES);
             }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[SFPPrivateManager shared] askDiagnosticsConsentIfNeeded];
+            });
         }];
     }];
 }
@@ -1936,6 +1949,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     NSMutableArray *_tabButtons;
     UIView *_rewardsTabView;
     UIView *_accountTabView;
+    UISwitch *_diagSwitch;
     CGFloat _rewardsContentH;
     CGFloat _accountContentH;
     NSInteger _activeTab;
@@ -1964,6 +1978,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     [_tabButtons release]; _tabButtons = nil;
     [_rewardsTabView release]; _rewardsTabView = nil;
     [_accountTabView release]; _accountTabView = nil;
+    [_diagSwitch release]; _diagSwitch = nil;
     [_avatarLabel release]; _avatarLabel = nil;
     [_infoLabel release]; _infoLabel = nil;
     [_balanceValueLabel release]; _balanceValueLabel = nil;
@@ -2061,6 +2076,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
         _rateValueLabel.text = @"Sign in required";
     }
     _serverValueLabel.text = [NSString stringWithFormat:@"Endpoint: %@", [m serverURL]];
+    _diagSwitch.on = [m diagnosticsEnabled];
     [self refreshAddonFooterAndDelegates];
 }
 
@@ -2402,6 +2418,33 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
                                                       0)];
     ay += 52.0f;
 
+    // Diagnostics consent (crash + performance reports)
+    UIView *diagCard = SFPMaterialMakeCard(CGRectMake(pad, ay, innerW, 74.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
+    [diagCard addSubview:SFPMaterialMakeEyebrow(@"DIAGNOSTICS", CGRectMake(14.0f, 9.0f, innerW - 90.0f, 14.0f), SFP_M3_ON_SURFACE_VAR_HEX)];
+    UILabel *diagTitle = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 25.0f, innerW - 90.0f, 18.0f)];
+    diagTitle.backgroundColor = [UIColor clearColor];
+    diagTitle.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_HEX, 1.0f);
+    diagTitle.font = [UIFont boldSystemFontOfSize:13.0f];
+    diagTitle.text = @"Send crash & lag reports";
+    [diagCard addSubview:diagTitle];
+    [diagTitle release];
+    UILabel *diagSub = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 43.0f, innerW - 90.0f, 26.0f)];
+    diagSub.backgroundColor = [UIColor clearColor];
+    diagSub.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_MUTED_HEX, 1.0f);
+    diagSub.font = [UIFont systemFontOfSize:10.0f];
+    diagSub.numberOfLines = 2;
+    diagSub.text = @"Linked to your account, kept up to 30 days. Turning it off deletes what was sent.";
+    [diagCard addSubview:diagSub];
+    [diagSub release];
+    _diagSwitch = [[UISwitch alloc] init];
+    CGSize swSz = _diagSwitch.frame.size;
+    _diagSwitch.frame = CGRectMake(innerW - swSz.width - 14.0f, (74.0f - swSz.height) * 0.5f, swSz.width, swSz.height);
+    _diagSwitch.on = [[SFPPrivateManager shared] diagnosticsEnabled];
+    [_diagSwitch addTarget:self action:@selector(onDiagSwitch:) forControlEvents:UIControlEventValueChanged];
+    [diagCard addSubview:_diagSwitch];
+    [_accountTabView addSubview:diagCard];
+    ay += 84.0f;
+
     _accountContentH = ay + 6.0f;
     _accountTabView.frame = CGRectMake(0.0f, 0.0f, w, _accountContentH);
 
@@ -2464,6 +2507,14 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
 - (void)onRedeemSimoleons1M { [self redeemPack:@"simoleons_1m"]; }
 - (void)onRedeemLP500 { [self redeemPack:@"lp_500"]; }
 - (void)onRedeemVault { [self redeemPack:@"builder_vault"]; }
+
+- (void)onDiagSwitch:(UISwitch *)sw {
+    SFPPrivateManager *m = [SFPPrivateManager shared];
+    [m setDiagnosticsEnabled:sw.on];
+    [m setHUDStatus:(sw.on ? @"Diagnostics on: thank you!" : @"Diagnostics off: server copies deleted")
+           duration:3.0
+            isError:NO];
+}
 
 - (void)onSwitchAccount {
     [self dismissViewControllerAnimated:YES completion:^{
@@ -3441,8 +3492,122 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     }];
 }
 
+// ============================================================================
+// Diagnostics consent + performance reports
+// ============================================================================
+// Nothing is sent until the player agrees (asked once after signing in; Account tab switch).
+// Turning it off stops collection and asks the server to delete what it has stored.
 static volatile BOOL sSFPCrashUploadInFlight = NO;
 static volatile BOOL sSFPCrashUploadDone = NO;
+static NSString *const kSFPPrefDiagnosticsConsent = @"sfp_diagnostics_consent";
+static NSTimer *sSFPPerfTimer = nil;
+static double sSFPPerfLastUpload = 0.0;
+static BOOL sSFPPerfUploadInFlight = NO;
+static BOOL sSFPDiagAskShowing = NO;
+
+- (BOOL)diagnosticsConsentAsked {
+    return [[NSUserDefaults standardUserDefaults] objectForKey:kSFPPrefDiagnosticsConsent] != nil;
+}
+
+- (BOOL)diagnosticsEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kSFPPrefDiagnosticsConsent];
+}
+
+- (void)applyDiagnosticsState {
+    BOOL on = [self diagnosticsEnabled];
+    SFPProfilerSetEnabled(on, (SFPProfHookFn)SFPResolveMSHookFunction());
+    if (on && !sSFPPerfTimer) {
+        sSFPPerfLastUpload = CACurrentMediaTime();
+        sSFPPerfTimer = [[NSTimer timerWithTimeInterval:5.0 target:self selector:@selector(onPerfTick)
+                                               userInfo:nil repeats:YES] retain];
+        [[NSRunLoop mainRunLoop] addTimer:sSFPPerfTimer forMode:NSRunLoopCommonModes];
+    } else if (!on && sSFPPerfTimer) {
+        [sSFPPerfTimer invalidate];
+        [sSFPPerfTimer release];
+        sSFPPerfTimer = nil;
+    }
+}
+
+- (void)setDiagnosticsEnabled:(BOOL)enabled {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:enabled forKey:kSFPPrefDiagnosticsConsent];
+    [ud synchronize];
+    [self applyDiagnosticsState];
+    if ([self isLoggedIn]) {
+        NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                              [NSNumber numberWithBool:enabled], @"enabled",
+                              @SFP_CORE_BUILD_VERSION, @"tweak_version", nil];
+        [self requestPath:@"/private/diagnostics/consent" method:@"POST" body:body completion:nil];
+    }
+    if (enabled) {
+        sSFPCrashUploadDone = NO;
+        [self uploadPendingCrashReports];
+    }
+}
+
+- (void)askDiagnosticsConsentIfNeeded {
+    if ([self diagnosticsConsentAsked] || sSFPDiagAskShowing || ![self isLoggedIn]) return;
+    UIViewController *top = SFPTopViewController();
+    Class acCls = NSClassFromString(@"UIAlertController");
+    if (!top || !acCls) return;
+    sSFPDiagAskShowing = YES;
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"Help fix crashes and lag?"
+                         message:@"Send crash reports and performance data (frame times, memory, and where the game "
+                                 @"is busy) to this server, linked to your account. It is used only to fix bugs, kept "
+                                 @"up to 30 days, and you can turn it off any time in SFP > Account, which also "
+                                 @"deletes what was sent."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"No Thanks" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        sSFPDiagAskShowing = NO;
+        [self setDiagnosticsEnabled:NO];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Send Reports" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        sSFPDiagAskShowing = NO;
+        [self setDiagnosticsEnabled:YES];
+    }]];
+    [top presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onPerfTick {
+    if (![self diagnosticsEnabled] || [[UIApplication sharedApplication] applicationState] != UIApplicationStateActive) return;
+    double since = CACurrentMediaTime() - sSFPPerfLastUpload;
+    if (since >= 15.0 && SFPProfilerTakeSpikeFlag()) {
+        [self uploadPerfLogWithTrigger:@"spike"];
+    } else if (since >= 60.0) {
+        [self uploadPerfLogWithTrigger:@"periodic"];
+    }
+}
+
+- (void)uploadPerfLogWithTrigger:(NSString *)trigger {
+    if (sSFPPerfUploadInFlight || ![self diagnosticsEnabled]) return;
+    if ([trigger isEqualToString:@"mem_warning"] && CACurrentMediaTime() - sSFPPerfLastUpload < 12.0) return;
+    sSFPPerfUploadInFlight = YES;
+    sSFPPerfLastUpload = CACurrentMediaTime();
+    NSString *trig = [[trigger copy] autorelease];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        NSDictionary *window = SFPProfilerTakeWindow(NO);
+        if (!window) {
+            dispatch_async(dispatch_get_main_queue(), ^{ sSFPPerfUploadInFlight = NO; });
+            return;
+        }
+        NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:window];
+        [payload setObject:trig forKey:@"trigger"];
+        [payload setObject:[NSString stringWithUTF8String:sDeviceModel] forKey:@"device_model"];
+        [payload setObject:[NSString stringWithUTF8String:sIOSVersion] forKey:@"ios_version"];
+        [payload setObject:@SFP_CORE_BUILD_VERSION forKey:@"tweak_version"];
+        [payload setObject:[NSString stringWithUTF8String:(sAppVersion[0] ? sAppVersion : "5.26.1")] forKey:@"app_version"];
+        [payload setObject:[NSNumber numberWithBool:YES] forKey:@"consent"];
+        [payload retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self requestPath:@"/private/perf-log" method:@"POST" body:payload completion:^(NSDictionary *json, NSError *err) {
+                sSFPPerfUploadInFlight = NO;
+            }];
+            [payload release];
+        });
+    });
+}
+
 
 - (void)uploadNextCrashItemAtIndex:(NSUInteger)idx items:(NSArray *)items uploadedCount:(NSInteger)uploadedCount hadFailure:(BOOL)hadFailure {
     if (idx >= items.count) {
@@ -3529,6 +3694,7 @@ static volatile BOOL sSFPCrashUploadDone = NO;
             sigStr, @"signal",
             crashedAt, @"crashed_at",
             reportText, @"report",
+            [NSNumber numberWithBool:YES], @"consent",
             nil];
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3564,6 +3730,7 @@ static volatile BOOL sSFPCrashUploadDone = NO;
 
 - (void)uploadPendingCrashReports {
     if (sSFPCrashUploadInFlight || sSFPCrashUploadDone) return;
+    if (![self diagnosticsEnabled]) return; // reports stay on the device until the player opts in
     sSFPCrashUploadInFlight = YES;
     NSArray *sentSnapshot = [[NSUserDefaults standardUserDefaults] arrayForKey:@"sfp_uploaded_apple_crashes"] ?: [NSArray array];
     NSArray *alreadySent = [[NSArray alloc] initWithArray:sentSnapshot];
@@ -3639,6 +3806,13 @@ static volatile BOOL sSFPCrashUploadDone = NO;
 // ============================================================================
 - (void)onAppDidBecomeActive {
     SFPRecordBreadcrumbC("life", "didBecomeActive");
+    SFPProfilerSetAppActive(YES);
+    [self applyDiagnosticsState];
+    if ([self isLoggedIn] && ![self diagnosticsConsentAsked]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self askDiagnosticsConsentIfNeeded];
+        });
+    }
     SFPVerifyCrashSignalHandlers();
     if (!_heartbeatTimer) {
         _heartbeatTimer = [[NSTimer scheduledTimerWithTimeInterval:60.0
@@ -3676,6 +3850,7 @@ static volatile BOOL sSFPCrashUploadDone = NO;
 
 - (void)onAppDidEnterBackground {
     SFPRecordBreadcrumbC("life", "didEnterBackground");
+    SFPProfilerSetAppActive(NO);
     [_heartbeatTimer invalidate];
     [_heartbeatTimer release];
     _heartbeatTimer = nil;
@@ -3686,6 +3861,10 @@ static volatile BOOL sSFPCrashUploadDone = NO;
 
 - (void)onMemoryWarning {
     SFPRecordBreadcrumbC("mem", "warning_purge");
+    OSAtomicIncrement32(&sSFPProfMemWarnings);
+    if ([self diagnosticsEnabled]) {
+        [self uploadPerfLogWithTrigger:@"mem_warning"];
+    }
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     NSLog(@"[SFPPrivateCore] Low-memory warning: purged NSURLCache.");
 }

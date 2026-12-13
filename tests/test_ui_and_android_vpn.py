@@ -174,7 +174,7 @@ def test_android_vpn_sswan_guide_and_apk_routes(tmp_path: Path) -> None:
         apk_dir.mkdir(parents=True, exist_ok=True)
         (apk_dir / "sfp-v119-private.apk").write_bytes(b"PK\x03\x04dummy-apk")
 
-        client.post("/private/crash-report", json={"device_model": "iPad3,4", "report": "SIGSEGV test"})
+        client.post("/private/crash-report", json={"consent": True, "device_model": "iPad3,4", "report": "SIGSEGV test"})
 
         apk_resp = client.get("/tweak/sfp-v119-private.apk")
         assert apk_resp.status_code == 200
@@ -275,7 +275,7 @@ def test_db_cascade_deletes_and_admin_cleanup_endpoint(tmp_path: Path) -> None:
             st._conn.execute(
                 "INSERT INTO member_client_keys (client_key, member_id, device_info, last_seen) VALUES ('orphan-ck', 888888, '', 1.0)"
             )
-        client.post("/private/crash-report", json={"device_model": "iPad3,4", "report": "orphan crash"})
+        client.post("/private/crash-report", json={"consent": True, "device_model": "iPad3,4", "report": "orphan crash"})
         admin_html = client.get("/admin").text
         assert "cleanDatabase" in admin_html
 

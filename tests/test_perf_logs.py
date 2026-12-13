@@ -121,7 +121,7 @@ def test_http_perf_log_roundtrip(tmp_path: pathlib.Path) -> None:
     app = create_app(cfg)
     client = TestClient(app)
 
-    res = client.post("/private/perf-log", json={
+    res = client.post("/private/perf-log", json={"consent": True, 
         "trigger": "manual",
         "device_model": "iPad3,4",
         "ios_version": "10.3.3",
@@ -161,7 +161,7 @@ def test_http_perf_log_roundtrip(tmp_path: pathlib.Path) -> None:
 
     assert client.get("/admin/perf-logs").json()["total"] == 0
 
-    client.post("/private/perf-log", json={"trigger": "periodic", "frames": {"count": 100, "avg_fps": 30.0}})
+    client.post("/private/perf-log", json={"consent": True, "trigger": "periodic", "frames": {"count": 100, "avg_fps": 30.0}})
     del_all = client.delete("/admin/perf-logs")
     assert del_all.status_code == 200
     assert del_all.json()["deleted"] == 1

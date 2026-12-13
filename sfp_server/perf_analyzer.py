@@ -286,6 +286,23 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
                     f"mod={pc_mod}  sym={s.get('symbol') or '?'}  pc={s.get('unslid_pc') or '?'}  lr={lr_str}"
                 )
 
+    samples = record.get("samples") if isinstance(record.get("samples"), dict) else {}
+    total = int(_f(samples, "total"))
+    if total > 0:
+        in_game = int(_f(samples, "in_game"))
+        lines.append("")
+        lines.append(
+            f"=== WHERE THE {str(samples.get('thread') or 'render').upper()} THREAD SPENDS TIME "
+            f"({total} samples @ {int(_f(samples, 'hz'))} Hz, {100.0 * in_game / total:.0f}% in game code) ==="
+        )
+        for row in (samples.get("top_game_pcs") or [])[:20]:
+            if isinstance(row, dict):
+                n = int(_f(row, "n"))
+                lines.append(f"  {100.0 * n / total:5.1f}%  {n:6d}  SIMS3_UNIVERSAL+{row.get('pc') or '?'}")
+        mods = samples.get("other_modules") if isinstance(samples.get("other_modules"), dict) else {}
+        for name, n in sorted(mods.items(), key=lambda kv: -int(kv[1] or 0))[:8]:
+            lines.append(f"  {100.0 * int(n or 0) / total:5.1f}%  {int(n or 0):6d}  {name}")
+
     return "\n".join(lines) + "\n"
 
 

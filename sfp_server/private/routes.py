@@ -31,6 +31,7 @@ from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.dev_bridge import DevBridge
 from sfp_server.perf_analyzer import save_perf_log
 from sfp_server.private.catalog import resolve_product
+from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
 from sfp_server.scheduler import claim_daily_reward, get_daily_status
 from sfp_server.storage import ServerStorage
@@ -119,6 +120,7 @@ class CrashReportRequest(BaseModel):
     signal: str = ""
     crashed_at: str = ""
     report: str
+    consent: bool = False
 
 
 class PerfLogRequest(BaseModel):
@@ -139,6 +141,13 @@ class PerfLogRequest(BaseModel):
     hitches: list[dict[str, Any]] = []
     stalls: list[dict[str, Any]] = []
     plugins: list[str] = []
+    consent: bool = False
+
+
+class DiagnosticsConsentRequest(BaseModel):
+    token: str = ""
+    enabled: bool
+    tweak_version: str = ""
 
 
 class EquipTitleRequest(BaseModel):
@@ -1021,6 +1030,7 @@ def create_private_router(
         {core_deb_btn}
         {addons_deb_btn}
         <p style="font-size:11.5px;color:#94a3b8;margin:0"><b>Core:</b> accounts, cloud saves, neighbors, Playtime Store. <b>Addons:</b> train station &amp; park crash fixes, server weather (also on the town map).</p>
+        <p style="font-size:11.5px;color:#94a3b8;margin:6px 0 0"><b>Privacy:</b> crash and lag reports are off unless you agree in game. If you do, they are linked to your account, kept up to 30 days and used only to fix bugs. Turning them off in SFP &gt; Account deletes what was sent. Passwords are never sent; the game sends a hash instead.</p>
         {ipa_section_html}
       </div>
 
@@ -1280,6 +1290,11 @@ function pickSetupPlat(p) {{
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        if cfg.diagnostics_require_consent and not body.consent:
+            # Sent by a build that never asked the player: not stored. "ok" so old
+            # clients delete their local copy instead of retrying forever.
+            request.state.capture_note = "Crash report discarded (no consent)"
+            return {"ok": True, "duplicate": False, "discarded": "no_consent"}
         report_text = body.report.strip()
         if not report_text:
             raise HTTPException(status_code=400, detail="report cannot be empty")
@@ -1357,6 +1372,9 @@ function pickSetupPlat(p) {{
                 return False, fname, len(payload_bytes)
 
         is_dup, saved_name, size_bytes = await asyncio.to_thread(_write_atomic)
+        await asyncio.to_thread(
+            prune_old_reports, cfg.crashes_dir, cfg.perf_logs_dir, days=cfg.diagnostics_retention_days
+        )
         if is_dup:
             return {"ok": True, "duplicate": True, "id": saved_name}
         request.state.capture_note = f"Crash report saved: {saved_name}"
@@ -1371,18 +1389,54 @@ function pickSetupPlat(p) {{
         )
         return {"ok": True, "duplicate": False, "id": saved_name, "size_bytes": size_bytes}
 
+    @router.post("/private/diagnostics/consent", response_model=None)
+    async def private_diagnostics_consent(
+        body: DiagnosticsConsentRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any] | Response:
+        """Record the player's choice; turning diagnostics off deletes their stored reports."""
+        tok = _extract_token(explicit_token=body.token, authorization=authorization)
+        acct = storage.get_private_account_by_token(tok)
+        if acct is None:
+            return _unauth_response()
+        import json as _json
+
+        record = {
+            "enabled": bool(body.enabled),
+            "at": int(time.time()),
+            "tweak_version": (body.tweak_version or "")[:32],
+        }
+        storage.set_kv(f"diagnostics_consent:{int(acct['account_id'])}", _json.dumps(record))
+        removed = {"crash_reports": 0, "perf_logs": 0}
+        if not body.enabled:
+            removed = await asyncio.to_thread(
+                delete_reports_for_user, cfg.crashes_dir, cfg.perf_logs_dir, str(acct["username"])
+            )
+        request.state.capture_note = (
+            f"Diagnostics consent user={acct['username']} enabled={record['enabled']}"
+            + (f" deleted={removed['crash_reports']}c/{removed['perf_logs']}p" if not body.enabled else "")
+        )
+        return {"ok": True, "enabled": record["enabled"], "deleted": removed}
+
     @router.post("/private/perf-log")
     async def private_perf_log(
         body: PerfLogRequest,
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        if cfg.diagnostics_require_consent and not body.consent:
+            request.state.capture_note = "Perf log discarded (no consent)"
+            return {"ok": True, "discarded": "no_consent"}
         payload = body.model_dump()
         tok = _extract_token(explicit_token=body.token, authorization=authorization)
         acct = storage.get_private_account_by_token(tok) if tok else None
         username = str(acct["username"]) if acct else "anonymous"
         member_id = str(acct.get("member_id") or "") if acct else ""
         payload.pop("token", None)
+        await asyncio.to_thread(
+            prune_old_reports, cfg.crashes_dir, cfg.perf_logs_dir, days=cfg.diagnostics_retention_days
+        )
 
         record = await asyncio.to_thread(
             save_perf_log,

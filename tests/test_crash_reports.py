@@ -25,7 +25,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
         assert cfg.crashes_dir.is_dir()
 
         # Empty report rejected
-        empty_resp = client.post("/private/crash-report", json={"report": "   \n  "})
+        empty_resp = client.post("/private/crash-report", json={"consent": True, "report": "   \n  "})
         assert empty_resp.status_code == 400
 
         # Anonymous pre-login crash report succeeds
@@ -37,7 +37,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
         )
         r1 = client.post(
             "/private/crash-report",
-            json={
+            json={"consent": True, 
                 "source": "signal",
                 "filename": "crash_1234_sig10.txt",
                 "device_model": "iPad3,4",
@@ -65,7 +65,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
         # Duplicate report does not create a second file
         r_dup = client.post(
             "/private/crash-report",
-            json={"device_model": "iPad3,4", "report": sample_report},
+            json={"consent": True, "device_model": "iPad3,4", "report": sample_report},
         )
         assert r_dup.status_code == 200
         assert r_dup.json() == {"ok": True, "duplicate": True, "id": crash_id}
@@ -79,7 +79,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
         r_auth = client.post(
             "/private/crash-report",
             headers={"Authorization": f"Bearer {tok}"},
-            json={
+            json={"consent": True, 
                 "source": "exception",
                 "device_model": "iPhone2,1",
                 "ios_version": "6.1.6",
@@ -98,7 +98,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
         big_report = "X" * 1_100_000
         r_big = client.post(
             "/private/crash-report",
-            json={"source": "apple_ips", "device_model": "iPad3,4", "report": big_report},
+            json={"consent": True, "source": "apple_ips", "device_model": "iPad3,4", "report": big_report},
         )
         assert r_big.status_code == 200
         d_big = r_big.json()
@@ -113,12 +113,12 @@ def test_admin_crashes_list_get_download_and_delete(tmp_path: Path) -> None:
     with TestClient(create_app(cfg)) as client:
         r1 = client.post(
             "/private/crash-report",
-            json={"device_model": "iPhone2,1", "report": "First crash\nLine 2\n"},
+            json={"consent": True, "device_model": "iPhone2,1", "report": "First crash\nLine 2\n"},
         ).json()
         time.sleep(0.02)
         r2 = client.post(
             "/private/crash-report",
-            json={"device_model": "iPad3,4", "report": "Second crash\nLine 2\n"},
+            json={"consent": True, "device_model": "iPad3,4", "report": "Second crash\nLine 2\n"},
         ).json()
 
         listed = client.get("/admin/crashes").json()

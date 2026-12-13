@@ -31,6 +31,7 @@
 
 #define SFP_NODE_OFF_PARENT     0x44U          // scene2d::Node parent (event bubbling walks it)
 #define SFP_NODE_OFF_VISIBLE    0x70U          // u8 visible
+#define SFP_VT_SCROLLABLE       0x0121c69cUL   // im::app::Scrollable (unslid first-slot vtable)
 #define SFP_BUY_MAX_ITEMS       4096U
 
 static NSString *const kSFPPrefNativeBuyCatalog = @"sfp_native_buy_catalog";
@@ -143,14 +144,16 @@ static BOOL SFPBuyCatalogEnabledPref(void) {
     return v ? [v boolValue] : NO;   // off by default until thumbnails land (stage 2)
 }
 
-// On screen = the list and every ancestor have their visible flag set. (Comparing against
-// the root seen at populate failed: the first populate runs before the buy panel is attached.)
+// On screen = the list and every ancestor have their visible flag set, except the list's
+// Scrollable container: the game hides that ~90 ms after populate because the list has no
+// cards (device trace 2.6.11: list > Scrollable(v=0) > LayoutWidget > LayoutWidget > layer).
 static BOOL SFPBuyListOnScreen(void *list) {
     if (!list) return NO;
     uint8_t *n = (uint8_t *)list;
     int depth = 0;
     for (; n && depth < 64; depth++) {
-        if (*(volatile uint8_t *)(n + SFP_NODE_OFF_VISIBLE) == 0) return NO;
+        BOOL scroller = (depth > 0 && *(uintptr_t *)n - sSFPBuySlide == SFP_VT_SCROLLABLE);
+        if (!scroller && *(volatile uint8_t *)(n + SFP_NODE_OFF_VISIBLE) == 0) return NO;
         n = *(uint8_t *volatile *)(n + SFP_NODE_OFF_PARENT);
     }
     return n == NULL && depth >= 2;
@@ -492,8 +495,8 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithRed:0.93f green:0.96f blue:0.99f alpha:0.97f];
-        self.layer.cornerRadius = 14.0f;
+        self.backgroundColor = [UIColor colorWithRed:0.20f green:0.64f blue:0.80f alpha:1.0f];   // stock strip blue
+        self.layer.cornerRadius = 4.0f;
         self.hidden = YES;
         UICollectionViewFlowLayout *fl = [[[UICollectionViewFlowLayout alloc] init] autorelease];
         fl.scrollDirection = UICollectionViewScrollDirectionHorizontal;
@@ -527,12 +530,23 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
     }
     [w bringSubviewToFront:self];
     CGRect wb = w.bounds;
-    CGFloat h = MIN(MAX(wb.size.height * 0.24f, 170.0f), 240.0f);
-    self.frame = CGRectMake(8.0f, wb.size.height - h - 8.0f, wb.size.width - 16.0f, h);
+    CGFloat W = MAX(wb.size.width, wb.size.height), H = MIN(wb.size.width, wb.size.height);
+    CGFloat h;
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        // The stock iPad item strip (measured on iPad 4): x 11.1%..88.9%, y 79.6%..99.3%,
+        // between the Furniture/House and Outdoors/Inventory buttons, below the category tabs.
+        h = floorf(H * 0.190f);
+        self.frame = CGRectMake(floorf(W * 0.113f), floorf(H * 0.800f), floorf(W * 0.774f), h);
+    } else {
+        h = MIN(MAX(H * 0.24f, 120.0f), 200.0f);
+        self.frame = CGRectMake(8.0f, H - h - 8.0f, W - 16.0f, h);
+    }
     _cv.frame = self.bounds;
     UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)_cv.collectionViewLayout;
-    CGFloat cellH = h - 20.0f;
-    fl.itemSize = CGSizeMake(MIN(150.0f, cellH * 0.85f), cellH);
+    CGFloat cellH = h - 16.0f;
+    fl.sectionInset = UIEdgeInsetsMake(8.0f, 8.0f, 8.0f, 8.0f);
+    fl.minimumLineSpacing = 8.0f;
+    fl.itemSize = CGSizeMake(MIN(140.0f, floorf(cellH * 0.95f)), cellH);
 }
 
 - (void)updateShown {

@@ -1099,6 +1099,50 @@ def test_ios_rig_entry_copy_guard_repairs_only_zeroed_empty_strings() -> None:
     assert '"rig entry (before repair)"' in addons_src
 
 
+def test_ios_skinned_mesh_guard_matches_real_binary() -> None:
+    import os
+    import re
+    import struct
+    import zipfile
+
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert "#define SFP_SKM_DTOR_ADDR     0x00cacc74UL" in addons_src
+    assert "return sOrigSkinnedMeshDtor(mesh);" in addons_src
+    # A bad bone vector is detached, never written into
+    assert "w[SFP_SKM_BONES_OFF / 4] = 0;\n            w[SFP_SKM_BONES_OFF / 4 + 1] = 0;" in addons_src
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    segs = {}
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 28
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 1:
+            segname = data[off + 8:off + 24].rstrip(b"\0").decode()
+            segs[segname] = struct.unpack_from("<IIII", data, off + 24)
+        off += size
+
+    def word(va: int) -> int:
+        for vmaddr, _vs, foff, fsize in segs.values():
+            if vmaddr <= va < vmaddr + fsize:
+                return struct.unpack_from("<I", data, foff + va - vmaddr)[0]
+        raise AssertionError(hex(va))
+
+    m = re.search(r"SFPVerifyWords4\(slide \+ SFP_SKM_DTOR_ADDR, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U\)", addons_src)
+    assert m
+    assert [word(0xCACC74 + 4 * i) for i in range(4)] == [int(g, 16) for g in m.groups()]
+    # m3g::SkinnedMesh vtable: slot 1 is the deleting dtor that calls 0xcacc74
+    assert word(0x124BC1C + 4) == 0xCACE00
+    text, data_seg = segs["__TEXT"], segs["__DATA"]
+    assert text[0] + text[1] == int(re.search(r"SFP_GAME_TEXT_END\s+(0x[0-9A-Fa-f]+)UL", addons_src).group(1), 16)
+    assert data_seg[0] + data_seg[1] == int(re.search(r"SFP_GAME_DATA_END\s+(0x[0-9A-Fa-f]+)UL", addons_src).group(1), 16)
+
+
 def test_backport_pulls_missing_quest_icons_from_v119_base_pack() -> None:
     tool = Path(__file__).resolve().parent.parent / "tools" / "backport_v119_to_5261.py"
     if not tool.is_file():
@@ -1148,7 +1192,7 @@ def test_ios_addons_hook_prologues_match_real_binary() -> None:
             addr = defines[t] if t in defines else int(t.rstrip("UL"), 16)
         checks.append((addr, [int(m.group(i), 16) for i in range(2, 6)]))
     # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
-    assert len(checks) == 11
+    assert len(checks) == 12
     assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
     if _read_5261_words(0x0003A25C, 1) is None:
         pytest.skip("SFP_IPA_5261_PATH not set")

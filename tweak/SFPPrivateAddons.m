@@ -29,7 +29,7 @@
 #import "SFPAddonAPI.h"
 
 #ifndef SFP_TWEAK_VERSION
-#define SFP_TWEAK_VERSION "2.6.5" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#define SFP_TWEAK_VERSION "2.6.6" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
 #endif
 #ifndef SFP_ADDONS_BUILD_VERSION
 #define SFP_ADDONS_BUILD_VERSION SFP_TWEAK_VERSION
@@ -277,6 +277,103 @@ static void sfp_RigEntryCopy(void *inst, void *entry) {
         }
     }
     sOrigRigEntryCopy(inst, entry);
+}
+
+// ============================================================================
+// 2b. Skinned mesh teardown guard (use-after-free in m3g::SkinnedMesh dtor)
+// ============================================================================
+// 0x00cacc74 is m3g::SkinnedMesh's destructor (vtable 0x0124bc1c). It drops
+// refcounted engine objects held at +0x1a4, +0x1c8, +0x1cc and in a vector of
+// 0x40-byte bone entries at +0x1a8/+0x1ac/+0x1b0 (entry word 0 = object), by
+// calling obj->vtable[2] (release, returns 1 on last ref) then vtable[1].
+// Seen on two devices (2.6.5, 2026-12-13): a bone entry pointing at freed memory
+// (vtable word in the heap -> blx 0) and a bone vector whose storage had been
+// reused (entry word 0 = float data -> fault at 0x00cacd80). The guard checks
+// every pointer the destructor will follow before it runs. A bad single ref is
+// cleared; a bad bone vector is detached whole (begin/end/cap = 0) so nothing is
+// written into memory that may now belong to someone else. Both leak a little
+// instead of crashing.
+#define SFP_SKM_DTOR_ADDR     0x00cacc74UL
+#define SFP_SKM_BONES_OFF     0x1a8U
+#define SFP_SKM_BONE_SIZE     0x40U
+#define SFP_SKM_MAX_BONES     1024U
+#define SFP_GAME_TEXT_START   0x00004000UL
+#define SFP_GAME_TEXT_END     0x0120c000UL
+#define SFP_GAME_DATA_END     0x01358000UL
+
+typedef void *(*SFPSkinnedMeshDtorFn)(void *mesh);
+static SFPSkinnedMeshDtorFn sOrigSkinnedMeshDtor = NULL;
+static volatile int32_t sSFPSkmRepairs = 0;
+
+static BOOL sfp_addon_safe_read32(uint32_t addr, uint32_t *out) {
+    if (addr < 0x1000U || (addr & 3U)) return NO;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, 4, (vm_address_t)out, &got);
+    return (kr == KERN_SUCCESS && got == 4);
+}
+
+// A live engine object: readable, vtable inside the game's __DATA/__TEXT data,
+// release and delete slots pointing into the game's code.
+static BOOL sfp_skm_object_ok(uint32_t obj) {
+    if (obj == 0) return YES;
+    uint32_t vt = 0, fnDelete = 0, fnRelease = 0;
+    if (!sfp_addon_safe_read32(obj, &vt)) return NO;
+    if (vt < sSFPSlide + SFP_GAME_TEXT_START || vt >= sSFPSlide + SFP_GAME_DATA_END) return NO;
+    if (!sfp_addon_safe_read32(vt + 4U, &fnDelete) || !sfp_addon_safe_read32(vt + 8U, &fnRelease)) return NO;
+    uint32_t lo = (uint32_t)(sSFPSlide + SFP_GAME_TEXT_START), hi = (uint32_t)(sSFPSlide + SFP_GAME_TEXT_END);
+    return (fnDelete >= lo && fnDelete < hi && fnRelease >= lo && fnRelease < hi);
+}
+
+static void sfp_skm_note(void *mesh, const char *what, uint32_t a, uint32_t b) {
+    int32_t n = OSAtomicIncrement32Barrier(&sSFPSkmRepairs);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s mesh=%p %x %x (#%d)", what, mesh, (unsigned)a, (unsigned)b, (int)n);
+    SFPAddonBreadcrumb("skm_guard", msg);
+}
+
+static void *sfp_SkinnedMeshDtor(void *mesh) {
+    if (mesh) {
+        volatile uint32_t *w = (volatile uint32_t *)mesh;
+        static const uint32_t kRefOffs[3] = { 0x1a4U, 0x1c8U, 0x1ccU };
+        for (int i = 0; i < 3; i++) {
+            uint32_t obj = w[kRefOffs[i] / 4];
+            if (!sfp_skm_object_ok(obj)) {
+                sfp_skm_note(mesh, "dropped ref", kRefOffs[i], obj);
+                w[kRefOffs[i] / 4] = 0;
+            }
+        }
+        uint32_t b = w[SFP_SKM_BONES_OFF / 4], e = w[SFP_SKM_BONES_OFF / 4 + 1], c = w[SFP_SKM_BONES_OFF / 4 + 2];
+        BOOL bad = NO;
+        if (b != 0 || e != 0) {
+            if (e < b || c < e || ((e - b) % SFP_SKM_BONE_SIZE) != 0 ||
+                (e - b) / SFP_SKM_BONE_SIZE > SFP_SKM_MAX_BONES) {
+                bad = YES;
+            }
+            for (uint32_t p = b; !bad && p < e; p += SFP_SKM_BONE_SIZE) {
+                uint32_t obj = 0;
+                if (!sfp_addon_safe_read32(p, &obj) || !sfp_skm_object_ok(obj)) bad = YES;
+            }
+        }
+        if (bad) {
+            volatile uint32_t snap[64];
+            for (uint32_t i = 0; i < 64; i++) snap[i] = 0;
+            snap[0] = (uint32_t)(uintptr_t)mesh; snap[1] = b; snap[2] = e; snap[3] = c;
+            for (uint32_t i = 0; i < 60 && b + i * 4U < e; i++) {
+                uint32_t v = 0;
+                if (!sfp_addon_safe_read32(b + i * 4U, &v)) break;
+                snap[4 + i] = v;
+            }
+            if (!sSFPCrashAttachSnapshot) {
+                sSFPCrashAttachSnapshot = (SFPCrashAttachFn)dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot");
+            }
+            if (sSFPCrashAttachSnapshot) sSFPCrashAttachSnapshot(2, "skinned mesh bones (detached)", (const void *)snap, sizeof(snap));
+            sfp_skm_note(mesh, "detached bones", b, (e >= b) ? (e - b) / SFP_SKM_BONE_SIZE : 0);
+            w[SFP_SKM_BONES_OFF / 4] = 0;
+            w[SFP_SKM_BONES_OFF / 4 + 1] = 0;
+            w[SFP_SKM_BONES_OFF / 4 + 2] = 0;
+        }
+    }
+    return sOrigSkinnedMeshDtor(mesh);
 }
 
 // ============================================================================
@@ -653,6 +750,12 @@ static void SFPInstallGameHooks(void) {
     // 2. Park: rig entry copy guard
     if (SFPVerifyWords4(slide + SFP_RIG_COPY_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xed2d8b02U)) {
         hookFn((void *)(slide + SFP_RIG_COPY_ADDR), (void *)sfp_RigEntryCopy, (void **)&sOrigRigEntryCopy);
+        hooked++;
+    }
+
+    // 2b. Skinned mesh teardown guard
+    if (SFPVerifyWords4(slide + SFP_SKM_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe1a08000U)) {
+        hookFn((void *)(slide + SFP_SKM_DTOR_ADDR), (void *)sfp_SkinnedMeshDtor, (void **)&sOrigSkinnedMeshDtor);
         hooked++;
     }
 

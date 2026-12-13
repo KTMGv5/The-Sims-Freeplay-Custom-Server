@@ -68,8 +68,9 @@ def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
     recs: list[str] = []
 
     sig_stalls = [s for s in stalls if isinstance(s, dict) and _f(s, "duration_ms") >= 350.0]
-    rl_stalls = [s for s in sig_stalls if str(s.get("thread") or "main").lower() == "run_loop"]
-    main_stalls = [s for s in sig_stalls if str(s.get("thread") or "main").lower() != "run_loop"]
+    # "render" (2.6.5+ profiler) and "run_loop" (older tweaks) both name the game's Run Loop thread
+    rl_stalls = [s for s in sig_stalls if str(s.get("thread") or "main").lower() in ("run_loop", "render")]
+    main_stalls = [s for s in sig_stalls if str(s.get("thread") or "main").lower() not in ("run_loop", "render")]
     worst_rl = max((_f(s, "duration_ms") for s in rl_stalls), default=0.0)
     worst_main = max((_f(s, "duration_ms") for s in main_stalls), default=0.0)
     worst_stall = max(worst_rl, worst_main)
@@ -94,9 +95,9 @@ def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
     if (present_ms >= 18.0 and present_ms > work_ms * 1.25) or (0 < avg_fps < 24.0 and present_ms >= 15.0):
         scores["GPU_FILL_RATE"] = 60.0 + present_ms
         findings.append(f"GPU fragment/present time dominates frame budget (present={present_ms:.1f}ms vs CPU work={work_ms:.1f}ms)")
-        if not cfg.get("render_scale_downscaled"):
+        if "render_scale_downscaled" in cfg and not cfg.get("render_scale_downscaled"):
             recs.append("Enable Render Scale: 1.5x or 1.0x in SFP Addons to cut Retina pixel fill cost")
-        if not cfg.get("turbo_mode"):
+        if "turbo_mode" in cfg and not cfg.get("turbo_mode"):
             recs.append("Enable Turbo Mode (RGB565 framebuffer) in SFP Addons")
         if cfg.get("fps_60"):
             recs.append("Switch 60 FPS -> 30 FPS mode for steadier frame pacing")
@@ -120,7 +121,7 @@ def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
     if peak_tex >= 15 or tex_kb_sec >= 2048.0:
         scores["TEXTURE_STUTTER"] = min(95.0, 50.0 + peak_tex / 8.0)
         findings.append(f"Texture upload bursts (peak={peak_tex} textures/frame, rate={tex_kb_sec:.0f} KB/s)")
-        if not cfg.get("vram_saver"):
+        if "vram_saver" in cfg and not cfg.get("vram_saver"):
             recs.append("Enable VRAM Saver: ON in SFP Addons to drop largest mip levels")
 
     if avg_draws >= 400.0:
@@ -133,7 +134,7 @@ def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
         findings.append(
             f"Memory pressure detected (app={ram_mb} MB / phys={phys_mb} MB, host_free={host_free_mb} MB, warnings={mem_warns})"
         )
-        if not cfg.get("vram_saver"):
+        if "vram_saver" in cfg and not cfg.get("vram_saver"):
             recs.append("Enable VRAM Saver: ON & keep Render Scale at 1.0x/1.5x to prevent iOS jetsam/paging stutters")
 
     bg_hot = [
@@ -229,7 +230,11 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
         *tex_split_lines,
         "",
         "=== MEMORY & CPU ===",
-        f"RAM: app={_i(mem, 'ram_mb')} MB (peak={_i(mem, 'peak_ram_mb')} MB, virt={_i(mem, 'virtual_mb')} MB)  Host Free={_i(mem, 'host_free_mb')} MB  Phys={_i(mem, 'phys_mem_mb')} MB  Warnings={_i(mem, 'memory_warnings')}",
+        f"RAM: app={_i(mem, 'ram_mb')} MB (peak={_i(mem, 'peak_ram_mb')} MB"
+        + (f", virt={_i(mem, 'virtual_mb')} MB" if _i(mem, 'virtual_mb') else "")
+        + f")  Host Free={_i(mem, 'host_free_mb')} MB"
+        + (f"  Phys={_i(mem, 'phys_mem_mb')} MB" if _i(mem, 'phys_mem_mb') else "")
+        + f"  Warnings={_i(mem, 'memory_warnings')}",
         f"CPU: total={_f(cpu, 'total_cpu_pct'):.1f}%  main_thread={_f(cpu, 'main_thread_cpu_pct'):.1f}%  threads={_i(cpu, 'thread_count')}",
     ])
     if threads:
@@ -238,11 +243,12 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
             if isinstance(t, dict):
                 lines.append(f"  - {t.get('name') or t.get('id')} {'[MAIN]' if t.get('is_main') else ''}: {_f(t, 'cpu_pct'):.1f}% cpu")
 
-    lines.extend([
-        "",
-        "=== ACTIVE CONFIG & PLUGINS ===",
-        f"60FPS={cfg.get('fps_60')}  RenderScale={cfg.get('render_scale')} (downscaled={cfg.get('render_scale_downscaled')})  Turbo={cfg.get('turbo_mode')}  VRAMSaver={cfg.get('vram_saver')}  PerfGraph={cfg.get('perf_graph')}  Bridge={cfg.get('engine_bridge')}",
-    ])
+    if cfg:
+        lines.extend([
+            "",
+            "=== ACTIVE CONFIG & PLUGINS ===",
+            f"60FPS={cfg.get('fps_60')}  RenderScale={cfg.get('render_scale')} (downscaled={cfg.get('render_scale_downscaled')})  Turbo={cfg.get('turbo_mode')}  VRAMSaver={cfg.get('vram_saver')}  PerfGraph={cfg.get('perf_graph')}  Bridge={cfg.get('engine_bridge')}",
+        ])
     if plugins:
         lines.append("Plugins: " + ", ".join(str(p) for p in plugins))
 
@@ -261,7 +267,7 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
         for h in hitches:
             if isinstance(h, dict):
                 split_tag = ""
-                if "tex2d_ops" in h or "comp_tex_ops" in h or "max_tex_dim" in h:
+                if _i(h, "tex2d_ops") or _i(h, "comp_tex_ops") or _i(h, "max_tex_dim"):
                     split_tag = (
                         f" [2d={_i(h, 'tex2d_ops')}({_i(h, 'tex2d_kb')}KB) "
                         f"comp={_i(h, 'comp_tex_ops')}({_i(h, 'comp_tex_kb')}KB) "
@@ -269,7 +275,8 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
                     )
                 lines.append(
                     f"  t+{_f(h, 'offset_sec'):.1f}s  dt={_f(h, 'dt_ms'):.1f}ms (work={_f(h, 'work_ms'):.1f}ms, present={_f(h, 'present_ms'):.1f}ms)  "
-                    f"draws={_i(h, 'draws')}  tex={_i(h, 'tex_ops')} ({_i(h, 'tex_kb')}KB){split_tag}  ram={_i(h, 'ram_mb')}MB"
+                    f"draws={_i(h, 'draws')}  tex={_i(h, 'tex_ops')} ({_i(h, 'tex_kb')}KB){split_tag}"
+                    + (f"  ram={_i(h, 'ram_mb')}MB" if _i(h, 'ram_mb') else "")
                 )
 
     if stalls:

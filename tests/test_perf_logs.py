@@ -220,3 +220,16 @@ def test_run_loop_stall_and_split_reporting() -> None:
     assert "thread=run_loop" in txt
     assert "lr=SIMS3_UNIVERSAL+0x00d96610" in txt
 
+
+
+def test_http_perf_log_accepts_trace_only_upload(tmp_path: pathlib.Path) -> None:
+    """The Addons buy-catalog trace reuses /private/perf-log with only a few fields."""
+    cfg = ServerSettings(data_dir=tmp_path / "data", assets_dir=tmp_path / "assets", certs_dir=tmp_path / "certs")
+    client = TestClient(create_app(cfg))
+    res = client.post("/private/perf-log", json={
+        "trigger": "buycat_trace", "tweak_version": "2.6.11", "ios_version": "8.4.1", "consent": True,
+        "trace": ["  0.000 populate list=0x1 gen=1", "  0.016 tick vis=0 gen=1 chain=1229ae8/1/0"],
+    })
+    assert res.status_code == 200 and res.json()["ok"] is True
+    saved = list(cfg.perf_logs_dir.glob("*.json"))
+    assert len(saved) == 1 and "populate list=0x1" in saved[0].read_text()

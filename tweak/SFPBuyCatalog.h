@@ -65,6 +65,77 @@ static int sSFPBuyTapFlag = 0;
 static BOOL sSFPBuyTapPending = NO;
 
 static void SFPBuyCatalogPostItems(NSArray *items, int32_t gen);
+static uintptr_t sSFPBuySlide = 0;
+
+// ---------------------------------------------------------------------------
+// Temporary event trace (beta): uploaded with the perf reports only when the
+// player has diagnostics turned on. Helps line up our overlay with the game UI.
+// ---------------------------------------------------------------------------
+static pthread_mutex_t sSFPBuyTraceLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray *sSFPBuyTrace = nil;
+static BOOL sSFPBuyTraceFlushQueued = NO;
+static CFAbsoluteTime sSFPBuyTraceT0 = 0;
+static void SFPBuyTraceFlush(void);
+
+static void SFPBuyTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void SFPBuyTrace(const char *fmt, ...) {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"sfp_diagnostics_consent"]) return;
+    char buf[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL schedule = NO;
+    pthread_mutex_lock(&sSFPBuyTraceLock);
+    if (!sSFPBuyTrace) { sSFPBuyTrace = [[NSMutableArray alloc] init]; sSFPBuyTraceT0 = now; }
+    if ([sSFPBuyTrace count] < 400) {
+        [sSFPBuyTrace addObject:[NSString stringWithFormat:@"%7.3f %s", now - sSFPBuyTraceT0, buf]];
+    }
+    if (!sSFPBuyTraceFlushQueued) { sSFPBuyTraceFlushQueued = YES; schedule = YES; }
+    pthread_mutex_unlock(&sSFPBuyTraceLock);
+    if (schedule) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SFPBuyTraceFlush();
+        });
+    }
+}
+
+static void SFPBuyTraceFlush(void) {
+    NSArray *lines = nil;
+    pthread_mutex_lock(&sSFPBuyTraceLock);
+    lines = [sSFPBuyTrace autorelease];
+    sSFPBuyTrace = nil;
+    sSFPBuyTraceFlushQueued = NO;
+    pthread_mutex_unlock(&sSFPBuyTraceLock);
+    SFPAddonHost *h = SFPHost();
+    if (![lines count] || !h) return;
+    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [h authToken] ?: @"", @"token",
+                          @"buycat_trace", @"trigger",
+                          [[UIDevice currentDevice] systemVersion] ?: @"", @"ios_version",
+                          @SFP_TWEAK_VERSION, @"tweak_version",
+                          [NSNumber numberWithBool:YES], @"consent",
+                          lines, @"trace",
+                          nil];
+    [h sendJSONToPath:@"/private/perf-log" method:@"POST" body:body completion:nil];
+}
+
+// "vt v f" per node from the list up to the root (vt unslid; v = +0x70; f = flags +0x20).
+static void SFPBuyChainString(void *list, char *out, size_t cap) {
+    size_t used = 0;
+    out[0] = 0;
+    uint8_t *n = (uint8_t *)list;
+    for (int depth = 0; n && depth < 24 && used + 40 < cap; depth++) {
+        uintptr_t vt = *(uintptr_t *)n;
+        int w = snprintf(out + used, cap - used, "%s%lx/%u/%x", depth ? " > " : "",
+                         (unsigned long)(vt - sSFPBuySlide), (unsigned)n[SFP_NODE_OFF_VISIBLE],
+                         (unsigned)*(uint32_t *)(n + 0x20));
+        if (w < 0) break;
+        used += (size_t)w;
+        n = *(uint8_t **)(n + SFP_NODE_OFF_PARENT);
+    }
+}
 static void SFPBuyCatalogPostVisible(BOOL visible, int32_t gen);
 
 static BOOL SFPBuyCatalogEnabledPref(void) {
@@ -123,6 +194,12 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
         sSFPBuyCaptured = nil;
 
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
+        {
+            char chain[480];
+            SFPBuyChainString(list, chain, sizeof(chain));
+            SFPBuyTrace("populate list=%p gen=%d mask=%08x/%08x flag=%d enum=%d items=%u chain=%s", list, (int)gen,
+                        (unsigned)mask[0], (unsigned)mask[1], flag, (int)sSFPBuyEnumRan, (unsigned)[items count], chain);
+        }
         if (!sSFPBuyEnumRan) {
             // Special tabs (e.g. specials/social) build their cards another way: stock UI.
             sSFPBuyList = NULL;
@@ -143,6 +220,7 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
 // Inventory tab on the same list: the stock inventory cards are shown, hide ours.
 static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
     sOrigBuyInvPopulate(list, mask);
+    SFPBuyTrace("inventory list=%p ours=%d", list, (int)(list == sSFPBuyList));
     if (list && list == sSFPBuyList) {
         sSFPBuyList = NULL;
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
@@ -151,6 +229,7 @@ static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
 }
 
 static void *sfp_BuyListDtor(void *list) {
+    SFPBuyTrace("dtor list=%p ours=%d", list, (int)(list == sSFPBuyList));
     if (list && list == sSFPBuyList) {
         sSFPBuyList = NULL;
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
@@ -167,6 +246,9 @@ static void SFPBuyCatalogTick(void) {
     BOOL vis = SFPBuyListOnScreen(list);
     if ((int)vis != sSFPBuyLastVisible) {
         sSFPBuyLastVisible = (int)vis;
+        char chain[480];
+        SFPBuyChainString(list, chain, sizeof(chain));
+        SFPBuyTrace("tick vis=%d gen=%d chain=%s", (int)vis, (int)gen, chain);
         SFPBuyCatalogPostVisible(vis, gen);
     }
     void *ot = NULL;
@@ -196,6 +278,7 @@ static void SFPBuyCatalogQueueTap(int32_t gen, void *ot, int fromInventory) {
 // Returns the number of hooks installed (0 when the binary does not match).
 static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) {
     sSFPBuyCatalogOn = SFPBuyCatalogEnabledPref();
+    sSFPBuySlide = slide;
     BOOL ok =
         SFPVerifyWords4(slide + SFP_BUY_POPULATE_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0e8U) &&
         SFPVerifyWords4(slide + SFP_BUY_INV_POPULATE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0a0U) &&
@@ -454,6 +537,10 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 
 - (void)updateShown {
     BOOL show = sSFPBuyCatalogOn && _haveItems && _listVisible && !_suppressedByTap;
+    if (show != !self.hidden) {
+        SFPBuyTrace("ui show=%d have=%d listVis=%d tapSup=%d gen=%d", (int)show, (int)_haveItems, (int)_listVisible,
+                    (int)_suppressedByTap, (int)_gen);
+    }
     if (show) [self layoutInWindow];
     self.hidden = !show;
 }
@@ -474,6 +561,7 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 }
 
 - (void)setListVisible:(BOOL)visible gen:(int32_t)gen {
+    SFPBuyTrace("ui setListVisible=%d gen=%d cur=%d", (int)visible, (int)gen, (int)_gen);
     if (gen < _gen) return;
     if (visible && !_listVisible) _suppressedByTap = NO;   // buy menu came back
     _listVisible = visible;

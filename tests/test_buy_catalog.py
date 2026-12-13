@@ -53,7 +53,7 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
         (defines[m.group(1)], [int(m.group(i), 16) for i in range(2, 6)])
         for m in re.finditer(r"SFPVerifyWords4\(slide \+ (SFP_BUY_\w+_ADDR),\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U\)", src)
     ]
-    assert len(checks) == 5
+    assert len(checks) == 6
     # The buy populate (not the inventory one at 0x4ac368) is hooked, and the stock populate
     # always runs; the enumerator hook only empties the card vector it returns.
     assert defines["SFP_BUY_POPULATE_ADDR"] == 0x4AA678

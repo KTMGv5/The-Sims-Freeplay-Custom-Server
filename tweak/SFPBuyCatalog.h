@@ -23,6 +23,7 @@
 #import <pthread.h>
 
 #define SFP_BUY_POPULATE_ADDR   0x004aa678UL   // BuildModeList::PopulateBuy(list, uint32 mask[2], int flag)
+#define SFP_BUY_INV_POPULATE_ADDR 0x004ac368UL // inventory variant (list, mask[2]): hide our overlay
 #define SFP_BUY_ENUM_ADDR       0x004ab720UL   // (vector<ObjectType*> *out, catalog, mask*, sorter*, int opts)
 #define SFP_BUY_LIST_DTOR_ADDR  0x004a99e0UL   // BuildModeList destructor body (primary this)
 #define SFP_BUY_ON_TAP_ADDR     0x004acd7cUL   // item tapped: (list, ObjectType*, int fromInventory)
@@ -42,6 +43,7 @@ typedef int (*SFPBuyUnlockedFn)(void *ot, uint32_t *mask);
 
 static SFPBuyPopulateFn sOrigBuyPopulate = NULL;
 static SFPBuyEnumFn sOrigBuyEnum = NULL;
+static void (*sOrigBuyInvPopulate)(void *list, uint32_t *mask) = NULL;
 static SFPBuyListDtorFn sOrigBuyListDtor = NULL;
 static SFPBuyOnTapFn sSFPBuyOnTap = NULL;
 static SFPBuyUnlockedFn sSFPBuyUnlocked = NULL;
@@ -54,7 +56,6 @@ static NSMutableArray *sSFPBuyCaptured = nil;
 static volatile BOOL sSFPBuyCatalogOn = NO;
 static void *volatile sSFPBuyList = NULL;      // game thread writes; tick reads
 static volatile int32_t sSFPBuyGen = 0;
-static void *sSFPBuyListRoot = NULL;           // top of the list's parent chain at populate
 static int sSFPBuyLastVisible = -1;
 
 static pthread_mutex_t sSFPBuyTapLock = PTHREAD_MUTEX_INITIALIZER;
@@ -71,27 +72,17 @@ static BOOL SFPBuyCatalogEnabledPref(void) {
     return v ? [v boolValue] : NO;   // off by default until thumbnails land (stage 2)
 }
 
-// Walks the parent chain: visible only if the list and every ancestor are visible and the
-// chain still ends at the root seen at populate time (a detached layer keeps its flags).
+// On screen = the list and every ancestor have their visible flag set. (Comparing against
+// the root seen at populate failed: the first populate runs before the buy panel is attached.)
 static BOOL SFPBuyListOnScreen(void *list) {
     if (!list) return NO;
     uint8_t *n = (uint8_t *)list;
-    uint8_t *top = n;
-    for (int depth = 0; n && depth < 64; depth++) {
+    int depth = 0;
+    for (; n && depth < 64; depth++) {
         if (*(volatile uint8_t *)(n + SFP_NODE_OFF_VISIBLE) == 0) return NO;
-        top = n;
         n = *(uint8_t *volatile *)(n + SFP_NODE_OFF_PARENT);
     }
-    return (n == NULL && (void *)top == sSFPBuyListRoot);
-}
-
-static void *SFPBuyListRootOf(void *list) {
-    uint8_t *n = (uint8_t *)list, *top = n;
-    for (int depth = 0; n && depth < 64; depth++) {
-        top = n;
-        n = *(uint8_t *volatile *)(n + SFP_NODE_OFF_PARENT);
-    }
-    return top;
+    return n == NULL && depth >= 2;
 }
 
 static void sfp_BuyEnum(void **out, void *catalog, uint32_t *mask, void *sorter, int opts) {
@@ -135,13 +126,11 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
         if (!sSFPBuyEnumRan) {
             // Special tabs (e.g. specials/social) build their cards another way: stock UI.
             sSFPBuyList = NULL;
-            sSFPBuyListRoot = NULL;
             SFPBuyCatalogPostVisible(NO, gen);
             SFPAddonBreadcrumb("buycat", "populate: special tab, stock list");
             return;
         }
         sSFPBuyList = list;
-        sSFPBuyListRoot = SFPBuyListRootOf(list);
         sSFPBuyLastVisible = -1;
         char msg[80];
         snprintf(msg, sizeof(msg), "populate mask=%08x/%08x items=%u", (unsigned)mask[0], (unsigned)mask[1],
@@ -151,10 +140,19 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
     }
 }
 
+// Inventory tab on the same list: the stock inventory cards are shown, hide ours.
+static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
+    sOrigBuyInvPopulate(list, mask);
+    if (list && list == sSFPBuyList) {
+        sSFPBuyList = NULL;
+        int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
+        SFPBuyCatalogPostVisible(NO, gen);
+    }
+}
+
 static void *sfp_BuyListDtor(void *list) {
     if (list && list == sSFPBuyList) {
         sSFPBuyList = NULL;
-        sSFPBuyListRoot = NULL;
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
         SFPBuyCatalogPostVisible(NO, gen);
     }
@@ -200,6 +198,7 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
     sSFPBuyCatalogOn = SFPBuyCatalogEnabledPref();
     BOOL ok =
         SFPVerifyWords4(slide + SFP_BUY_POPULATE_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0e8U) &&
+        SFPVerifyWords4(slide + SFP_BUY_INV_POPULATE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0a0U) &&
         SFPVerifyWords4(slide + SFP_BUY_ENUM_ADDR,      0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd048U) &&
         SFPVerifyWords4(slide + SFP_BUY_LIST_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0500U, 0xe1a08000U) &&
         SFPVerifyWords4(slide + SFP_BUY_ON_TAP_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd01cU) &&
@@ -212,8 +211,9 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
     sSFPBuyUnlocked = (SFPBuyUnlockedFn)(slide + SFP_BUY_UNLOCKED_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
     hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
+    hookFn((void *)(slide + SFP_BUY_INV_POPULATE_ADDR), (void *)sfp_BuyInvPopulate, (void **)&sOrigBuyInvPopulate);
     hookFn((void *)(slide + SFP_BUY_POPULATE_ADDR), (void *)sfp_BuyPopulate, (void **)&sOrigBuyPopulate);
-    int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor) ? 3 : 0;
+    int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor && sOrigBuyInvPopulate) ? 4 : 0;
     SFPAddonBreadcrumb("buycat", n ? "hooks installed" : "hook install failed");
     return n;
 }

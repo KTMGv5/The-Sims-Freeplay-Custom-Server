@@ -114,6 +114,7 @@ echo "[3/4] Compiling SFPPrivateAddons.m -> armv7 iOS 8.0+ dylib ($VER)..."
   -framework QuartzCore \
   -framework CoreFoundation \
   -framework CFNetwork \
+  -framework OpenGLES \
   -o "$ADDONS_DYLIB" \
   "$SCRIPT_DIR/SFPPrivateAddons.m"
 

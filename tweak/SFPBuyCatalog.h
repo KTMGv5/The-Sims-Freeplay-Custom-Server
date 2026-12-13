@@ -28,6 +28,8 @@
 #define SFP_BUY_LIST_DTOR_ADDR  0x004a99e0UL   // BuildModeList destructor body (primary this)
 #define SFP_BUY_ON_TAP_ADDR     0x004acd7cUL   // item tapped: (list, ObjectType*, int fromInventory)
 #define SFP_BUY_UNLOCKED_ADDR   0x001e4be0UL   // unlocked(ot, uint32 *mask=0x1ff)
+#define SFP_BUY_COST_ADDR       0x001e50bcUL   // Cost *cost(ot, int tierOffset): current price record
+#define SFP_BUY_COST_SPLIT_ADDR 0x005583d0UL   // (int out[3], Cost *): amounts (or the promo "free" record)
 
 #define SFP_NODE_OFF_PARENT     0x44U          // scene2d::Node parent (event bubbling walks it)
 #define SFP_NODE_OFF_VISIBLE    0x70U          // u8 visible
@@ -41,6 +43,10 @@ typedef void (*SFPBuyEnumFn)(void **out, void *catalog, uint32_t *mask, void *so
 typedef void *(*SFPBuyListDtorFn)(void *list);
 typedef void (*SFPBuyOnTapFn)(void *list, void *ot, int fromInventory);
 typedef int (*SFPBuyUnlockedFn)(void *ot, uint32_t *mask);
+typedef void *(*SFPBuyCostFn)(void *ot, int tierOffset);
+typedef void (*SFPBuyCostSplitFn)(int32_t *out, void *cost);
+static SFPBuyCostFn sSFPBuyCost = NULL;
+static SFPBuyCostSplitFn sSFPBuyCostSplit = NULL;
 
 static SFPBuyPopulateFn sOrigBuyPopulate = NULL;
 static SFPBuyEnumFn sOrigBuyEnum = NULL;
@@ -66,6 +72,7 @@ static int sSFPBuyTapFlag = 0;
 static BOOL sSFPBuyTapPending = NO;
 
 static void SFPBuyCatalogPostItems(NSArray *items, int32_t gen);
+static void SFPThumbTick(void);
 static uintptr_t sSFPBuySlide = 0;
 
 // ---------------------------------------------------------------------------
@@ -172,7 +179,17 @@ static void sfp_BuyEnum(void **out, void *catalog, uint32_t *mask, void *sorter,
         uint32_t lockMask = 0x1ff;
         BOOL unlocked = sSFPBuyUnlocked(ot, &lockMask) != 0;
         NSString *tidStr = (tid && tid[0]) ? [NSString stringWithUTF8String:tid] : nil;
+        // The price the stock card shows (inherited tiers, level tier, promotions).
+        volatile int32_t amt[4] = { 0, 0, 0, 0 };
+        void *cost = sSFPBuyCost(ot, 0);
+        if (cost) sSFPBuyCostSplit((int32_t *)amt, cost);
+        NSArray *gp = [NSArray arrayWithObjects:[NSNumber numberWithInt:amt[0]], [NSNumber numberWithInt:amt[1]],
+                                                [NSNumber numberWithInt:amt[2]], nil];
+        if ([sSFPBuyCaptured count] < 6) {
+            SFPBuyTrace("price %s %d/%d/%d", tid ? tid : "?", (int)amt[0], (int)amt[1], (int)amt[2]);
+        }
         [sSFPBuyCaptured addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                    gp, @"gp",
                                     tidStr ?: @"", @"id",
                                     [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)ot], @"ot",
                                     [NSNumber numberWithInt:0], @"inv",
@@ -243,6 +260,7 @@ static void *sfp_BuyListDtor(void *list) {
 
 // Game thread, once per frame (from the Addons game tick hook).
 static void SFPBuyCatalogTick(void) {
+    SFPThumbTick();
     void *list = sSFPBuyList;
     if (!list) return;
     int32_t gen = sSFPBuyGen;
@@ -278,6 +296,211 @@ static void SFPBuyCatalogQueueTap(int32_t gen, void *ot, int fromInventory) {
     pthread_mutex_unlock(&sSFPBuyTapLock);
 }
 
+// ============================================================================
+// Item pictures (stage 2): the game renders, we read the pixels once and cache them.
+// ThumbnailCache (global 0x1305d14) renders active providers one per frame inside its
+// update. We request a provider exactly like the stock card (fn_1e6ed8 -> setSize ->
+// activate), and while one of ours renders (provider vf+0x14 = 0x7617bc) we read the
+// render target in the render-to-texture end (0x286f00), before the game unbinds it.
+// ============================================================================
+#import <OpenGLES/ES2/gl.h>
+
+#define SFP_THUMB_REQUEST_ADDR  0x001e6ed8UL   // (Provider **out, ObjectType *ot): get/create (holds a ref)
+#define SFP_THUMB_SETSIZE_ADDR  0x007637f4UL   // (Provider *, int w, int h)
+#define SFP_THUMB_ACTIVATE_ADDR 0x00763800UL   // (Provider *): flags |= 1 under the cache lock
+#define SFP_THUMB_RENDER_ADDR   0x007617bcUL   // ObjectThumbnailProvider render (vf +0x14)
+#define SFP_THUMB_CACHE_ADDR    0x00762168UL   // ThumbnailCache *instance(); +0x78 = flush (sync load + render)
+#define SFP_THUMB_RTT_END_ADDR  0x00286f00UL   // RTT end(helper): helper[0]=w, helper[1]=h; target still bound
+#define SFP_THUMB_PX            160            // rendered size (iPad retina card ~80 pt)
+#define SFP_THUMB_MAX_INFLIGHT  4
+#define SFP_THUMB_TIMEOUT_SEC   15.0   // model loads are serial in the bg queue
+
+typedef void (*SFPThumbRequestFn)(void **out, void *ot);
+typedef void (*SFPThumbSetSizeFn)(void *p, int w, int h);
+typedef void (*SFPThumbActivateFn)(void *p);
+typedef void (*SFPThumbRenderFn)(void *p, void *arg);
+typedef void (*SFPThumbRttEndFn)(void *helper);
+
+static SFPThumbRequestFn sSFPThumbRequest = NULL;
+static SFPThumbSetSizeFn sSFPThumbSetSize = NULL;
+static SFPThumbActivateFn sSFPThumbActivate = NULL;
+static void *(*sSFPThumbCache)(void) = NULL;
+static SFPThumbRenderFn sOrigThumbRender = NULL;
+static SFPThumbRttEndFn sOrigRttEnd = NULL;
+static BOOL sSFPThumbsReady = NO;
+
+typedef struct {
+    void *provider;          // our reference (released on the game thread)
+    char tid[96];
+    CFAbsoluteTime t0;
+    uint8_t *pixels;         // RGBA, bottom-up, filled in the RTT end hook
+    int w, h;
+    int retry;               // second attempt (uses the cache flush)
+    void *ot;
+} SFPThumbJob;
+
+static SFPThumbJob sSFPThumbJobs[SFP_THUMB_MAX_INFLIGHT];   // game thread only
+
+// The armv7 SDK stub lacks memset/strlcpy on some paths: plain loops.
+static void SFPThumbJobClear(SFPThumbJob *j) {
+    volatile uint8_t *b = (volatile uint8_t *)j;
+    for (size_t i = 0; i < sizeof(*j); i++) b[i] = 0;
+}
+static SFPThumbJob *sSFPThumbCapturing = NULL;               // set during one of our renders
+
+// Wanted queue: main thread adds/removes, game thread takes.
+static pthread_mutex_t sSFPThumbLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray *sSFPThumbWanted = nil;    // [{id, ot}], newest last
+static NSMutableSet *sSFPThumbBusy = nil;        // ids queued or in flight (main-thread view)
+
+static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h);   // UI side, any thread
+
+// Intrusive refcount release, same sequence the game uses (count at +4, weak list at +8).
+static void SFPThumbRelease(void *p) {
+    if (!p) return;
+    int32_t *rc = (int32_t *)((uint8_t *)p + 4);
+    if (OSAtomicAdd32Barrier(-1, rc) != 0) return;
+    void *weak;
+    while ((weak = *(void *volatile *)((uint8_t *)p + 8)) != NULL) {
+        void (*f)(void *) = (void (*)(void *))(*(void ***)weak)[2];
+        f(weak);
+    }
+    void (*dtor)(void *) = (void (*)(void *))(*(void ***)p)[1];
+    dtor(p);
+}
+
+static void sfp_ThumbRender(void *p, void *arg) {
+    SFPThumbJob *job = NULL;
+    for (int i = 0; i < SFP_THUMB_MAX_INFLIGHT; i++) {
+        if (sSFPThumbJobs[i].provider == p && !sSFPThumbJobs[i].pixels) { job = &sSFPThumbJobs[i]; break; }
+    }
+    sSFPThumbCapturing = job;
+    sOrigThumbRender(p, arg);
+    sSFPThumbCapturing = NULL;
+}
+
+static void sfp_RttEnd(void *helper) {
+    SFPThumbJob *job = sSFPThumbCapturing;
+    if (job && helper && !job->pixels) {
+        int w = ((int *)helper)[0], h = ((int *)helper)[1];
+        if (w >= 8 && h >= 8 && w <= 1024 && h <= 1024) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
+            if (buf) {
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+                job->pixels = buf;
+                job->w = w;
+                job->h = h;
+            }
+        }
+        sSFPThumbCapturing = NULL;
+    }
+    sOrigRttEnd(helper);
+}
+
+// Game thread, every frame.
+static void SFPThumbTick(void) {
+    if (!sSFPThumbsReady) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    int inflight = 0;
+    for (int i = 0; i < SFP_THUMB_MAX_INFLIGHT; i++) {
+        SFPThumbJob *j = &sSFPThumbJobs[i];
+        if (!j->provider) continue;
+        if (!j->pixels && !j->retry && now - j->t0 > SFP_THUMB_TIMEOUT_SEC) {
+            // Stuck behind the serial bg loader: retry once later with a synchronous flush.
+            SFPBuyTrace("thumb retry %s", j->tid);
+            NSString *tid = [[NSString alloc] initWithUTF8String:j->tid];
+            pthread_mutex_lock(&sSFPThumbLock);
+            [sSFPThumbWanted insertObject:[NSDictionary dictionaryWithObjectsAndKeys:tid, @"id",
+                                           [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)j->ot], @"ot",
+                                           [NSNumber numberWithBool:YES], @"retry", nil] atIndex:0];
+            pthread_mutex_unlock(&sSFPThumbLock);
+            [tid release];
+            SFPThumbRelease(j->provider);
+            SFPThumbJobClear(j);
+            continue;
+        }
+        if (j->pixels || now - j->t0 > SFP_THUMB_TIMEOUT_SEC) {
+            NSString *tid = [[NSString alloc] initWithUTF8String:j->tid];
+            if (!j->pixels) SFPBuyTrace("thumb timeout %s", j->tid);
+            SFPThumbDelivered(tid, j->pixels, j->w, j->h);   // takes ownership of pixels (may be NULL)
+            [tid release];
+            SFPThumbRelease(j->provider);
+            SFPThumbJobClear(j);
+            continue;
+        }
+        // ThumbnailCache::Update clears the active bit every frame (stock widgets re-activate
+        // while on screen); without this, the bg model load finishes but the render never runs.
+        sSFPThumbActivate(j->provider);
+        inflight++;
+    }
+    if (inflight >= SFP_THUMB_MAX_INFLIGHT) return;
+    NSDictionary *want = nil;
+    pthread_mutex_lock(&sSFPThumbLock);
+    if ([sSFPThumbWanted count]) {
+        want = [[sSFPThumbWanted lastObject] retain];   // most recently shown first
+        [sSFPThumbWanted removeLastObject];
+    }
+    pthread_mutex_unlock(&sSFPThumbLock);
+    if (!want) return;
+    void *ot = (void *)(uintptr_t)[[want objectForKey:@"ot"] unsignedLongValue];
+    NSString *tid = [want objectForKey:@"id"];
+    SFPThumbJob *slot = NULL;
+    for (int i = 0; i < SFP_THUMB_MAX_INFLIGHT; i++) if (!sSFPThumbJobs[i].provider) { slot = &sSFPThumbJobs[i]; break; }
+    void *p = NULL;
+    if (ot && slot) sSFPThumbRequest(&p, ot);
+    if (!p || !slot) {
+        SFPThumbDelivered(tid, NULL, 0, 0);
+        [want release];
+        return;
+    }
+    SFPThumbJobClear(slot);
+    slot->provider = p;
+    slot->t0 = now;
+    slot->ot = ot;
+    slot->retry = [[want objectForKey:@"retry"] boolValue] ? 1 : 0;
+    {
+        const char *src = [tid UTF8String] ?: "";
+        size_t i = 0;
+        for (; src[i] && i + 1 < sizeof(slot->tid); i++) slot->tid[i] = src[i];
+        slot->tid[i] = 0;
+    }
+    // A provider that already holds a texture will not render again: ask for a re-render.
+    if (*(void **)((uint8_t *)p + 0x0c) != NULL) {
+        volatile uint32_t *flags = (volatile uint32_t *)((uint8_t *)p + 0x2c);
+        *flags |= 4U;
+    }
+    sSFPThumbSetSize(p, SFP_THUMB_PX, SFP_THUMB_PX);
+    sSFPThumbActivate(p);
+    if (slot->retry) {
+        uint8_t *cache = (uint8_t *)sSFPThumbCache();
+        if (cache) cache[0x78] = 1;   // next update loads + renders pending thumbnails synchronously
+    }
+    [want release];
+}
+
+static int SFPInstallBuyThumbHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) {
+    BOOL ok =
+        SFPVerifyWords4(slide + SFP_THUMB_REQUEST_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe24dd010U, 0xe3044cb0U) &&
+        SFPVerifyWords4(slide + SFP_THUMB_SETSIZE_ADDR,  0xe5801030U, 0xe5802034U, 0xe12fff1eU, 0xe92d40b0U) &&
+        SFPVerifyWords4(slide + SFP_THUMB_ACTIVATE_ADDR, 0xe92d40b0U, 0xe28d7008U, 0xe1a04000U, 0xebfffa55U) &&
+        SFPVerifyWords4(slide + SFP_THUMB_RENDER_ADDR,   0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd080U) &&
+        SFPVerifyWords4(slide + SFP_THUMB_RTT_END_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe24dd00cU, 0xe1a04000U) &&
+        SFPVerifyWords4(slide + SFP_THUMB_CACHE_ADDR,    0xe3030b9cU, 0xe34000baU, 0xe79f0000U, 0xe12fff1eU);
+    if (!ok) {
+        SFPAddonBreadcrumb("buycat", "thumbs SKIPPED: binary mismatch");
+        return 0;
+    }
+    sSFPThumbRequest  = (SFPThumbRequestFn)(slide + SFP_THUMB_REQUEST_ADDR);
+    sSFPThumbSetSize  = (SFPThumbSetSizeFn)(slide + SFP_THUMB_SETSIZE_ADDR);
+    sSFPThumbActivate = (SFPThumbActivateFn)(slide + SFP_THUMB_ACTIVATE_ADDR);
+    sSFPThumbCache    = (void *(*)(void))(slide + SFP_THUMB_CACHE_ADDR);
+    hookFn((void *)(slide + SFP_THUMB_RTT_END_ADDR), (void *)sfp_RttEnd, (void **)&sOrigRttEnd);
+    hookFn((void *)(slide + SFP_THUMB_RENDER_ADDR), (void *)sfp_ThumbRender, (void **)&sOrigThumbRender);
+    sSFPThumbsReady = (sOrigRttEnd && sOrigThumbRender);
+    return sSFPThumbsReady ? 2 : 0;
+}
+
 // Returns the number of hooks installed (0 when the binary does not match).
 static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) {
     sSFPBuyCatalogOn = SFPBuyCatalogEnabledPref();
@@ -288,19 +511,24 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
         SFPVerifyWords4(slide + SFP_BUY_ENUM_ADDR,      0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd048U) &&
         SFPVerifyWords4(slide + SFP_BUY_LIST_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0500U, 0xe1a08000U) &&
         SFPVerifyWords4(slide + SFP_BUY_ON_TAP_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd01cU) &&
-        SFPVerifyWords4(slide + SFP_BUY_UNLOCKED_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd038U);
+        SFPVerifyWords4(slide + SFP_BUY_UNLOCKED_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd038U) &&
+        SFPVerifyWords4(slide + SFP_BUY_COST_ADDR,      0xe92d4080U, 0xe1a0700dU, 0xe5900080U, 0xeb0dcf4fU) &&
+        SFPVerifyWords4(slide + SFP_BUY_COST_SPLIT_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd004U);
     if (!ok) {
         SFPAddonBreadcrumb("buycat", "SKIPPED: binary mismatch");
         return 0;
     }
     sSFPBuyOnTap    = (SFPBuyOnTapFn)(slide + SFP_BUY_ON_TAP_ADDR);
     sSFPBuyUnlocked = (SFPBuyUnlockedFn)(slide + SFP_BUY_UNLOCKED_ADDR);
+    sSFPBuyCost      = (SFPBuyCostFn)(slide + SFP_BUY_COST_ADDR);
+    sSFPBuyCostSplit = (SFPBuyCostSplitFn)(slide + SFP_BUY_COST_SPLIT_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
     hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
     hookFn((void *)(slide + SFP_BUY_INV_POPULATE_ADDR), (void *)sfp_BuyInvPopulate, (void **)&sOrigBuyInvPopulate);
     hookFn((void *)(slide + SFP_BUY_POPULATE_ADDR), (void *)sfp_BuyPopulate, (void **)&sOrigBuyPopulate);
     int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor && sOrigBuyInvPopulate) ? 4 : 0;
     SFPAddonBreadcrumb("buycat", n ? "hooks installed" : "hook install failed");
+    if (n) n += SFPInstallBuyThumbHooks(slide, hookFn);
     return n;
 }
 
@@ -372,9 +600,14 @@ static NSString *SFPBuyGroupedInt(long v) {
     return [fmt stringFromNumber:[NSNumber numberWithLong:v]];
 }
 
-static NSString *SFPBuyPriceText(NSDictionary *info) {
+static NSString *SFPBuyPriceText(NSDictionary *info, NSArray *gp) {
     long s = [[info objectForKey:@"s"] longValue], lp = [[info objectForKey:@"lp"] longValue];
     long sp = [[info objectForKey:@"sp"] longValue];
+    if ([gp count] == 3) {
+        s = [[gp objectAtIndex:0] longValue];
+        lp = [[gp objectAtIndex:1] longValue];
+        sp = [[gp objectAtIndex:2] longValue];
+    }
     NSMutableArray *parts = [NSMutableArray array];
     if (s > 0) [parts addObject:[@"§" stringByAppendingString:SFPBuyGroupedInt(s)]];
     if (lp > 0) [parts addObject:[NSString stringWithFormat:@"%@ LP", SFPBuyGroupedInt(lp)]];
@@ -383,15 +616,148 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 }
 
 // ============================================================================
+// Picture cache (UI side): memory NSCache + PNGs in Caches/sfp_buy_thumbs_v1
+// ============================================================================
+static NSCache *sSFPThumbMem = nil;
+static NSMutableSet *sSFPThumbFailed = nil;      // rendered nothing this session; don't retry
+static dispatch_queue_t sSFPThumbIO = NULL;
+static NSString *const kSFPThumbReadyNote = @"SFPBuyThumbReady";
+
+static void SFPThumbInit(void) {
+    if (sSFPThumbMem) return;
+    sSFPThumbMem = [[NSCache alloc] init];
+    [sSFPThumbMem setCountLimit:400];
+    sSFPThumbFailed = [[NSMutableSet alloc] init];
+    sSFPThumbIO = dispatch_queue_create("sfp.buy.thumbs", DISPATCH_QUEUE_SERIAL);
+    pthread_mutex_lock(&sSFPThumbLock);
+    if (!sSFPThumbWanted) sSFPThumbWanted = [[NSMutableArray alloc] init];
+    if (!sSFPThumbBusy) sSFPThumbBusy = [[NSMutableSet alloc] init];
+    pthread_mutex_unlock(&sSFPThumbLock);
+}
+
+static NSString *SFPThumbPath(NSString *tid) {
+    static NSString *dir = nil;
+    if (!dir) {
+        NSString *caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+        dir = [[caches stringByAppendingPathComponent:@"sfp_buy_thumbs_v1"] retain];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
+    NSMutableString *safe = [NSMutableString stringWithCapacity:[tid length]];
+    for (NSUInteger i = 0; i < [tid length]; i++) {
+        unichar c = [tid characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        [safe appendFormat:@"%C", (unichar)(ok ? c : '_')];
+    }
+    return [dir stringByAppendingPathComponent:[safe stringByAppendingPathExtension:@"png"]];
+}
+
+// RGBA bottom-up pixels (ownership taken) -> UIImage + PNG on disk; then notify on main.
+static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h) {
+    NSString *key = [tid copy];
+    dispatch_async(sSFPThumbIO, ^{
+        UIImage *img = nil;
+        if (pixels && w > 0 && h > 0) {
+            size_t row = (size_t)w * 4;
+            uint8_t *flip = (uint8_t *)malloc(row * (size_t)h);
+            if (flip) {
+                for (int y = 0; y < h; y++) {
+                    uint8_t *dst = flip + (size_t)y * row, *src = pixels + (size_t)(h - 1 - y) * row;
+                    for (size_t x = 0; x < row; x++) dst[x] = src[x];
+                }
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(flip, (size_t)w, (size_t)h, 8, row, cs,
+                                                         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+                if (cg) {
+                    img = [UIImage imageWithCGImage:cg scale:2.0f orientation:UIImageOrientationUp];
+                    [UIImagePNGRepresentation(img) writeToFile:SFPThumbPath(key) atomically:YES];
+                    CGImageRelease(cg);
+                }
+                if (ctx) CGContextRelease(ctx);
+                CGColorSpaceRelease(cs);
+                free(flip);
+            }
+        }
+        if (pixels) free(pixels);
+        [img retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            pthread_mutex_lock(&sSFPThumbLock);
+            [sSFPThumbBusy removeObject:key];
+            pthread_mutex_unlock(&sSFPThumbLock);
+            if (img) [sSFPThumbMem setObject:img forKey:key];
+            else [sSFPThumbFailed addObject:key];
+            SFPBuyTrace("thumb %s %s", img ? "ok" : "none", [key UTF8String]);
+            [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThumbReadyNote object:key];
+            [img release];
+            [key release];
+        });
+    });
+}
+
+// Main thread. Returns the cached picture, or nil after starting a disk load / game render.
+static UIImage *SFPThumbFor(NSString *tid, void *ot) {
+    if (![tid length] || !sSFPThumbsReady) return nil;
+    SFPThumbInit();
+    UIImage *img = [sSFPThumbMem objectForKey:tid];
+    if (img || [sSFPThumbFailed containsObject:tid]) return img;
+    pthread_mutex_lock(&sSFPThumbLock);
+    BOOL busy = [sSFPThumbBusy containsObject:tid];
+    if (!busy) [sSFPThumbBusy addObject:tid];
+    pthread_mutex_unlock(&sSFPThumbLock);
+    if (busy) return nil;
+    NSString *key = [tid copy];
+    NSNumber *otNum = [[NSNumber alloc] initWithUnsignedLong:(unsigned long)(uintptr_t)ot];
+    dispatch_async(sSFPThumbIO, ^{
+        NSData *png = [NSData dataWithContentsOfFile:SFPThumbPath(key)];
+        UIImage *disk = png ? [[UIImage alloc] initWithData:png scale:2.0f] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (disk) {
+                [sSFPThumbMem setObject:disk forKey:key];
+                pthread_mutex_lock(&sSFPThumbLock);
+                [sSFPThumbBusy removeObject:key];
+                pthread_mutex_unlock(&sSFPThumbLock);
+                [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThumbReadyNote object:key];
+            } else {
+                pthread_mutex_lock(&sSFPThumbLock);
+                [sSFPThumbWanted addObject:[NSDictionary dictionaryWithObjectsAndKeys:key, @"id", otNum, @"ot", nil]];
+                pthread_mutex_unlock(&sSFPThumbLock);
+            }
+            [disk release];
+            [key release];
+            [otNum release];
+        });
+    });
+    return nil;
+}
+
+// Main thread: a card scrolled away before its render started.
+static void SFPThumbUnwant(NSString *tid) {
+    if (![tid length] || !sSFPThumbWanted) return;
+    pthread_mutex_lock(&sSFPThumbLock);
+    for (NSInteger i = (NSInteger)[sSFPThumbWanted count] - 1; i >= 0; i--) {
+        if ([[[sSFPThumbWanted objectAtIndex:(NSUInteger)i] objectForKey:@"id"] isEqualToString:tid]) {
+            [sSFPThumbWanted removeObjectAtIndex:(NSUInteger)i];
+            [sSFPThumbBusy removeObject:tid];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sSFPThumbLock);
+}
+
+// ============================================================================
 // UI
 // ============================================================================
 @interface SFPBuyCell : UICollectionViewCell {
+    UIImageView *_thumb;
+    NSString *_tid;
     UILabel *_name;
     UILabel *_price;
     UILabel *_badge;
     UILabel *_lock;
 }
 - (void)configureWithItem:(NSDictionary *)item info:(NSDictionary *)info;
+- (void)refreshThumbFor:(NSString *)tid;
+@property (nonatomic, readonly) NSString *tid;
 @end
 
 @implementation SFPBuyCell
@@ -404,15 +770,21 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
         bg.layer.borderColor = [UIColor colorWithRed:0.80f green:0.86f blue:0.92f alpha:1.0f].CGColor;
         bg.clipsToBounds = YES;
 
+        _thumb = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _thumb.contentMode = UIViewContentModeScaleAspectFit;
+        [bg addSubview:_thumb];
+
         _name = [[UILabel alloc] initWithFrame:CGRectZero];
-        _name.numberOfLines = 3;
-        _name.font = [UIFont boldSystemFontOfSize:14.0f];
+        _name.numberOfLines = 2;
+        _name.adjustsFontSizeToFitWidth = YES;
+        _name.minimumScaleFactor = 0.75f;
+        _name.font = [UIFont boldSystemFontOfSize:11.0f];
         _name.textColor = [UIColor colorWithRed:0.13f green:0.20f blue:0.30f alpha:1.0f];
         _name.textAlignment = NSTextAlignmentCenter;
         [bg addSubview:_name];
 
         _price = [[UILabel alloc] initWithFrame:CGRectZero];
-        _price.font = [UIFont boldSystemFontOfSize:13.0f];
+        _price.font = [UIFont boldSystemFontOfSize:12.0f];
         _price.textColor = [UIColor colorWithRed:0.10f green:0.50f blue:0.20f alpha:1.0f];
         _price.textAlignment = NSTextAlignmentCenter;
         _price.adjustsFontSizeToFitWidth = YES;
@@ -438,7 +810,11 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
     return self;
 }
 
+@synthesize tid = _tid;
+
 - (void)dealloc {
+    [_thumb release];
+    [_tid release];
     [_name release];
     [_price release];
     [_badge release];
@@ -449,17 +825,28 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    _name.frame = CGRectMake(8.0f, 10.0f, b.size.width - 16.0f, b.size.height - 58.0f);
-    _price.frame = CGRectMake(6.0f, b.size.height - 44.0f, b.size.width - 12.0f, 18.0f);
-    _lock.frame = CGRectMake(0.0f, b.size.height - 22.0f, b.size.width, 22.0f);
+    CGFloat side = MAX(20.0f, MIN(b.size.width - 12.0f, b.size.height - 50.0f));
+    _thumb.frame = CGRectMake(floorf((b.size.width - side) * 0.5f), 4.0f, side, side);
+    _name.frame = CGRectMake(5.0f, 4.0f + side, b.size.width - 10.0f, 28.0f);
+    _price.frame = CGRectMake(5.0f, b.size.height - 18.0f, b.size.width - 10.0f, 16.0f);
+    _lock.frame = CGRectMake(0.0f, 4.0f + side - 18.0f, b.size.width, 18.0f);
     _badge.frame = CGRectMake(b.size.width - 34.0f, 6.0f, 28.0f, 20.0f);
+}
+
+- (void)refreshThumbFor:(NSString *)tid {
+    if (tid && [tid isEqualToString:_tid]) _thumb.image = [sSFPThumbMem objectForKey:tid];
 }
 
 - (void)configureWithItem:(NSDictionary *)item info:(NSDictionary *)info {
     NSString *tid = [item objectForKey:@"id"];
+    [_tid release];
+    _tid = [tid copy];
+    void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
+    _thumb.image = SFPThumbFor(tid, ot);
     NSString *name = [info objectForKey:@"n"];
     _name.text = ([name length] ? name : SFPBuyPrettyId(tid));
-    _price.text = info ? SFPBuyPriceText(info) : @"";
+    NSArray *gp = [item objectForKey:@"gp"];
+    _price.text = (info || gp) ? SFPBuyPriceText(info, gp) : @"";
     int inv = [[item objectForKey:@"inv"] intValue];
     _badge.hidden = (inv <= 0);
     _badge.text = inv > 0 ? [NSString stringWithFormat:@"%d", inv] : @"";
@@ -510,6 +897,8 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
         _cv.showsHorizontalScrollIndicator = YES;
         _cv.alwaysBounceHorizontal = YES;
         [_cv registerClass:[SFPBuyCell class] forCellWithReuseIdentifier:@"c"];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onThumbReady:)
+                                                     name:kSFPThumbReadyNote object:nil];
         [self addSubview:_cv];
     }
     return self;
@@ -585,6 +974,18 @@ static NSString *SFPBuyPriceText(NSDictionary *info) {
 
 - (void)reloadNames {
     [_cv reloadData];
+}
+
+- (void)onThumbReady:(NSNotification *)note {
+    NSString *tid = [note object];
+    for (UICollectionViewCell *c in [_cv visibleCells]) {
+        if ([c isKindOfClass:[SFPBuyCell class]]) [(SFPBuyCell *)c refreshThumbFor:tid];
+    }
+}
+
+- (void)collectionView:(UICollectionView *)cv didEndDisplayingCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)ip {
+    if ([cell isKindOfClass:[SFPBuyCell class]]) SFPThumbUnwant([(SFPBuyCell *)cell tid]);
 }
 
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section {

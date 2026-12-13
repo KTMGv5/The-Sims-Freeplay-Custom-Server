@@ -550,9 +550,9 @@ static void SFPBuyCatalogPostVisible(BOOL visible, int32_t gen) {
     });
 }
 
-// Main thread (Addons panel switch). Takes effect on the next category open.
+// Main thread (Core panel switch -> SFPNativeBuyCatalogChanged). Takes effect on the next
+// category open; turning it off hides the overlay right away.
 static void SFPSetNativeBuyCatalogEnabled(BOOL on) {
-    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kSFPPrefNativeBuyCatalog];
     sSFPBuyCatalogOn = on;
     OSMemoryBarrier();
     [[SFPBuyCatalogView shared] updateShown];

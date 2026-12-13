@@ -29,7 +29,7 @@
 #import "SFPAddonAPI.h"
 
 #ifndef SFP_TWEAK_VERSION
-#define SFP_TWEAK_VERSION "2.6.7" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#define SFP_TWEAK_VERSION "2.6.8" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
 #endif
 #ifndef SFP_ADDONS_BUILD_VERSION
 #define SFP_ADDONS_BUILD_VERSION SFP_TWEAK_VERSION
@@ -877,35 +877,16 @@ static void SFPInstallGameHooks(void) {
                                        SFPJsonStr(ww, @"time_of_day", @""), SFPJsonInt(ww, @"revision", 0));
         }
     }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"SFPNativeBuyCatalogChanged" object:nil
+        queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            SFPSetNativeBuyCatalogEnabled(SFPBuyCatalogEnabledPref());
+        }];
     NSLog(@"[SFPPrivateAddons] v%s attached to SFPAddonHost (SafeMode=%d).", SFP_ADDONS_BUILD_VERSION,
           (int)sSFPAddonsSafeMode);
 }
 
 - (NSString *)addonDisplayName {
     return @"Game Fixes & Weather";
-}
-
-- (CGFloat)buildAddonUIInContainer:(UIView *)card
-                            startY:(CGFloat)startY
-                             width:(CGFloat)cardWidth
-                        controller:(UIViewController *)controller {
-    UILabel *lbl = [[[UILabel alloc] initWithFrame:CGRectMake(16.0f, startY, cardWidth - 100.0f, 44.0f)] autorelease];
-    lbl.text = @"Fast buy catalog";
-    lbl.font = [UIFont systemFontOfSize:15.0f];
-    lbl.numberOfLines = 2;
-    [card addSubview:lbl];
-    UISwitch *sw = [[[UISwitch alloc] init] autorelease];
-    sw.on = SFPBuyCatalogEnabledPref();
-    sw.frame = CGRectMake(cardWidth - 16.0f - sw.bounds.size.width, startY + 6.0f, sw.bounds.size.width, sw.bounds.size.height);
-    [sw addTarget:self action:@selector(onBuyCatalogSwitch:) forControlEvents:UIControlEventValueChanged];
-    [card addSubview:sw];
-    return startY + 50.0f;
-}
-
-- (void)onBuyCatalogSwitch:(UISwitch *)sw {
-    SFPSetNativeBuyCatalogEnabled(sw.on);
-    [_host setHUDStatus:(sw.on ? @"Fast buy catalog on: reopen a category" : @"Stock buy catalog: reopen a category")
-               duration:2.5 isError:NO];
 }
 
 - (NSString *)addonStatusLine {

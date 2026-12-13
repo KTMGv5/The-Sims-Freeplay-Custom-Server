@@ -12,7 +12,9 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#define SFP_TWEAK_VERSION "2.4.0"
+#ifndef SFP_TWEAK_VERSION
+#define SFP_TWEAK_VERSION "2.6.3" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#endif
 #define SFP_ADDON_API_VERSION 4
 
 static NSString *const kSFPPrivateCoreDidInitNotification = @"SFPPrivateCoreDidInitNotification";

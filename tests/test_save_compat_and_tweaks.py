@@ -624,7 +624,7 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
     addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     tweak_src = api_src + "\n" + theme_src + "\n" + core_src + "\n" + addons_src
 
-    assert '#define SFP_TWEAK_VERSION "2.4.0"' in api_src
+    assert '#ifndef SFP_TWEAK_VERSION' in api_src
     assert '#define SFP_ADDON_API_VERSION 4' in api_src
     assert "loadExternalPlugins" in core_src
     assert "SFPModCatalogViewController" in core_src
@@ -989,19 +989,6 @@ def test_ios_tweak_ui_avoids_offscreen_render_passes() -> None:
     assert "SFPMaterialSyncShadowPath(pill, SFP_HUD_PILL_RADIUS);" in core_src
 
 
-def test_ios_tweak_build_versions_stay_in_sync() -> None:
-    """build.sh's package version must match the versions stamped into crash reports."""
-    import re
-
-    tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
-    ver = re.search(r'^VER="([^"]+)"', (tweak_dir / "build.sh").read_text(encoding="utf-8"), re.M)
-    assert ver
-    core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
-    addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
-    assert f'#define SFP_CORE_BUILD_VERSION "{ver.group(1)}"' in core_src
-    assert f'#define SFP_ADDONS_BUILD_VERSION "{ver.group(1)}"' in addons_src
-
-
 def test_ios_crash_reports_capture_memory_and_town_map_probe() -> None:
     tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
     core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
@@ -1299,3 +1286,21 @@ def test_modded_ipa_minimum_os_follows_embedded_dylibs() -> None:
     src = (Path(__file__).resolve().parent.parent / "tools" / "build_modded_ipa.py").read_text(encoding="utf-8")
     assert 'pl["MinimumOSVersion"] = _format_os_version(min_os)' in src
     assert 'default=_REPO_ROOT / "data" / "tweak" / "SFPPrivateCore.dylib"' in src
+
+
+def test_tweak_version_constants_follow_build_sh() -> None:
+    """The HUD, panel and /private/world tweak_ver all read SFP_TWEAK_VERSION: it must track build.sh VER."""
+    import re
+
+    tweak = Path(__file__).resolve().parent.parent / "tweak"
+    build = (tweak / "build.sh").read_text(encoding="utf-8")
+    ver = re.search(r'^VER="([^"]+)"', build, re.M).group(1)
+    assert build.count('-DSFP_TWEAK_VERSION="\\"$VER\\""') == 2
+    header = (tweak / "SFPAddonAPI.h").read_text(encoding="utf-8")
+    assert f'#define SFP_TWEAK_VERSION "{ver}"' in header
+    addons = (tweak / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert f'#define SFP_TWEAK_VERSION "{ver}"' in addons
+    assert "#define SFP_ADDONS_BUILD_VERSION SFP_TWEAK_VERSION" in addons
+    core = (tweak / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    assert "#define SFP_CORE_BUILD_VERSION SFP_TWEAK_VERSION" in core
+    assert '@"2.4.0"' not in core

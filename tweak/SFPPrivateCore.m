@@ -492,7 +492,9 @@ static BOOL SFPIsPlaytimeLocale(NSLocale *loc) {
 // Async-Signal-Safe Crash Capture, Exception Logger & Auto-Upload Helpers
 // ============================================================================
 #define SFP_MAX_IMAGES 640
-#define SFP_CORE_BUILD_VERSION "2.6.2"
+#ifndef SFP_CORE_BUILD_VERSION
+#define SFP_CORE_BUILD_VERSION SFP_TWEAK_VERSION
+#endif
 #define SFP_BREADCRUMB_SLOTS 64
 #define SFP_BREADCRUMB_LEN 128
 #define SFP_CRASH_STACK_SIZE 32768
@@ -1829,7 +1831,7 @@ static id SFPJSONSafeObject(id obj) {
             if (![p isKindOfClass:[NSDictionary class]]) continue;
             NSString *pid = SFPJsonStr(p, @"plugin_id", @"");
             NSString *name = SFPJsonStr(p, @"name", pid);
-            NSString *ver = SFPJsonStr(p, @"version", @"2.4.0");
+            NSString *ver = SFPJsonStr(p, @"version", @SFP_TWEAK_VERSION);
             NSString *reqRole = SFPJsonStr(p, @"required_role", @"player");
             NSString *desc = SFPJsonStr(p, @"description", @"");
             NSString *dlPath = SFPJsonStr(p, @"download_url", @"");

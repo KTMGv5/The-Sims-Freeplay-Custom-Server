@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${1:-$PROJECT_ROOT/data/tweak}"
-VER="2.6.2"
+VER="2.6.3"
 
 THEOS="${THEOS:-$HOME/theos}"
 TOOLCHAIN="$THEOS/toolchain/linux/iphone"
@@ -55,6 +55,7 @@ echo "[1/4] Compiling SFPPrivateCore.m -> armv7 iOS 8.0+ dylib ($VER)..."
   -install_name /Library/MobileSubstrate/DynamicLibraries/SFPPrivateCore.dylib \
   -compatibility_version 1.0.0 \
   -current_version "$VER" \
+  -DSFP_TWEAK_VERSION="\"$VER\"" \
   -framework Foundation \
   -framework UIKit \
   -framework CoreGraphics \
@@ -106,6 +107,7 @@ echo "[3/4] Compiling SFPPrivateAddons.m -> armv7 iOS 8.0+ dylib ($VER)..."
   -install_name /Library/MobileSubstrate/DynamicLibraries/SFPPrivateAddons.dylib \
   -compatibility_version 1.0.0 \
   -current_version "$VER" \
+  -DSFP_TWEAK_VERSION="\"$VER\"" \
   -framework Foundation \
   -framework UIKit \
   -framework CoreGraphics \

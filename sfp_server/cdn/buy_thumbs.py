@@ -1,26 +1,42 @@
-"""Pictures of build-mode surfaces (floors, walls, roofs...) for the tweak's native catalog.
+"""Pictures the device cannot render, for the tweak's native buy catalog.
 
-In the game a surface's thumbnail is just its texture (SurfaceThumbnailProvider loads it;
-roofs and pool paving show one quadrant), so unlike objects there is nothing to render on
-the device. The server decodes the same texture from the Android ASTC `.sba` files and
-serves a small PNG, cached on disk.
+* Build-mode surfaces (floors, walls, roofs...): in the game a surface's thumbnail is just its
+  texture (SurfaceThumbnailProvider loads it; roofs and pool paving show one quadrant). The
+  server decodes the same texture from the Android ASTC `.sba` files.
+* Objects with an `inventory_icon_path`: the game shows that prebuilt icon (a sprite in a
+  `texturepacks_*` atlas) instead of rendering the model, so the render capture never fires.
+
+Both are served as small PNGs and cached on disk.
 """
 
 from __future__ import annotations
 
 import io
 import re
+import struct
 import threading
 from pathlib import Path
 
 from PIL import Image
 
-from sfp_server.cdn.buy_catalog import EVENTS_LIST_NAME, _SURFACES, read_pack_entries, surface_rows
-from sfp_server.cdn.converter import decode_sba_to_pil
+from sfp_server.cdn.backport import SbinDoc, parse_sbin_chunks
+from sfp_server.cdn.buy_catalog import EVENTS_LIST_NAME, _OBJECTS, _SURFACES, read_pack_entries, surface_rows
+from sfp_server.cdn.converter import (
+    SBIN_V4_UNCOMPRESSED_BARG_PREFIX,
+    decode_lz4_indexed8_to_pil,
+    decode_sba_to_pil,
+)
 
 THUMB_PX = 160
 _ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,96}$")
 _ROOF, _POOL_PAVING = 3, 4
+_PACK_ROOTS = (
+    "data-rip/published",
+    "119.0.286149 (android)/cache/published",
+    "119.0.286149 (iOS)/Payload/SIMS3_UNIVERSAL.app/published",
+)
+_PACK_DIRS = ("texturepacks_thumbnails", "texturepacks_ui", "texturepacks_universal")
+_MAX_PACK_BYTES = 20_000_000
 _TEXTURE_ROOTS = (
     "data-rip/published.texture_astc/textures",
     "119.0.286149 (android)/cache/published.texture_astc/textures",
@@ -44,9 +60,140 @@ def surface_thumbnail(img: Image.Image, surface_type: int, px: int = THUMB_PX) -
     return img
 
 
-class SurfaceThumbs:
-    def __init__(self, assets_dir: Path, cache_dir: Path) -> None:
+class _TexturePack:
+    """Box lookup in one `SBIN v4` TexturePack; atlases decoded on demand."""
+
+    def __init__(self, raw: bytes) -> None:
+        ver, chunks = parse_sbin_chunks(raw)
+        if ver != 4:
+            raise ValueError("not a v4 texture pack")
+        ch = {c.tag: c.payload for c in chunks}
+        self.strs = [ch[b"CDAT"][o : o + n].decode("utf-8", "replace") for o, n in struct.iter_unpack("<II", ch[b"CHDR"])]
+        self.ohdr, self.data, self.bulk, self.barg = ch[b"OHDR"], ch[b"DATA"], ch[b"BULK"], ch[b"BARG"]
+        fmts: list[str] = []
+        for ni, oi in struct.iter_unpack("<II", ch.get(b"ENUM", b"")):
+            if self.strs[ni] == "ImageFormatType":
+                o = self._off(oi)
+                _t, cnt = struct.unpack_from("<II", self.data, o)
+                fmts = [self.strs[i] for i in struct.unpack_from(f"<{cnt}H", self.data, o + 8)]
+        self.fmts = fmts
+        _si, _v, boxes = struct.unpack_from("<HII", self.data, self._off(1))
+        bo = self._off(boxes)
+        _t, cnt = struct.unpack_from("<II", self.data, bo)
+        self.boxes: dict[str, int] = {}
+        for bid in struct.unpack_from(f"<{cnt}I", self.data, bo + 8):
+            ni = struct.unpack_from("<I", self.data, self._off(bid) + 2)[0]
+            self.boxes.setdefault(self.strs[ni].lower(), bid)
+        self._atlases: dict[int, Image.Image] = {}
+
+    def _off(self, oid: int) -> int:
+        return struct.unpack_from("<I", self.ohdr, oid * 4)[0] >> 3
+
+    def _rect(self, oid: int) -> tuple[int, int, int, int] | None:
+        return None if oid == 0xFFFFFFFF else struct.unpack_from("<IIII", self.data, self._off(oid) + 2)
+
+    def sprite(self, name: str) -> Image.Image | None:
+        bid = self.boxes.get(name.lower())
+        if bid is None:
+            return None
+        _si, _n, _cs, sw, sh, src_id, img_id, dst_id = struct.unpack_from("<HIIIIIII", self.data, self._off(bid))
+        if img_id == 0xFFFFFFFF:
+            return None
+        _isi, fmt_i, bidx, iw, ih = struct.unpack_from("<HIIII", self.data, self._off(img_id))
+        atlas = self._atlases.get(bidx)
+        if atlas is None:
+            bo, bs = struct.unpack_from("<II", self.bulk, bidx * 8)
+            blob = self.barg[bo : bo + bs]
+            if blob[:16] == SBIN_V4_UNCOMPRESSED_BARG_PREFIX:
+                blob = blob[16:]
+            fmt = self.fmts[fmt_i] if 0 <= fmt_i < len(self.fmts) else ""
+            if fmt == "LZ4_Indexed8":
+                atlas = decode_lz4_indexed8_to_pil(blob, iw, ih)
+            elif fmt == "RGBA" and len(blob) >= iw * ih * 4:
+                atlas = Image.frombytes("RGBA", (iw, ih), blob[: iw * ih * 4])
+            elif fmt in ("PNG", "JPEG"):
+                atlas = Image.open(io.BytesIO(blob)).convert("RGBA")
+            else:
+                return None
+            # Rects are in GL texture space (origin bottom-left).
+            atlas = atlas.transpose(Image.FLIP_TOP_BOTTOM)
+            self._atlases[bidx] = atlas
+        dst = self._rect(dst_id) or (0, 0, atlas.width, atlas.height)
+        dx, dy, dw, dh = dst
+        piece = atlas.crop((dx, dy, dx + dw, dy + dh))
+        src = self._rect(src_id)
+        if not src or sw <= 0 or sh <= 0:
+            return piece
+        sx, sy, _w, _h = src
+        canvas = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        canvas.paste(piece, (sx, sh - sy - dh))   # trimmed piece back into the full icon
+        return canvas
+
+
+class ObjectIcons:
+    """Prebuilt object icons (`inventory_icon_path`) found in the game's texture packs."""
+
+    def __init__(self, assets_dir: Path) -> None:
         self._assets = assets_dir
+        self._lock = threading.Lock()
+        self._where: dict[str, Path] | None = None
+        self._icons: dict[str, str] | None = None   # typeid -> icon path (lowercase)
+        self._packs: dict[Path, _TexturePack] = {}
+
+    def _index(self) -> None:
+        if self._where is not None:
+            return
+        where: dict[str, Path] = {}
+        for root in _PACK_ROOTS:
+            for sub in _PACK_DIRS:
+                d = self._assets / root / sub
+                if not d.is_dir():
+                    continue
+                for p in sorted(d.glob("*.sb")):
+                    if p.stat().st_size > _MAX_PACK_BYTES:
+                        continue
+                    try:
+                        names = _TexturePack(p.read_bytes()).boxes
+                    except (ValueError, KeyError, struct.error):
+                        continue
+                    for n in names:
+                        where.setdefault(n, p)
+        icons: dict[str, str] = {}
+        raw = read_pack_entries(self._assets / "fm-0036" / EVENTS_LIST_NAME, {_OBJECTS})
+        if _OBJECTS in raw:
+            doc = SbinDoc(raw[_OBJECTS])
+            si = doc.struct_idx_by_name["ObjectType"]
+            arr, _ = doc.find_root_array_oid("object_types")
+            for oid in doc.read_obj_ref_array_oids(arr):
+                off, _ot, _nxt = doc.obj_bounds(oid)
+                r = doc.read_fields_at(si, off + 2)
+                path = (r.get("inventory_icon_path") or "").lower()
+                if r.get("typeid") and path in where:
+                    icons[r["typeid"]] = path
+        self._where, self._icons = where, icons
+
+    def object_ids(self) -> set[str]:
+        with self._lock:
+            self._index()
+            return set(self._icons or {})
+
+    def image(self, typeid: str) -> Image.Image | None:
+        with self._lock:
+            self._index()
+            path = (self._icons or {}).get(typeid)
+            if not path:
+                return None
+            pack_path = (self._where or {})[path]
+            pack = self._packs.get(pack_path)
+            if pack is None:
+                pack = self._packs[pack_path] = _TexturePack(pack_path.read_bytes())
+            return pack.sprite(path)
+
+
+class SurfaceThumbs:
+    def __init__(self, assets_dir: Path, cache_dir: Path, icons: ObjectIcons | None = None) -> None:
+        self._assets = assets_dir
+        self._icons = icons
         self._cache = cache_dir
         self._lock = threading.Lock()
         self._rows: dict[str, dict] | None = None
@@ -75,13 +222,16 @@ class SurfaceThumbs:
         with self._lock:
             self._load()
             row = (self._rows or {}).get(surface_id)
-            if not row:
-                return None
-            name = (row.get("thumbnail_override") or row.get("texture") or "").lower()
+            name = (row.get("thumbnail_override") or row.get("texture") or "").lower() if row else ""
             path = (self._tex or {}).get(name)
-        if path is None:
-            return None
-        img = surface_thumbnail(decode_sba_to_pil(path.read_bytes()), int(row.get("type") or 0))
+        if row and path is not None:
+            img = surface_thumbnail(decode_sba_to_pil(path.read_bytes()), int(row.get("type") or 0))
+        else:
+            icon = self._icons.image(surface_id) if self._icons else None
+            if icon is None:
+                return None
+            img = icon.convert("RGBA")
+            img.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, "PNG", optimize=True)
         data = buf.getvalue()

@@ -30,7 +30,7 @@
 #define SFP_BUY_UNLOCKED_ADDR   0x001e4be0UL   // unlocked(ot, uint32 *mask=0x1ff)
 #define SFP_BUY_SURF_ENUM_ADDR  0x004ab0c8UL   // build tabs: (vector<SurfaceData*> *out, catalog, mask*, uint sortFlag)
 #define SFP_BUY_SURF_TAP_ADDR   0x004adc18UL   // surface card tapped: (list, SurfaceData*) (apply, or unlock-early dialog)
-#define SFP_BUY_SURF_LOCKED_ADDR 0x0024bf48UL  // (SurfaceData*): 1 = above the player's level
+#define SFP_BUY_SURF_LOCKED_ADDR 0x0024bf48UL  // (SurfaceData*): 1 = available (level/event met or bought early)
 #define SFP_SURF_OFF_ID         0x04U          // surfaceid Symbol (interned C string)
 #define SFP_SURF_OFF_COST       0x50U          // Cost record (same layout as objects)
 #define SFP_BUY_NEWMGR_ADDR     0x008470f0UL   // NewItems manager singleton ("new_items" save key)
@@ -66,7 +66,7 @@ static SFPBuyCostFn sSFPBuyCost = NULL;
 static void *(*sSFPBuyNewMgr)(void) = NULL;
 static void (*sOrigBuySurfEnum)(void **out, void *catalog, uint32_t *mask, uint32_t flag) = NULL;
 static void (*sSFPBuySurfTap)(void *list, void *surf) = NULL;
-static int (*sSFPBuySurfLocked)(void *surf) = NULL;
+static int (*sSFPBuySurfAvailable)(void *surf) = NULL;
 static void (*sSFPBuyMarkSeen)(void *mgr, uint32_t sym) = NULL;
 static void *(*sSFPBuyObjDb)(void) = NULL;
 static void *(*sSFPBuyGameInst)(void) = NULL;
@@ -249,7 +249,7 @@ static void sfp_BuySurfEnum(void **out, void *catalog, uint32_t *mask, uint32_t 
         NSString *sidStr = (sid && sid[0]) ? [NSString stringWithUTF8String:sid] : nil;
         volatile int32_t amt[4] = { 0, 0, 0, 0 };
         sSFPBuyCostSplit((int32_t *)amt, surf + SFP_SURF_OFF_COST);
-        BOOL locked = sSFPBuySurfLocked(surf) == 1;
+        BOOL locked = sSFPBuySurfAvailable(surf) == 0;
         NSArray *gp = [NSArray arrayWithObjects:[NSNumber numberWithInt:amt[0]], [NSNumber numberWithInt:amt[1]],
                                                 [NSNumber numberWithInt:amt[2]], nil];
         if ([sSFPBuyCaptured count] < 4) {
@@ -697,7 +697,7 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
     sSFPBuyExtMatch  = (int (*)(void *, void *))(slide + SFP_BUY_EXT_MATCH_ADDR);
     sSFPBuyInvCount  = (int (*)(void *, void *))(slide + SFP_BUY_INV_COUNT_ADDR);
     sSFPBuySurfTap    = (void (*)(void *, void *))(slide + SFP_BUY_SURF_TAP_ADDR);
-    sSFPBuySurfLocked = (int (*)(void *))(slide + SFP_BUY_SURF_LOCKED_ADDR);
+    sSFPBuySurfAvailable = (int (*)(void *))(slide + SFP_BUY_SURF_LOCKED_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
     hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
     hookFn((void *)(slide + SFP_BUY_SURF_ENUM_ADDR), (void *)sfp_BuySurfEnum, (void **)&sOrigBuySurfEnum);
@@ -828,6 +828,9 @@ static NSString *SFPThumbPath(NSString *tid) {
     return [dir stringByAppendingPathComponent:[safe stringByAppendingPathExtension:@"png"]];
 }
 
+static NSMutableSet *sSFPThumbServerTried = nil;   // main thread: keys already asked of the server
+static void SFPThumbFetchServer(NSString *key);
+
 // RGBA bottom-up pixels (ownership taken) -> UIImage + PNG on disk; then notify on main.
 static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h) {
     NSString *key = [tid copy];
@@ -858,6 +861,12 @@ static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h) {
         if (pixels) free(pixels);
         [img retain];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!img && ![sSFPThumbServerTried containsObject:key]) {
+                SFPBuyTrace("thumb none %s -> server", [key UTF8String]);
+                SFPThumbFetchServer(key);   // stays busy; finishes (ok or failed) there
+                [key release];
+                return;
+            }
             pthread_mutex_lock(&sSFPThumbLock);
             [sSFPThumbBusy removeObject:key];
             pthread_mutex_unlock(&sSFPThumbLock);
@@ -871,8 +880,11 @@ static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h) {
     });
 }
 
-// Main thread: surfaces are plain textures in the game; the server serves them as PNGs.
-static void SFPThumbFetchSurface(NSString *key) {
+// Main thread: pictures the device can't render (surface textures, prebuilt object icons)
+// come from the server as PNGs.
+static void SFPThumbFetchServer(NSString *key) {
+    if (!sSFPThumbServerTried) sSFPThumbServerTried = [[NSMutableSet alloc] init];
+    [sSFPThumbServerTried addObject:key];
     NSString *base = [[SFPHost() serverURL] description];
     while ([base hasSuffix:@"/"]) base = [base substringToIndex:[base length] - 1];
     NSURL *url = [base length] ? [NSURL URLWithString:[NSString stringWithFormat:@"%@/private/buy-thumb/%@.png", base,
@@ -931,7 +943,7 @@ static UIImage *SFPThumbFor(NSString *tid, void *ot, BOOL surface) {
                 pthread_mutex_unlock(&sSFPThumbLock);
                 [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThumbReadyNote object:key];
             } else if (surface) {
-                SFPThumbFetchSurface(key);
+                SFPThumbFetchServer(key);
             } else {
                 pthread_mutex_lock(&sSFPThumbLock);
                 [sSFPThumbWanted addObject:[NSDictionary dictionaryWithObjectsAndKeys:key, @"id", otNum, @"ot", nil]];
@@ -1057,7 +1069,8 @@ static void SFPThumbUnwant(NSString *tid) {
     [_tid release];
     _tid = [tid copy];
     void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
-    _thumb.image = SFPThumbFor(tid, ot, [[item objectForKey:@"surf"] boolValue]);
+    // Surfaces and objects the game shows a prebuilt icon for ("ic") come from the server.
+    _thumb.image = SFPThumbFor(tid, ot, [[item objectForKey:@"surf"] boolValue] || [[info objectForKey:@"ic"] boolValue]);
     NSString *name = [info objectForKey:@"n"];
     _name.text = ([name length] ? name : SFPBuyPrettyId(tid));
     NSArray *gp = [item objectForKey:@"gp"];

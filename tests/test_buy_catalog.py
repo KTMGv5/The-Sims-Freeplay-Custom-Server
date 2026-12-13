@@ -126,3 +126,31 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
     for addr, words in checks:
         seg = next(s for s in segs if s[0] <= addr < s[0] + s[3])
         assert list(struct.unpack_from("<4I", data, seg[2] + addr - seg[0])) == words, hex(addr)
+
+
+_THUMB_PACK = (
+    _CDN.parent / "119.0.286149 (android)" / "cache" / "published" / "texturepacks_thumbnails" / "objects_buildmode.sb"
+)
+
+
+@pytest.mark.skipif(not _THUMB_PACK.is_file(), reason="thumbnail texture packs not present")
+def test_object_icons_come_from_texture_packs_right_side_up(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+
+    from sfp_server.cdn.buy_thumbs import ObjectIcons, SurfaceThumbs
+
+    icons = ObjectIcons(_CDN.parent)
+    ids = icons.object_ids()
+    # These never render on the device (the game shows the prebuilt icon instead).
+    assert {"OBJECT_DUCK_POND", "OBJECT_LAMP_BAMBOO", "OBJECT_CHRISTMAS_NORTH_POLE"} <= ids
+    assert "OBJECT_BED_CHEAP" not in ids
+    png = SurfaceThumbs(_CDN.parent, tmp_path, icons=icons).png("OBJECT_DUCK_POND")
+    img = Image.open(io.BytesIO(png)).convert("RGBA")
+    assert img.size == (85, 85)
+    # The trimmed sprite is 85x65: the empty rows are restored, and the pond is not upside down
+    # (its water sits in the middle rows, with transparent margin top and bottom).
+    assert img.getpixel((42, 1))[3] == 0 and img.getpixel((42, 42))[3] > 0
+    cat = json.loads(gzip.decompress(BuyCatalogCache(_CDN, icon_ids=icons.object_ids).get()[0]))
+    assert cat["items"]["OBJECT_DUCK_POND"].get("ic") == 1
+    assert "ic" not in cat["items"]["OBJECT_BED_CHEAP"]

@@ -16,7 +16,7 @@ import hashlib
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sfp_server.cdn.backport import SbinDoc, english_strings_from_sbin
 from sfp_server.cdn.pack import decompress_fmasz3, parse_asset_list_bytes
@@ -103,8 +103,9 @@ def build_buy_catalog(
 class BuyCatalogCache:
     """Builds the catalog once per DataPush pack revision; serves gzip bytes + ETag."""
 
-    def __init__(self, cdn_dir: Path) -> None:
+    def __init__(self, cdn_dir: Path, icon_ids: Callable[[], set[str]] | None = None) -> None:
         self._list_path = cdn_dir / EVENTS_LIST_NAME
+        self._icon_ids = icon_ids
         self._lock = threading.Lock()
         self._key: tuple[int, int] | None = None
         self._gz = b""
@@ -121,6 +122,10 @@ class BuyCatalogCache:
                 if missing:
                     raise FileNotFoundError(f"buy catalog sources missing from pack: {sorted(missing)}")
                 cat = build_buy_catalog(raw[_OBJECTS], raw[_ECONOMY], raw[_STRINGS], raw.get(_SURFACES))
+                # Objects the game shows a prebuilt icon for: the tweak fetches /private/buy-thumb.
+                for tid in self._icon_ids() if self._icon_ids else ():
+                    if tid in cat["items"]:
+                        cat["items"][tid]["ic"] = 1
                 body = json.dumps(cat, separators=(",", ":"), ensure_ascii=False).encode()
                 self._gz = gzip.compress(body, compresslevel=9, mtime=0)
                 self._etag = '"' + hashlib.sha1(body).hexdigest()[:16] + '"'

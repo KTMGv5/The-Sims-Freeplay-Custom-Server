@@ -1032,6 +1032,45 @@ def merge_cas_economy_v3(
     return builder.serialize(), len(filtered)
 
 
+def english_strings_from_sbin(data: bytes, out: dict[str, str] | None = None) -> dict[str, str]:
+    """Return `{stringid: text}` from one `StringTable` SBIN (first occurrence wins)."""
+    out = {} if out is None else out
+    doc = SbinDoc(data)
+    if "StringPair" not in doc.struct_idx_by_name or "StringTable" not in doc.struct_idx_by_name:
+        return out
+    try:
+        root_tbl_oid, _ = doc.find_root_array_oid("stringdata")
+    except KeyError:
+        return out
+    tbl_off, tbl_ot, _ = doc.obj_bounds(root_tbl_oid)
+    if tbl_ot != 0:
+        return out
+    _sn, tbl_fields = doc.read_struct_at(tbl_off)
+    pairs_oid = int(tbl_fields.get("stringpairs", 0xFFFFFFFF))
+    if pairs_oid >= len(doc.ohdr):
+        return out
+    off, ot, nxt = doc.obj_bounds(pairs_oid)
+    if ot != 2:
+        return out
+    et, cnt = struct.unpack_from("<II", doc.data, off)
+    si = et >> 16
+    if cnt == 0:
+        return out
+    stride = (nxt - (off + 8)) // cnt
+    flds = {fn: fo for fn, _ft, fo, _fe in doc.structs[si][1]}
+    sid_fo = flds.get("stringid")
+    txt_fo = flds.get("string")
+    if sid_fo is None or txt_fo is None:
+        return out
+    for i in range(cnt):
+        base = off + 8 + i * stride
+        sid = doc.strs[struct.unpack_from("<H", doc.data, base + sid_fo)[0]]
+        txt = doc.strs[struct.unpack_from("<H", doc.data, base + txt_fo)[0]]
+        if sid and txt and sid not in out:
+            out[sid] = txt
+    return out
+
+
 def load_v119_english_strings(v119_strings_dir: Path) -> dict[str, str]:
     """Load English `{stringid: text}` mappings from all v119 `ENG_US/*.sb` string files."""
     out: dict[str, str] = {}
@@ -1040,39 +1079,7 @@ def load_v119_english_strings(v119_strings_dir: Path) -> dict[str, str]:
     for sb_path in sorted(v119_strings_dir.glob("*.sb")):
         if sb_path.name == "hdr.sb":
             continue
-        doc = SbinDoc(sb_path.read_bytes())
-        if "StringPair" not in doc.struct_idx_by_name or "StringTable" not in doc.struct_idx_by_name:
-            continue
-        try:
-            root_tbl_oid, _ = doc.find_root_array_oid("stringdata")
-        except KeyError:
-            continue
-        tbl_off, tbl_ot, _ = doc.obj_bounds(root_tbl_oid)
-        if tbl_ot != 0:
-            continue
-        _sn, tbl_fields = doc.read_struct_at(tbl_off)
-        pairs_oid = int(tbl_fields.get("stringpairs", 0xFFFFFFFF))
-        if pairs_oid >= len(doc.ohdr):
-            continue
-        off, ot, nxt = doc.obj_bounds(pairs_oid)
-        if ot != 2:
-            continue
-        et, cnt = struct.unpack_from("<II", doc.data, off)
-        si = et >> 16
-        if cnt == 0:
-            continue
-        stride = (nxt - (off + 8)) // cnt
-        flds = {fn: fo for fn, _ft, fo, _fe in doc.structs[si][1]}
-        sid_fo = flds.get("stringid")
-        txt_fo = flds.get("string")
-        if sid_fo is None or txt_fo is None:
-            continue
-        for i in range(cnt):
-            base = off + 8 + i * stride
-            sid = doc.strs[struct.unpack_from("<H", doc.data, base + sid_fo)[0]]
-            txt = doc.strs[struct.unpack_from("<H", doc.data, base + txt_fo)[0]]
-            if sid and txt and sid not in out:
-                out[sid] = txt
+        english_strings_from_sbin(sb_path.read_bytes(), out)
     return out
 
 

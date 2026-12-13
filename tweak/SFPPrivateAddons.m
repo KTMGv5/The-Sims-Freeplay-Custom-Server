@@ -29,7 +29,7 @@
 #import "SFPAddonAPI.h"
 
 #ifndef SFP_TWEAK_VERSION
-#define SFP_TWEAK_VERSION "2.6.6" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#define SFP_TWEAK_VERSION "2.6.7" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
 #endif
 #ifndef SFP_ADDONS_BUILD_VERSION
 #define SFP_ADDONS_BUILD_VERSION SFP_TWEAK_VERSION
@@ -377,6 +377,11 @@ static void *sfp_SkinnedMeshDtor(void *mesh) {
 }
 
 // ============================================================================
+// 2c. Native buy catalog (UICollectionView instead of one widget tree per item)
+// ============================================================================
+#import "SFPBuyCatalog.h"
+
+// ============================================================================
 // 3. Server world weather (lots)
 // ============================================================================
 // Primary path: WeatherSystem lot weather / time-of-day getters return the
@@ -620,6 +625,7 @@ static void sfp_GameRunLoopTick(void *appEngine) {
             sfp_InvokeWeatherSlot(3);
         }
     }
+    SFPBuyCatalogTick();
     if (sOrigGameTick) sOrigGameTick(appEngine);
 }
 
@@ -806,6 +812,9 @@ static void SFPInstallGameHooks(void) {
         hooked++;
     }
 
+    // 5. Native buy catalog
+    hooked += SFPInstallBuyCatalogHooks(slide, hookFn);
+
     snprintf(bbuf, sizeof(bbuf), "hooks=%d", hooked);
     SFPAddonBreadcrumb("hooks", bbuf);
 }
@@ -874,6 +883,29 @@ static void SFPInstallGameHooks(void) {
 
 - (NSString *)addonDisplayName {
     return @"Game Fixes & Weather";
+}
+
+- (CGFloat)buildAddonUIInContainer:(UIView *)card
+                            startY:(CGFloat)startY
+                             width:(CGFloat)cardWidth
+                        controller:(UIViewController *)controller {
+    UILabel *lbl = [[[UILabel alloc] initWithFrame:CGRectMake(16.0f, startY, cardWidth - 100.0f, 44.0f)] autorelease];
+    lbl.text = @"Fast buy catalog";
+    lbl.font = [UIFont systemFontOfSize:15.0f];
+    lbl.numberOfLines = 2;
+    [card addSubview:lbl];
+    UISwitch *sw = [[[UISwitch alloc] init] autorelease];
+    sw.on = SFPBuyCatalogEnabledPref();
+    sw.frame = CGRectMake(cardWidth - 16.0f - sw.bounds.size.width, startY + 6.0f, sw.bounds.size.width, sw.bounds.size.height);
+    [sw addTarget:self action:@selector(onBuyCatalogSwitch:) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:sw];
+    return startY + 50.0f;
+}
+
+- (void)onBuyCatalogSwitch:(UISwitch *)sw {
+    SFPSetNativeBuyCatalogEnabled(sw.on);
+    [_host setHUDStatus:(sw.on ? @"Fast buy catalog on: reopen a category" : @"Stock buy catalog: reopen a category")
+               duration:2.5 isError:NO];
 }
 
 - (NSString *)addonStatusLine {

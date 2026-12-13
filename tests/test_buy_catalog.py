@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+import pytest
+
+from sfp_server.cdn.buy_catalog import BuyCatalogCache
+
+_CDN = Path(__file__).resolve().parent.parent / "assets" / "fm-0036"
+
+
+@pytest.mark.skipif(not (_CDN / "datapush_dlc_events.txt").is_file(), reason="live DataPush pack not present")
+def test_buy_catalog_has_names_and_prices_from_live_pack() -> None:
+    gz, etag, count = BuyCatalogCache(_CDN).get()
+    cat = json.loads(gzip.decompress(gz))
+    assert count == len(cat["items"]) > 1000
+    assert etag.startswith('"')
+    names = {c["bit"]: c["name"] for c in cat["categories"]}
+    assert names[8] == "Living" and names[9] == "Lighting" and names[5] == "Dining"
+    unresolved = [k for k, v in cat["items"].items() if v["n"].startswith("STRING_")]
+    assert len(unresolved) < 20
+    priced = [v for v in cat["items"].values() if v.get("s") or v.get("lp") or v.get("sp")]
+    assert len(priced) > count // 2
+
+
+@pytest.mark.skipif(not (_CDN / "datapush_dlc_events.txt").is_file(), reason="live DataPush pack not present")
+def test_buy_catalog_route_serves_gzip_and_304(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from sfp_server.app import create_app
+    from sfp_server.config import ServerSettings
+
+    cfg = ServerSettings(data_dir=tmp_path / "data", assets_dir=_CDN.parent, certs_dir=tmp_path / "certs")
+    with TestClient(create_app(cfg)) as client:
+        r = client.get("/private/buy-catalog")
+        assert r.status_code == 200
+        assert "Living" in r.text  # TestClient decodes gzip
+        r2 = client.get("/private/buy-catalog", headers={"If-None-Match": r.headers["etag"]})
+        assert r2.status_code == 304
+
+
+def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
+    import os
+    import re
+    import struct
+    import zipfile
+
+    src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPBuyCatalog.h").read_text(encoding="utf-8")
+    defines = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"#define (SFP_BUY_\w+_ADDR)\s+0x([0-9a-fA-F]+)UL", src)}
+    checks = [
+        (defines[m.group(1)], [int(m.group(i), 16) for i in range(2, 6)])
+        for m in re.finditer(r"SFPVerifyWords4\(slide \+ (SFP_BUY_\w+_ADDR),\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U\)", src)
+    ]
+    assert len(checks) == 11
+    # The stock populate is always called (with an empty mask when the native catalog is on)
+    assert "sOrigBuyPopulate(list, none);" in src
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert '#import "SFPBuyCatalog.h"' in addons_src
+    assert "SFPBuyCatalogTick();\n    if (sOrigGameTick) sOrigGameTick(appEngine);" in addons_src
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    segs = []
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 28
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 1:
+            segs.append(struct.unpack_from("<IIII", data, off + 24))
+        off += size
+    for addr, words in checks:
+        seg = next(s for s in segs if s[0] <= addr < s[0] + s[3])
+        assert list(struct.unpack_from("<4I", data, seg[2] + addr - seg[0])) == words, hex(addr)

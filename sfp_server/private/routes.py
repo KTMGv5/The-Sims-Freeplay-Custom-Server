@@ -20,6 +20,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from sfp_server.cdn.buy_catalog import BuyCatalogCache
 from sfp_server.cdn.game_tweaks import get_world_weather
 from sfp_server.cdn.v119_catalog import load_v119_export_catalog
 from sfp_server.community import (
@@ -302,6 +303,7 @@ def create_private_router(
     login_failures = SlidingWindowLimiter(max_events=10, window_sec=15 * 60)
     signups = SlidingWindowLimiter(max_events=5, window_sec=60 * 60)
     updates = UpdateNotifier(cfg.tweak_dir / "sfp-private-core.deb")
+    buy_catalog = BuyCatalogCache(cfg.assets_dir / "fm-0036")
 
     def _rate_limited(retry: int, what: str) -> JSONResponse:
         mins = max(1, (retry + 59) // 60)
@@ -604,6 +606,23 @@ def create_private_router(
     # ------------------------------------------------------------------
     # Playtime Store (replaces Apple StoreKit SKProductsRequest & SKPaymentQueue)
     # ------------------------------------------------------------------
+    @router.get("/private/buy-catalog", response_model=None)
+    async def private_buy_catalog(
+        request: Request,
+        if_none_match: str | None = Header(default=None),
+    ) -> Response:
+        """Names and base prices for the tweak's native buy catalog (gzip JSON, ETag)."""
+        try:
+            gz, etag, count = await asyncio.to_thread(buy_catalog.get)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail="buy catalog unavailable") from exc
+        request.state.capture_note = f"Buy catalog items={count}"
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if if_none_match and etag in if_none_match:
+            return Response(status_code=304, headers=headers)
+        headers["Content-Encoding"] = "gzip"
+        return Response(content=gz, media_type="application/json", headers=headers)
+
     @router.post("/private/store/catalog")
     async def private_store_catalog(
         body: StoreCatalogRequest,

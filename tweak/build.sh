@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${1:-$PROJECT_ROOT/data/tweak}"
-VER="2.6.6"
+VER="2.6.7"
 
 THEOS="${THEOS:-$HOME/theos}"
 TOOLCHAIN="$THEOS/toolchain/linux/iphone"
@@ -113,6 +113,7 @@ echo "[3/4] Compiling SFPPrivateAddons.m -> armv7 iOS 8.0+ dylib ($VER)..."
   -framework CoreGraphics \
   -framework QuartzCore \
   -framework CoreFoundation \
+  -framework CFNetwork \
   -o "$ADDONS_DYLIB" \
   "$SCRIPT_DIR/SFPPrivateAddons.m"
 

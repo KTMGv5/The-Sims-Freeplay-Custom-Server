@@ -616,7 +616,6 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
     assert "loadExternalPlugins" in core_src
     assert "SFPModCatalogViewController" in core_src
     assert '#import "SFPTheme.h"' in core_src
-    assert '#import "SFPTheme.h"' in addons_src
     assert "UIBlurEffectStyleDark" in theme_src
     assert "SFPMaterialStyleButton(" in theme_src
     assert "showSnackbarTitle:" in core_src
@@ -635,58 +634,24 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
     # Engine/GL/Weather hooks stay isolated in SFPPrivateAddons.m
     assert "@interface SFPPerfGraphView : UIView" not in core_src
     assert "sfp_GetLotWeather" not in core_src
-    assert "@interface SFPPerfGraphView : UIView" in addons_src
-    assert "@interface SFPDevLabViewController : UIViewController" in addons_src
-    assert "@interface SFPSandboxViewController : UIViewController" in addons_src
-    assert "#define SFP_IO_RING_CAP 128" in addons_src
-    assert "#define SFP_MAX_ENG_VARS 384" in addons_src
-    assert "#define SFP_MAX_ENG_ACTS 256" in addons_src
-    assert "sSFPThumbDim = 128;" in addons_src
-    assert "SFPRecordIOEvent(" in addons_src
+    # Addons is only game fixes + server weather (2.6.0 slim-down)
+    assert "@interface SFPPerfGraphView" not in addons_src
+    assert "presentRenderbuffer" not in addons_src
     assert "0x005d57dcUL" in addons_src
     assert "0x005d56f4UL" in addons_src
     assert "0x000dc168UL" in addons_src
     assert "sSFPWeatherApplyAndReload" not in tweak_src
-    assert 'sel_registerName("presentRenderbuffer:")' in addons_src
-    assert "sSFPFramePaceLastPresent" in addons_src
-    assert "SFPMachWaitSeconds(rem)" in addons_src
-    assert "SFPResidentMemoryMB" in addons_src
-    assert "syncPerfGraphState" in addons_src
-    # Town Map weather reload guard & iPad 4 Retina preservation checks
+    # Town Map weather reload guard
     assert "sSFPWeatherNeedsLiveReload" in addons_src
     assert "sSFPSceneServedWithServerWeather" in addons_src
-    assert "if (scalePref == 1 || scalePref == 2 || turboEff)" in addons_src
     assert "sfp_addons_boot_strikes" in addons_src
-    for symbol in (
-        "SFPTurboMode",
-        "SFPRenderScaleMode",
-        "sfp_setDrawableProperties:",
-        "sfp_setContentsScale:",
-        "sfp_setContentScaleFactor:",
-        "SFPGetNativeScreenScale",
-        "Core/Renderer/Disable Fog",
-        "Core/Renderer/Max Skin Weight Count",
-        "sfp_WeatherTeardown",
-        "0x005d4d68UL",
-        "sfp_ButtonWidgetOnEvent",
-        "sfp_WidgetDispatchEvent",
-        "0x002fde20UL",
-        "0x002fee70UL",
-        "SFP_SBIN_CACHE_WAYS 4",
-        "_Static_assert((SFP_SBIN_CACHE_WAYS & (SFP_SBIN_CACHE_WAYS - 1)) == 0",
-        "sfp_pref_ui_fastpath",
-        "sSFPUIFastPathEnabled",
-        "onToggleUIFastPath",
-        "sSFPEvtGetAlwaysDeliver",
-    ):
+    for symbol in ("sfp_WeatherTeardown", "0x005d4d68UL", "sfp_DebugAddAction", "Game/Cheats/Weather/Stormy"):
         assert symbol in addons_src
 
     build_sh = (tweak_dir / "build.sh").read_text(encoding="utf-8")
     assert "armv7-apple-ios8.0" in build_sh
     assert "sfp-private-core.deb" in build_sh
     assert "sfp-private-addons.deb" in build_sh
-    assert "SFPQuickTownPlugin" in build_sh
-    assert "sfp-plugin-freecam.deb" in build_sh
 
     builder_src = (
         Path(__file__).resolve().parent.parent / "tools" / "build_modded_ipa.py"
@@ -1009,3 +974,240 @@ def test_ios_tweak_ui_avoids_offscreen_render_passes() -> None:
     assert "_hudPillGradient" not in core_src
     assert "SFPHUDPillApplyBackground(_hudPill);" in core_src
     assert "SFPMaterialSyncShadowPath(pill, SFP_HUD_PILL_RADIUS);" in core_src
+
+
+def test_ios_tweak_build_versions_stay_in_sync() -> None:
+    """build.sh's package version must match the versions stamped into crash reports."""
+    import re
+
+    tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
+    ver = re.search(r'^VER="([^"]+)"', (tweak_dir / "build.sh").read_text(encoding="utf-8"), re.M)
+    assert ver
+    core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert f'#define SFP_CORE_BUILD_VERSION "{ver.group(1)}"' in core_src
+    assert f'#define SFP_ADDONS_BUILD_VERSION "{ver.group(1)}"' in addons_src
+
+
+def test_ios_crash_reports_capture_memory_and_town_map_probe() -> None:
+    tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
+    core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+
+    # Crash handler: fault-safe memory reads, register memory + stack dumps, build stamps
+    assert "vm_read_overwrite(mach_task_self()" in core_src
+    assert "--- REGISTER MEMORY ---" in core_src
+    assert "--- STACK (from sp) ---" in core_src
+    assert "Core-Build: %s" in core_src and "Addons-Build: %s" in core_src
+    assert 'dlsym(RTLD_DEFAULT, "SFPAddonsBuildVersion")' in core_src
+    assert "const char SFPAddonsBuildVersion[] = SFP_ADDONS_BUILD_VERSION;" in addons_src
+    # Breadcrumbs: bigger ring + repeat collapsing
+    assert "#define SFP_BREADCRUMB_SLOTS 64" in core_src
+    assert "sBreadcrumbRepeat" in core_src
+
+    # Town map wrapper: verified prologue, calls the original first
+    assert "#define SFP_TM_FILL_ADDR       0x005b25c0UL" in addons_src
+    assert "SFPVerifyWords4(slide + SFP_TM_FILL_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4020U)" in addons_src
+    assert "sOrigTownMapFloodFill(m, grid);" in addons_src
+
+
+def test_ios_json_requests_cannot_crash_on_nan_and_attachments_exported() -> None:
+    tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
+    core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+
+    # Every NSJSONSerialization write goes through the sanitiser inside @try
+    assert core_src.count("dataWithJSONObject:") == 1
+    assert "dataWithJSONObject:SFPJSONSafeObject(body)" in core_src
+    assert "(isnan(d) || isinf(d)) ? (id)[NSNull null] : obj" in core_src
+    assert 'SFPRecordBreadcrumbC("json_drop"' in core_src
+
+    # Crash attachments: exported by Core, used by the park rig guard
+    assert "void SFPCrashAttachSnapshot(uint32_t slot" in core_src
+    assert "void SFPCrashAttachLive(uint32_t slot" in core_src
+    assert "sfp_write_attachments(fd);" in core_src
+    assert 'dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot")' in addons_src
+
+
+def _tm_cap_words(src: str, name: str) -> list[int]:
+    import re
+
+    block = src.split(f"static const uint32_t {name}[8] = {{", 1)[1].split("};", 1)[0]
+    return [int(w, 16) for w in re.findall(r"0x([0-9a-fA-F]{8})U", block)]
+
+
+def test_ios_town_map_record_cap_patch_is_guarded() -> None:
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    orig = _tm_cap_words(addons_src, "kSFPTMCapOrig")
+    patch = _tm_cap_words(addons_src, "kSFPTMCapPatch")
+    assert len(orig) == len(patch) == 8
+    assert patch[4] == 0xE3500023  # cmp r0, #35: one slot per word in M+0x10..M+0x98
+    assert patch[5] == 0x32800001  # addlo r0, r0, #1: the counter saturates
+    assert "#define SFP_TM_CAP_ADDR        0x005b2ef0UL" in addons_src
+    # Patched only when every original word matches
+    assert "if (!isOrig) return 0;" in addons_src
+    assert "SFPPatchCodeWords(slide + SFP_TM_CAP_ADDR, kSFPTMCapOrig, kSFPTMCapPatch, 8)" in addons_src
+
+
+def test_ios_town_map_record_cap_matches_real_binary() -> None:
+    import os
+    import struct
+    import zipfile
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    # Map the unslid VM address to a file offset via LC_SEGMENT
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off, fileoff = 28, None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 1:
+            vmaddr, _vmsize, foff, fsize = struct.unpack_from("<IIII", data, off + 24)
+            if vmaddr <= 0x5B2EF0 < vmaddr + fsize:
+                fileoff = foff + 0x5B2EF0 - vmaddr
+        off += size
+    assert fileoff is not None
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert list(struct.unpack_from("<8I", data, fileoff)) == _tm_cap_words(addons_src, "kSFPTMCapOrig")
+
+
+def test_ios_town_map_cap_also_trims_sites_for_other_readers() -> None:
+    """The count cap alone hangs 0x2853dc (rand loop over code bits); sites 35+ must be dropped."""
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    # Trim runs right after the original fill, only when the cap is active
+    assert "sOrigTownMapFloodFill(m, grid);\n    if (sSFPTownMapCapPatched && m) sfp_TownMapTrimSites(m);" in addons_src
+    # Both per-site vectors are shrunk to the code slot count
+    assert "#define SFP_TM_SITES_POS_SIZE  0x10U" in addons_src
+    assert "#define SFP_TM_SITES_REC_SIZE  0x60U" in addons_src
+    assert "pb + SFP_TM_CODE_SLOTS * SFP_TM_SITES_POS_SIZE" in addons_src
+    assert "rb + SFP_TM_CODE_SLOTS * SFP_TM_SITES_REC_SIZE" in addons_src
+    # The cap is never applied without the wrapper that trims
+    assert "if (sOrigTownMapFloodFill != NULL) {\n        capRc = SFPPatchCodeWords(" in addons_src
+
+
+def test_ios_rig_entry_copy_guard_repairs_only_zeroed_empty_strings() -> None:
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert "#define SFP_RIG_COPY_ADDR   0x00e59070UL" in addons_src
+    assert "0xe92d0d00U, 0xed2d8b02U)) {\n        hookFn((void *)(slide + SFP_RIG_COPY_ADDR)" in addons_src
+    # Only {0, S, S+1} is rewritten, and only to the engine's own empty string
+    assert "if (b == 0 && e == emptyBuf && c == emptyBuf + 1U) {\n        str[0] = emptyBuf;" in addons_src
+    assert "sOrigRigEntryCopy(inst, entry);" in addons_src
+    assert '"rig entry (before repair)"' in addons_src
+
+
+def test_backport_pulls_missing_quest_icons_from_v119_base_pack() -> None:
+    tool = Path(__file__).resolve().parent.parent / "tools" / "backport_v119_to_5261.py"
+    if not tool.is_file():
+        pytest.skip("backport tool is local-only (gitignored)")
+    src = tool.read_text(encoding="utf-8")
+    assert '"published/texturepacks_universal/universal_streaming.sba"' in src
+    for icon in ("wizard", "wizard_return", "cbd_train", "professions_tutorial_2"):
+        assert f'"hud_icons/parallel_goal_icon_{icon}.tif"' in src
+
+
+def _read_5261_words(vmaddr: int, count: int) -> list[int] | None:
+    import os
+    import struct
+    import zipfile
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        return None
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 28
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 1:
+            seg_vm, _vmsize, foff, fsize = struct.unpack_from("<IIII", data, off + 24)
+            if seg_vm <= vmaddr < seg_vm + fsize:
+                return list(struct.unpack_from(f"<{count}I", data, foff + vmaddr - seg_vm))
+        off += size
+    return None
+
+
+def test_ios_addons_hook_prologues_match_real_binary() -> None:
+    import re
+
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    defines = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"#define (SFP_\w+_ADDR)\s+0x([0-9a-fA-F]+)UL", addons_src)}
+    addr_vars = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"uintptr_t (addr\w+)\s*= slide \+ 0x([0-9a-fA-F]+)UL;", addons_src)}
+    checks: list[tuple[int, list[int]]] = []
+    for m in re.finditer(r"SFPVerifyWords4\(([^,]+),\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U\)", addons_src):
+        target = m.group(1).strip()
+        if target in addr_vars:
+            addr = addr_vars[target]
+        else:
+            t = target.replace("slide + ", "").strip()
+            addr = defines[t] if t in defines else int(t.rstrip("UL"), 16)
+        checks.append((addr, [int(m.group(i), 16) for i in range(2, 6)]))
+    # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
+    assert len(checks) == 11
+    assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
+    if _read_5261_words(0x0003A25C, 1) is None:
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    for addr, words in checks:
+        assert _read_5261_words(addr, 4) == words, hex(addr)
+
+
+def test_ios_town_map_sky_swap_falls_back_to_stock_sky() -> None:
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    body = addons_src.split("static void sfp_LoadModel(", 1)[1].split("\n}\n", 1)[0]
+    # Only the town map sky path is redirected, and only for an active server weather
+    assert "SFPPathIsStockSky(path) ? SFPTownMapSkyCode() : NULL" in body
+    assert '"models/townmap_skydome_%s.m3g"' in body
+    # A missing variant model falls through to the original path
+    assert "if (*out) return;" in body
+    assert body.rstrip().endswith("sOrigLoadModel(out, ctx, path);")
+    sky = addons_src.split("static const char *SFPTownMapSkyCode(void) {", 1)[1].split("\n}\n", 1)[0]
+    assert "if (!sSFPServerWeatherActive) return NULL;" in sky
+    for code in ('"stm"', '"snw"', '"ngt"'):
+        assert code in sky
+
+
+def test_townmap_sky_variants_and_models() -> None:
+    from PIL import Image
+
+    from sfp_server.cdn.townmap_sky import (
+        SKY_VARIANTS,
+        STOCK_TEXTURE_NAME,
+        build_townmap_sky_assets,
+        grade_sky,
+        patch_skydome_model,
+    )
+
+    # Same-length rename keeps the model layout; the rest of the bytes are untouched
+    model = b"IM4M3G\x00hdr../textures/" + STOCK_TEXTURE_NAME + b"\x00tail"
+    for code in SKY_VARIANTS:
+        out = patch_skydome_model(model, code)
+        assert len(out) == len(model)
+        assert f"texture_town_skydome_{code}.m3g".encode() in out
+        assert out.replace(f"_{code}.".encode(), b"_day.") == model
+    with pytest.raises(ValueError):
+        patch_skydome_model(model + STOCK_TEXTURE_NAME, "ngt")
+    with pytest.raises(ValueError):
+        patch_skydome_model(model, "night")
+
+    day = Image.new("RGBA", (64, 64), (90, 160, 230, 255))
+    day.paste((60, 170, 50, 255), (0, 32, 64, 64))  # "land"
+    lum = lambda im: sum(im.convert("L").getdata()) / (64 * 64)  # noqa: E731
+    night, storm, snow = (grade_sky(day, c) for c in ("ngt", "stm", "snw"))
+    assert night.size == day.size and night.mode == "RGBA"
+    assert lum(night) < lum(day) * 0.5
+    assert lum(storm) < lum(day)
+    r, g, b, _a = snow.getpixel((10, 50))
+    assert min(r, g, b) > 150 and abs(r - g) < 20  # green land turned white
+    with pytest.raises(ValueError):
+        grade_sky(day, "xxx")
+
+    assets = dict(build_townmap_sky_assets(model, day))
+    assert len(assets) == 2 * len(SKY_VARIANTS)
+    for code in SKY_VARIANTS:
+        assert assets[f"/published.texture_pvrtc/textures/texture_town_skydome_{code}.m3g"][:7] == b"\xabIM3M3G"
+        assert assets[f"/published/models/townmap_skydome_{code}.m3g"] == patch_skydome_model(model, code)

@@ -1171,86 +1171,9 @@ function pickSetupPlat(p) {{
             raise HTTPException(status_code=404, detail="Showcase lot not found or not yet approved")
         return {"ok": True, "added": added, "votes": total_votes}
 
-    _MUSIC_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]+\.(mp3|m4a|wav|aac)$")
-
-    @router.get("/private/soundpacks")
-    async def list_soundpacks() -> dict[str, Any]:
-        music_dir = cfg.plugins_dir / "music"
-        tracks: list[dict[str, Any]] = []
-        if music_dir.is_dir():
-            for p in sorted(music_dir.iterdir()):
-                if not p.is_file() or not _MUSIC_FILE_RE.match(p.name):
-                    continue
-                url = f"/tweak/plugins/music/{p.name}"
-                tracks.append(
-                    {
-                        "filename": p.name,
-                        "title": p.stem.replace("_", " ").replace("-", " "),
-                        "size_bytes": p.stat().st_size,
-                        "download_url": url,
-                        "stream_url": url,
-                    }
-                )
-        return {"ok": True, "count": len(tracks), "tracks": tracks}
-
     @router.get("/private/v119/exports")
     async def get_v119_exports() -> dict[str, Any]:
         return load_v119_export_catalog(cfg.assets_dir / "fm-0036")
-
-    @router.api_route("/tweak/plugins/music/{filename}", methods=["GET", "HEAD"])
-    async def download_soundpack_track(filename: str, request: Request) -> Response:
-        if not _MUSIC_FILE_RE.match(filename) or ".." in filename:
-            raise HTTPException(status_code=404, detail="Unknown track")
-        music_dir = (cfg.plugins_dir / "music").resolve()
-        target = (music_dir / filename).resolve()
-        try:
-            target.relative_to(music_dir)
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail="Invalid track path") from exc
-        if not target.is_file():
-            raise HTTPException(status_code=404, detail="Track not found")
-        ext = target.suffix.lower()
-        media = (
-            "audio/mpeg"
-            if ext == ".mp3"
-            else ("audio/mp4" if ext == ".m4a" else ("audio/wav" if ext == ".wav" else "audio/aac"))
-        )
-        file_size = target.stat().st_size
-        range_hdr = (request.headers.get("range") or "").strip()
-        if range_hdr.startswith("bytes="):
-            spec = range_hdr[6:].split(",")[0].strip()
-            parts = spec.split("-", 1)
-            try:
-                start = int(parts[0]) if parts[0] else 0
-                end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
-            except ValueError:
-                start, end = 0, file_size - 1
-            start = max(0, min(start, max(0, file_size - 1)))
-            end = max(start, min(end, max(0, file_size - 1)))
-            length = (end - start + 1) if file_size > 0 else 0
-            chunk = b""
-            if request.method != "HEAD" and length > 0:
-                with target.open("rb") as fh:
-                    fh.seek(start)
-                    chunk = fh.read(length)
-            return Response(
-                content=chunk,
-                status_code=206,
-                media_type=media,
-                headers={
-                    "Accept-Ranges": "bytes",
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Content-Length": str(length),
-                    "Content-Disposition": f'inline; filename="{filename}"',
-                },
-            )
-        return FileResponse(
-            path=target,
-            filename=filename,
-            media_type=media,
-            content_disposition_type="inline",
-            headers={"Accept-Ranges": "bytes"},
-        )
 
     _PLUGIN_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]+\.(deb|dylib|plist)$")
 

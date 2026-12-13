@@ -10,7 +10,7 @@ A self-hosted private server, modular iOS `8.0+` tweak suite, and Android `v119`
 
 | Platform | Game Version | Setup Method | Server Download Path |
 | --- | --- | --- | --- |
-| **iOS 8.0+** (`armv7`) | `5.26.1` | Modular Cydia Tweaks (**Core** + **Addons** + optional Plugins) | `/tweak/sfp-private-core.deb` + `/tweak/sfp-private-addons.deb` |
+| **iOS 8.0+** (`armv7`) | `5.26.1` | Modular Cydia Tweaks (**Core** + **Addons**) | `/tweak/sfp-private-core.deb` + `/tweak/sfp-private-addons.deb` |
 | **iOS 5.1.1 – 7.1.2 *(Experimental)*** (`armv7`) | `5.26.1` | Legacy All-in-One Cydia Tweak (no Core/Addons split) | `/tweak/sfp-private-ios5-7-legacy.deb` |
 | **iOS 5.1.1 – 9.x** (`armv7`) | `5.26.1` | Standalone Modded IPA (AppSync — no `.deb` needed) | `/tweak/sfp-private-5261.ipa` or `/tweak/sfp-private-5261-lite.ipa` |
 | **Android** (ARM/ARM64) | `119.0.286149` | Patched Signed APK (`sfp-v119-private.apk`) | `/tweak/sfp-v119-private.apk` |
@@ -73,12 +73,12 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 
 - **Cloud Saves & Cross-Version Party Boat:** Back up saves per slot and visit neighbor towns seamlessly between iOS `v5.26.1` and Android `v119`.
 - **Private Edition Studio:** Toggle 12-SBIN gameplay rules (1s actions, free build, free store, XP/town multipliers, walk speed, unlocked lots) from `/admin`.
-- **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players.
+- **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players. On iOS the town map sky follows it too (night, storm and snow skies, built by `tools/build_townmap_sky_pack.py`).
 - **Playtime Rewards & Free Store:** Earn Playtime Points automatically while playing and redeem currency/bundles in the in-game SFP Hub.
-- **Modular iOS Tweaks (`v2.5.4`):**
+- **Modular iOS Tweaks (`v2.6.0`):**
   - `SFPPrivateCore.dylib`: Accounts, RBAC, Cloud Saves, Party Boat, Free Store, Mod Catalog, Plugin Loader, Crash Reporter.
-  - `SFPPrivateAddons.dylib`: `30/60 FPS` pacer, `Perf Graph`, `VRAM Saver`, `Turbo`, `Render Scale`, `Run Loop` stall watchdog, SBIN/UI lag optimizers (live **UI Fast-Path** toggle), and `Dev Lab`.
-  - Optional Plugins (`tweak/plugins/`): `FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`.
+  - `SFPPrivateAddons.dylib`: essential game fixes only: the train station / town map crash fix, the park animation crash guard, server world weather in lots, and weather skies on the town map. It enters safe mode (no game hooks) after two quick launch crashes in a row.
+  - The 2.4 optional plugins (`FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`) were removed in 2.6.0; the new Addons package conflicts with them, so Cydia removes them on upgrade.
 - **Built-in Diagnostics:** Automatic crash log uploads and frame/GL/CPU lag analyzer in `/admin`.
 
 ---
@@ -89,7 +89,7 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 # Run the test suite
 .venv/bin/pytest -q
 
-# Rebuild iOS .dylibs, .debs, and plugins (requires Theos + iPhoneOS SDK)
+# Rebuild iOS .dylibs and .debs (requires Theos + iPhoneOS SDK)
 bash tweak/build.sh
 
 # Rebuild only the experimental iOS 5.1.1–7.1.2 legacy .deb

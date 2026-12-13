@@ -488,8 +488,9 @@ static BOOL SFPIsPlaytimeLocale(NSLocale *loc) {
 // Async-Signal-Safe Crash Capture, Exception Logger & Auto-Upload Helpers
 // ============================================================================
 #define SFP_MAX_IMAGES 640
-#define SFP_BREADCRUMB_SLOTS 24
-#define SFP_BREADCRUMB_LEN 96
+#define SFP_CORE_BUILD_VERSION "2.6.0"
+#define SFP_BREADCRUMB_SLOTS 64
+#define SFP_BREADCRUMB_LEN 128
 #define SFP_CRASH_STACK_SIZE 32768
 
 typedef struct {
@@ -506,7 +507,11 @@ static char sDeviceModel[64] = "unknown";
 static char sIOSVersion[32] = "";
 static char sAppVersion[32] = "";
 static char sCrashMetaHeader[1024];
+static char sAddonsBuild[24] = "not-loaded";
 static char sBreadcrumbs[SFP_BREADCRUMB_SLOTS][SFP_BREADCRUMB_LEN];
+// How many times each slot's message repeated back-to-back (collapsed as "(xN)"),
+// so chatty sources like /time polling cannot flush the useful history.
+static volatile int32_t sBreadcrumbRepeat[SFP_BREADCRUMB_SLOTS];
 static volatile int sBreadcrumbSeq = 0;
 static volatile int32_t sInCrashHandler = 0;
 static uint8_t sCrashAltStack[SFP_CRASH_STACK_SIZE];
@@ -514,26 +519,47 @@ static NSUncaughtExceptionHandler *sPrevExceptionHandler = NULL;
 static BOOL sCrashHandlersInstalled = NO;
 
 static void SFPRecordBreadcrumbC(const char *tag, const char *detail) {
-    unsigned int seq = (unsigned int)__sync_fetch_and_add(&sBreadcrumbSeq, 1);
-    unsigned int idx = seq % (unsigned int)SFP_BREADCRUMB_SLOTS;
-    char *slot = sBreadcrumbs[idx];
+    char msg[SFP_BREADCRUMB_LEN];
     size_t pos = 0;
     if (tag) {
         for (size_t i = 0; tag[i] && pos < 16; i++) {
-            slot[pos++] = tag[i];
+            msg[pos++] = tag[i];
         }
     }
     if (pos + 2 < SFP_BREADCRUMB_LEN) {
-        slot[pos++] = ':';
-        slot[pos++] = ' ';
+        msg[pos++] = ':';
+        msg[pos++] = ' ';
     }
     if (detail) {
         for (size_t i = 0; detail[i] && pos < SFP_BREADCRUMB_LEN - 1; i++) {
             char c = detail[i];
-            slot[pos++] = (c == '\n' || c == '\r') ? ' ' : c;
+            msg[pos++] = (c == '\n' || c == '\r') ? ' ' : c;
         }
     }
-    slot[pos] = '\0';
+    msg[pos] = '\0';
+
+    // Collapse an exact repeat of the most recent breadcrumb into a counter.
+    unsigned int cur = (unsigned int)sBreadcrumbSeq;
+    if (cur > 0) {
+        unsigned int prevIdx = (cur - 1U) % (unsigned int)SFP_BREADCRUMB_SLOTS;
+        const char *prev = sBreadcrumbs[prevIdx];
+        size_t k = 0;
+        while (k < pos && prev[k] == msg[k]) k++;
+        if (k == pos && prev[pos] == '\0') {
+            OSAtomicIncrement32Barrier(&sBreadcrumbRepeat[prevIdx]);
+            return;
+        }
+    }
+
+    unsigned int seq = (unsigned int)__sync_fetch_and_add(&sBreadcrumbSeq, 1);
+    unsigned int idx = seq % (unsigned int)SFP_BREADCRUMB_SLOTS;
+    sBreadcrumbRepeat[idx] = 0;
+    // volatile: keeps clang from turning this into memcpy, which this dylib's
+    // link setup does not resolve (same pattern as the other helpers here).
+    volatile char *dst = sBreadcrumbs[idx];
+    for (size_t k = 0; k <= pos; k++) {
+        dst[k] = msg[k];
+    }
 }
 
 static void sfp_write_raw(int fd, const char *buf, size_t len) {
@@ -642,6 +668,12 @@ static void sfp_write_breadcrumbs(int fd) {
             sfp_write_u32(fd, seq);
             sfp_write_str(fd, "] ");
             sfp_write_str(fd, msg);
+            int32_t rep = sBreadcrumbRepeat[seq % (unsigned int)SFP_BREADCRUMB_SLOTS];
+            if (rep > 0) {
+                sfp_write_str(fd, " (x");
+                sfp_write_u32(fd, (uint32_t)rep + 1U);
+                sfp_write_str(fd, ")");
+            }
             sfp_write_str(fd, "\n");
         }
     }
@@ -670,6 +702,150 @@ static size_t sfp_append_str_buf(char *dst, size_t pos, size_t maxLen, const cha
         dst[pos++] = *s++;
     }
     return pos;
+}
+
+// ----------------------------------------------------------------------------
+// Crash attachments: addons register memory to include in the next crash report.
+// A snapshot is copied at attach time; a live address is read (fault-safely) at
+// crash time. Exported as C symbols and resolved by SFPPrivateAddons via dlsym.
+// ----------------------------------------------------------------------------
+#define SFP_ATTACH_SLOTS 4
+#define SFP_ATTACH_MAX   256
+
+typedef struct {
+    char label[24];
+    volatile uint32_t liveAddr;
+    volatile uint32_t liveLen;
+    volatile uint32_t snapLen;
+    uint32_t snap[SFP_ATTACH_MAX / 4];
+} SFPCrashAttachment;
+
+static SFPCrashAttachment sCrashAttach[SFP_ATTACH_SLOTS];
+
+static void sfp_attach_label(uint32_t slot, const char *label) {
+    volatile char *dst = sCrashAttach[slot].label;
+    size_t i = 0;
+    for (; label && label[i] && i < sizeof(sCrashAttach[slot].label) - 1; i++) dst[i] = label[i];
+    dst[i] = '\0';
+}
+
+__attribute__((visibility("default")))
+void SFPCrashAttachSnapshot(uint32_t slot, const char *label, const void *data, uint32_t len) {
+    if (slot >= SFP_ATTACH_SLOTS) return;
+    if (len > SFP_ATTACH_MAX) len = SFP_ATTACH_MAX;
+    sCrashAttach[slot].snapLen = 0;
+    sfp_attach_label(slot, label);
+    volatile uint8_t *dst = (volatile uint8_t *)sCrashAttach[slot].snap;
+    const uint8_t *src = (const uint8_t *)data;
+    for (uint32_t i = 0; data && i < len; i++) dst[i] = src[i];
+    sCrashAttach[slot].liveAddr = 0;
+    sCrashAttach[slot].snapLen = data ? len : 0;
+}
+
+__attribute__((visibility("default")))
+void SFPCrashAttachLive(uint32_t slot, const char *label, const void *addr, uint32_t len) {
+    if (slot >= SFP_ATTACH_SLOTS) return;
+    if (len > SFP_ATTACH_MAX) len = SFP_ATTACH_MAX;
+    sCrashAttach[slot].snapLen = 0;
+    sfp_attach_label(slot, label);
+    sCrashAttach[slot].liveLen = len;
+    sCrashAttach[slot].liveAddr = (uint32_t)(uintptr_t)addr;
+}
+
+// Reads memory without faulting (a bad pointer returns NO instead of re-crashing
+// inside the handler). Mach traps are safe to call from a signal handler.
+static BOOL sfp_safe_read(uint32_t addr, void *buf, uint32_t len) {
+    if (addr < 0x1000U || len == 0) return NO;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)len,
+                                         (vm_address_t)buf, &got);
+    return (kr == KERN_SUCCESS && got == len);
+}
+
+// Writes a word; if it points into a loaded image, appends "<image+unslid>" so
+// vtables (object class) and return addresses can be identified offline.
+static void sfp_write_word_annotated(int fd, uint32_t w) {
+    sfp_write_hex32(fd, w);
+    const SFPImageEntry *img = sfp_find_image(w);
+    if (img) {
+        sfp_write_str(fd, "<");
+        sfp_write_str(fd, img->name);
+        sfp_write_str(fd, "+");
+        sfp_write_hex32(fd, w - img->slide);
+        sfp_write_str(fd, ">");
+    }
+}
+
+// 16 words starting 16 bytes before `addr` (so headers/vtables just before an
+// interior pointer are visible), 4 per line.
+static void sfp_dump_memory(int fd, const char *label, uint32_t addr) {
+    sfp_write_str(fd, label);
+    sfp_write_str(fd, " ");
+    sfp_write_hex32(fd, addr);
+    uint32_t base = (addr - 16U) & ~3U;
+    uint32_t words[16];
+    if (!sfp_safe_read(base, words, sizeof(words))) {
+        if (!sfp_safe_read(addr & ~3U, words, 16U)) {
+            sfp_write_str(fd, ": unreadable\n");
+            return;
+        }
+        base = addr & ~3U;
+        for (int i = 4; i < 16; i++) words[i] = 0;
+        sfp_write_str(fd, ": (partial)\n");
+    } else {
+        sfp_write_str(fd, ":\n");
+    }
+    for (int i = 0; i < 16; i++) {
+        if ((i % 4) == 0) {
+            sfp_write_str(fd, "  ");
+            int32_t rel = (int32_t)((base + (uint32_t)i * 4U) - addr);
+            sfp_write_str(fd, rel < 0 ? "-" : "+");
+            sfp_write_hex32(fd, (uint32_t)(rel < 0 ? -rel : rel));
+            sfp_write_str(fd, ":");
+        }
+        sfp_write_str(fd, " ");
+        sfp_write_word_annotated(fd, words[i]);
+        if ((i % 4) == 3) sfp_write_str(fd, "\n");
+    }
+}
+
+static void sfp_dump_words(int fd, const uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if ((i % 4) == 0) {
+            sfp_write_str(fd, "  +");
+            sfp_write_hex32(fd, i * 4U);
+            sfp_write_str(fd, ":");
+        }
+        sfp_write_str(fd, " ");
+        sfp_write_word_annotated(fd, words[i]);
+        if ((i % 4) == 3 || i + 1 == count) sfp_write_str(fd, "\n");
+    }
+}
+
+static void sfp_write_attachments(int fd) {
+    sfp_write_str(fd, "\n--- ATTACHMENTS ---\n");
+    for (uint32_t slot = 0; slot < SFP_ATTACH_SLOTS; slot++) {
+        SFPCrashAttachment *a = &sCrashAttach[slot];
+        if (a->snapLen > 0) {
+            sfp_write_str(fd, a->label);
+            sfp_write_str(fd, " (snapshot, ");
+            sfp_write_u32(fd, a->snapLen);
+            sfp_write_str(fd, " bytes):\n");
+            sfp_dump_words(fd, a->snap, a->snapLen / 4U);
+        } else if (a->liveAddr != 0 && a->liveLen > 0) {
+            uint32_t words[SFP_ATTACH_MAX / 4];
+            uint32_t n = a->liveLen / 4U;
+            sfp_write_str(fd, a->label);
+            sfp_write_str(fd, " (live @ ");
+            sfp_write_hex32(fd, a->liveAddr);
+            if (sfp_safe_read(a->liveAddr, words, n * 4U)) {
+                sfp_write_str(fd, "):\n");
+                sfp_dump_words(fd, words, n);
+            } else {
+                sfp_write_str(fd, "): unreadable\n");
+            }
+        }
+    }
 }
 
 static void sfp_signal_handler(int sig, siginfo_t *info, void *uctx) {
@@ -737,6 +913,36 @@ static void sfp_signal_handler(int sig, siginfo_t *info, void *uctx) {
                         sfp_write_hex32(fd, uc->uc_mcontext->__ss.__r[r]);
                         sfp_write_str(fd, ((r % 3) == 2 || r == 12) ? "\n" : "  ");
                     }
+
+                    sfp_write_str(fd, "\n--- REGISTER MEMORY ---\n");
+                    static const char *kRegNames[13] = {
+                        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12"
+                    };
+                    for (int r = 0; r < 13; r++) {
+                        uint32_t v = uc->uc_mcontext->__ss.__r[r];
+                        if (v < 0x4000U) continue;          // small ints / near-NULL
+                        if (r == 7) continue;               // frame pointer: covered by STACK
+                        sfp_dump_memory(fd, kRegNames[r], v);
+                    }
+                    if (info && (uint32_t)(uintptr_t)info->si_addr >= 0x4000U) {
+                        sfp_dump_memory(fd, "far", (uint32_t)(uintptr_t)info->si_addr);
+                    }
+
+                    sfp_write_str(fd, "\n--- STACK (from sp) ---\n");
+                    uint32_t sp = uc->uc_mcontext->__ss.__sp;
+                    for (uint32_t i = 0; i < 128U; i++) {
+                        uint32_t w = 0;
+                        if (!sfp_safe_read(sp + i * 4U, &w, 4U)) {
+                            sfp_write_str(fd, "  (end of readable stack)\n");
+                            break;
+                        }
+                        if (w == 0) continue;
+                        sfp_write_str(fd, "  sp+");
+                        sfp_write_hex32(fd, i * 4U);
+                        sfp_write_str(fd, ": ");
+                        sfp_write_word_annotated(fd, w);
+                        sfp_write_str(fd, "\n");
+                    }
                 }
             }
 #endif
@@ -752,6 +958,7 @@ static void sfp_signal_handler(int sig, siginfo_t *info, void *uctx) {
                 sfp_write_str(fd, "\n");
             }
 
+            sfp_write_attachments(fd);
             sfp_write_breadcrumbs(fd);
             close(fd);
         }
@@ -796,7 +1003,12 @@ static void sfp_uncaught_exception_handler(NSException *exc) {
         for (unsigned int seq = start; seq < total; seq++) {
             const char *msg = sBreadcrumbs[seq % (unsigned int)SFP_BREADCRUMB_SLOTS];
             if (msg[0]) {
-                [txt appendFormat:@"[%u] %s\n", seq, msg];
+                int32_t rep = sBreadcrumbRepeat[seq % (unsigned int)SFP_BREADCRUMB_SLOTS];
+                if (rep > 0) {
+                    [txt appendFormat:@"[%u] %s (x%d)\n", seq, msg, (int)rep + 1];
+                } else {
+                    [txt appendFormat:@"[%u] %s\n", seq, msg];
+                }
             }
         }
 
@@ -872,6 +1084,11 @@ static void SFPSnapshotLoadedImages(void) {
 
 static void SFPRefreshCrashMetadataSnapshot(void) {
     SFPSnapshotLoadedImages();
+    // Addons exports its build string; read it so reports name the exact pair of builds.
+    const char *addonsVer = (const char *)dlsym(RTLD_DEFAULT, "SFPAddonsBuildVersion");
+    if (addonsVer && addonsVer[0]) {
+        snprintf(sAddonsBuild, sizeof(sAddonsBuild), "%s", addonsVer);
+    }
     uint32_t mainBase = (sImageCount > 0) ? sImageTable[0].start : 0;
     uint32_t mainSlide = (sImageCount > 0) ? sImageTable[0].slide : 0;
     uint32_t coreBase = 0, coreSlide = 0;
@@ -889,8 +1106,8 @@ static void SFPRefreshCrashMetadataSnapshot(void) {
     }
 
     snprintf(sCrashMetaHeader, sizeof(sCrashMetaHeader),
-        "SFPPrivate Crash Report\nTweak: %s\nApp: %s\nDevice: %s\niOS: %s\nMain-Base: 0x%08lx (slide 0x%08lx)\nCore-Base: 0x%08lx (slide 0x%08lx)\nAddons-Base: 0x%08lx (slide 0x%08lx)\n",
-        SFP_TWEAK_VERSION, sAppVersion, sDeviceModel, sIOSVersion,
+        "SFPPrivate Crash Report\nTweak: %s\nCore-Build: %s\nAddons-Build: %s\nApp: %s\nDevice: %s\niOS: %s\nMain-Base: 0x%08lx (slide 0x%08lx)\nCore-Base: 0x%08lx (slide 0x%08lx)\nAddons-Base: 0x%08lx (slide 0x%08lx)\n",
+        SFP_TWEAK_VERSION, SFP_CORE_BUILD_VERSION, sAddonsBuild, sAppVersion, sDeviceModel, sIOSVersion,
         (unsigned long)mainBase, (unsigned long)mainSlide,
         (unsigned long)coreBase, (unsigned long)coreSlide,
         (unsigned long)addonsBase, (unsigned long)addonsSlide);
@@ -990,6 +1207,35 @@ static void SFPHUDPillApplyBackground(UIButton *pill) {
     if (!pill) return;
     [pill setBackgroundImage:SFPHUDPillBackgroundImage(pill.bounds.size) forState:UIControlStateNormal];
     SFPMaterialSyncShadowPath(pill, SFP_HUD_PILL_RADIUS);
+}
+
+// Returns a copy of `obj` that NSJSONSerialization can always encode: non-finite
+// numbers become null, dictionary keys become strings, and anything that is not a
+// JSON type (NSDate, NSData, ...) is replaced by its description.
+static id SFPJSONSafeObject(id obj) {
+    if (obj == nil || obj == [NSNull null]) return [NSNull null];
+    if ([obj isKindOfClass:[NSString class]]) return obj;
+    if ([obj isKindOfClass:[NSNumber class]]) {
+        double d = [obj doubleValue];
+        return (isnan(d) || isinf(d)) ? (id)[NSNull null] : obj;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:[obj count]];
+        for (id key in (NSDictionary *)obj) {
+            NSString *k = [key isKindOfClass:[NSString class]] ? key : [key description];
+            if (k) [out setObject:SFPJSONSafeObject([obj objectForKey:key]) forKey:k];
+        }
+        return out;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:[obj count]];
+        for (id item in (NSArray *)obj) {
+            [out addObject:SFPJSONSafeObject(item)];
+        }
+        return out;
+    }
+    NSString *desc = [obj description];
+    return desc ?: (id)[NSNull null];
 }
 
 @interface SFPPrivateManager : NSObject {
@@ -2919,7 +3165,14 @@ static void SFPHUDPillApplyBackground(UIButton *pill) {
     NSString *reqPreviewStr = nil;
     NSData *reqJsonData = nil;
     if (body) {
-        reqJsonData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+        // NSJSONSerialization throws (uncaught -> SIGABRT) on NaN/Inf or non-JSON types,
+        // e.g. an uninitialised engine float in dev telemetry. Sanitise, then guard.
+        @try {
+            reqJsonData = [NSJSONSerialization dataWithJSONObject:SFPJSONSafeObject(body) options:0 error:nil];
+        } @catch (NSException *ex) {
+            reqJsonData = nil;
+            SFPRecordBreadcrumbC("json_drop", [[NSString stringWithFormat:@"%@ %@", path, [ex reason]] UTF8String]);
+        }
         [req setHTTPBody:reqJsonData];
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         if (reqJsonData && ![path hasPrefix:@"/private/dev/telemetry"] && ![path hasPrefix:@"/private/perf-log"]) {

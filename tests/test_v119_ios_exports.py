@@ -164,18 +164,7 @@ def test_select_compatible_objects_with_objects1(tmp_path: pathlib.Path) -> None
             assert 0 <= ip["posture_direction"] < max(n_pd, 1)
 
 
-def test_http_soundpacks_range_and_v119_exports(tmp_path: pathlib.Path) -> None:
-    music_src = _REPO_ROOT / "data" / "plugins" / "music"
-    (tmp_path / "plugins").mkdir(parents=True, exist_ok=True)
-    if music_src.is_dir() and any(music_src.glob("*.mp3")):
-        (tmp_path / "plugins" / "music").symlink_to(music_src)
-        min_tracks = 39
-    else:
-        music_dir = tmp_path / "plugins" / "music"
-        music_dir.mkdir(parents=True, exist_ok=True)
-        (music_dir / "sample_track.mp3").write_bytes(b"ID3\x03\x00" + (b"\x00" * 2048))
-        min_tracks = 1
-
+def test_http_v119_exports(tmp_path: pathlib.Path) -> None:
     if (_FM_DIR / "v119_ios_export_catalog.json").is_file():
         assets_dir = _REPO_ROOT / "assets"
     else:
@@ -195,20 +184,6 @@ def test_http_soundpacks_range_and_v119_exports(tmp_path: pathlib.Path) -> None:
     )
     app = create_app(cfg)
     client = TestClient(app)
-
-    r_sp = client.get("/private/soundpacks")
-    assert r_sp.status_code == 200
-    sp_data = r_sp.json()
-    assert sp_data["ok"] is True
-    assert sp_data["count"] >= min_tracks
-    track0 = sp_data["tracks"][0]
-    assert "stream_url" in track0
-
-    r_range = client.get(track0["stream_url"], headers={"Range": "bytes=0-1023"})
-    assert r_range.status_code == 206
-    assert len(r_range.content) == 1024
-    assert r_range.headers.get("accept-ranges") == "bytes"
-    assert r_range.headers.get("content-range", "").startswith("bytes 0-1023/")
 
     r_exp = client.get("/private/v119/exports")
     assert r_exp.status_code == 200

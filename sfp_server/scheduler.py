@@ -519,66 +519,30 @@ def scan_plugins_on_disk(storage: ServerStorage, cfg: ServerSettings) -> list[di
             platform="ios",
             required_role="player",
             filename="sfp-private-addons.deb",
-            description="World Weather Sync, 60 FPS, Perf Graph, Photo Mode & Neighbor Gifts (+ Dev Lab for Dev/Admin).",
+            description="Game fixes (train station / town map and park crashes) plus server world weather, including weather skies on the town map.",
             sha256=_file_sha256(addons_deb),
             size_bytes=addons_deb.stat().st_size,
         )
 
-    # Known metadata for curated plugins in data/plugins/
-    curated: dict[str, dict[str, str]] = {
-        "sfp-plugin-quicktown.deb": {
-            "plugin_id": "com.sfp.plugin.quicktown",
-            "name": "Quick Town Utilities",
-            "platform": "ios",
-            "required_role": "player",
-            "description": "Adds 1-tap Force Cloud/Weather Sync & Session Diagnostics inside Mods & Perf.",
-        },
-        "sfp-plugin-freecam.deb": {
-            "plugin_id": "com.sfp.plugin.freecam",
-            "name": "FreeCam & Street-Level Camera",
-            "platform": "ios",
-            "required_role": "player",
-            "description": "Unlocks street-level zoom, drone town overview, cinematic FOV presets, and live zoom/FOV steppers.",
-        },
-        "sfp-plugin-atmosphere.deb": {
-            "plugin_id": "com.sfp.plugin.atmosphere",
-            "name": "Atmosphere & Shader Styler",
-            "platform": "ios",
-            "required_role": "player",
-            "description": "Ultra Sharp HD, Golden Hour, Midnight Neon lighting/shader presets, colorblind filters, and shader reload.",
-        },
-        "sfp-plugin-buildqol.deb": {
-            "plugin_id": "com.sfp.plugin.buildqol",
-            "name": "Build Mode & Town QoL",
-            "platform": "ios",
-            "required_role": "player",
-            "description": "Build-mode ultra-zoom, Lucky Spin Auto-Spin, 1-tap Clear New Badges & Tutorials (+ Dev CAS override for Dev/Admin).",
-        },
-        "sfp-plugin-soundpack.deb": {
-            "plugin_id": "com.sfp.plugin.soundpack",
-            "name": "Custom Jukebox & Theme Pack",
-            "platform": "ios",
-            "required_role": "player",
-            "description": "Plays custom .mp3/.m4a soundtrack packs from SFPPlugins/Music/ with in-game Jukebox controls and custom launch banners.",
-        },
-    }
-
+    # Any other package dropped into data/plugins/ is registered generically.
+    # Entries whose file is gone (e.g. the retired 2.4 plugin suite) are pruned.
+    present: set[str] = {"sfp-private-addons.deb"} if addons_deb.is_file() else set()
     pdir = cfg.plugins_dir
     if pdir.is_dir():
         for p in sorted(pdir.iterdir()):
             if not p.is_file() or p.suffix.lower() not in (".deb", ".apk"):
                 continue
-            meta = curated.get(p.name)
-            if meta is None:
-                stem = re.sub(r"[^a-zA-Z0-9._-]", "_", p.stem)
-                plat = "android" if p.suffix.lower() == ".apk" else "ios"
-                meta = {
-                    "plugin_id": f"com.sfp.plugin.{stem.lower()}",
-                    "name": stem.replace("-", " ").replace("_", " ").title(),
-                    "platform": plat,
-                    "required_role": "player",
-                    "description": f"Dynamic modular plugin ({p.name}).",
-                }
+            present.add(p.name)
+            stem = re.sub(r"[^a-zA-Z0-9._-]", "_", p.stem)
+            stem = stem[len("sfp-plugin-"):] if stem.lower().startswith("sfp-plugin-") else stem
+            plat = "android" if p.suffix.lower() == ".apk" else "ios"
+            meta = {
+                "plugin_id": f"com.sfp.plugin.{stem.lower()}",
+                "name": stem.replace("-", " ").replace("_", " ").title(),
+                "platform": plat,
+                "required_role": "player",
+                "description": f"Dynamic modular plugin ({p.name}).",
+            }
             storage.upsert_plugin(
                 plugin_id=meta["plugin_id"],
                 name=meta["name"],
@@ -590,5 +554,9 @@ def scan_plugins_on_disk(storage: ServerStorage, cfg: ServerSettings) -> list[di
                 sha256=_file_sha256(p),
                 size_bytes=p.stat().st_size,
             )
+
+    for row in storage.list_plugins():
+        if str(row.get("filename") or "") not in present:
+            storage.delete_plugin(str(row["plugin_id"]))
 
     return storage.list_plugins()

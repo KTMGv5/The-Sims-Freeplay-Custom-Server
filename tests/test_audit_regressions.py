@@ -312,8 +312,6 @@ def test_android_smali_and_ios_tweak_hardening_markers() -> None:
     ios_core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
     ios_addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     ios_src = ios_core_src + "\n" + ios_addons_src
-    assert "sCurrentDLHighWater" in ios_addons_src
-    assert "sSFPDLMutex" in ios_addons_src
     assert "[[tx retain] autorelease]" in ios_core_src
     assert "[self setDelegate:nil]" in ios_core_src
     assert "status == 401" in ios_core_src

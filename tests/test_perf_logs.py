@@ -220,26 +220,3 @@ def test_run_loop_stall_and_split_reporting() -> None:
     assert "thread=run_loop" in txt
     assert "lr=SIMS3_UNIVERSAL+0x00d96610" in txt
 
-
-def test_ios_profiler_hooks_present_in_addons_source() -> None:
-    src = (_REPO_ROOT / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
-    for token in (
-        "thread_get_state",
-        "thread_resume",
-        "SFPRecordProfilerFrame",
-        "sSFPRunLoopMachThread",
-        "sSFPRunLoopBeatMs",
-        "mach_wait_until",
-        "tex2d_ops",
-        "glDrawElements",
-        "glTexImage2D",
-        "sfp_SbinFindString",
-        "sfp_WidgetOnEvent",
-        "sfp_ThumbnailCacheUpdate",
-        "SFPInstallEnginePerfOptimizations",
-        "0x00d9649c",
-        "/private/perf-log",
-        "Perf Log: AUTO",
-        "Send Perf Log",
-    ):
-        assert token in src, f"Missing expected token {token!r} in SFPPrivateAddons.m"

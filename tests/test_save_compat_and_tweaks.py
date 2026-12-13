@@ -602,6 +602,19 @@ def test_inject_load_dylib_and_patch_macho32() -> None:
     assert cur_ver == 0x00010803
     assert compat_ver == 0x00000000
 
+    # Addons goes in as a second LC_LOAD_DYLIB, after Core; the same path is never added twice
+    from tools.build_modded_ipa import ADDONS_EMBED_NAME
+
+    both, _meta2 = inject_load_dylib_and_patch_macho32(patched, ADDONS_EMBED_NAME, patch_thumb_constants=False)
+    names = []
+    for off, cmd, sz in _parse_macho32(bytearray(both))["cmds"]:
+        if cmd == LC_LOAD_DYLIB:
+            str_off = struct.unpack_from("<I", both, off + 8)[0]
+            names.append(bytes(both[off + str_off : off + sz]).split(b"\x00", 1)[0].decode())
+    assert names == [DEFAULT_EMBED_NAME, ADDONS_EMBED_NAME]
+    with pytest.raises(ValueError):
+        inject_load_dylib_and_patch_macho32(both, ADDONS_EMBED_NAME, patch_thumb_constants=False)
+
 
 def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
     tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
@@ -1266,3 +1279,23 @@ def test_ios_panel_has_rewards_and_account_tabs_only() -> None:
     submit = core_src.split("- (void)submitAuthPath:(NSString *)path {", 1)[1].split("\n}\n", 1)[0]
     assert '[[SFPPrivateManager shared] setServerURL:(srv ?: @"")];' in submit
     assert "if (clean.length == 0) clean = kSFPDefaultServerURL;" in core_src
+
+
+def test_modded_ipa_minimum_os_follows_embedded_dylibs() -> None:
+    from tools.build_modded_ipa import (
+        LC_VERSION_MIN_IPHONEOS,
+        MH_MAGIC,
+        _format_os_version,
+        _parse_os_version,
+        _read_min_ios_version,
+    )
+
+    lc = struct.pack("<4I", LC_VERSION_MIN_IPHONEOS, 16, (8 << 16) | (0 << 8), 0)
+    raw = struct.pack("<7I", MH_MAGIC, 12, 9, 6, 1, len(lc), 0) + lc + b"\x00" * 64
+    assert _read_min_ios_version(raw) == (8, 0, 0)
+    assert _parse_os_version("5.1.1") == (5, 1, 1) and _parse_os_version("8.0") == (8, 0, 0)
+    assert max(_parse_os_version("5.1.1"), (8, 0, 0)) == (8, 0, 0)
+    assert _format_os_version((8, 0, 0)) == "8.0" and _format_os_version((5, 1, 1)) == "5.1.1"
+    src = (Path(__file__).resolve().parent.parent / "tools" / "build_modded_ipa.py").read_text(encoding="utf-8")
+    assert 'pl["MinimumOSVersion"] = _format_os_version(min_os)' in src
+    assert 'default=_REPO_ROOT / "data" / "tweak" / "SFPPrivateCore.dylib"' in src

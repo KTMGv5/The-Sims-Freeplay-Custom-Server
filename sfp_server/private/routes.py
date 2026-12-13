@@ -854,7 +854,7 @@ def create_private_router(
         except OSError:
             pass
         lite_ipa_btn = (
-            f'<a class="btn slate" href="/tweak/sfp-private-5261-lite.ipa">Lite Modded IPA ({lite_ipa_mb} MB · oldest devices)</a>'
+            f'<a class="btn slate" href="/tweak/sfp-private-5261-lite.ipa">Lite Modded IPA ({lite_ipa_mb} MB · low-memory devices)</a>'
             if lite_ipa_ready
             else ""
         )
@@ -864,6 +864,14 @@ def create_private_router(
             else ""
         )
         ipa_btns = f"{lite_ipa_btn}\n        {ipa_btn}" if lite_ipa_btn else ipa_btn
+        ipa_section_html = (
+            '<p style="margin:10px 0 8px;font-size:12px;color:#cbd5e1"><b>Or, instead of the two tweaks:</b> '
+            "a modded game with Core + Addons built in (iOS 8.0+, install with AppSync Unified via Filza). "
+            "Don't install it together with the tweaks above.</p>\n        "
+            + ipa_btns
+            if ipa_btns.strip()
+            else ""
+        )
         if host_only.lower() == PUBLIC_SERVER_HOST:
             own_server_html = (
                 '<p>Host one yourself with the free server software on '
@@ -965,6 +973,7 @@ def create_private_router(
         {core_deb_btn}
         {addons_deb_btn}
         <p style="font-size:11.5px;color:#94a3b8;margin:0"><b>Core:</b> accounts, cloud saves, neighbors, Playtime Store. <b>Addons:</b> train station &amp; park crash fixes, server weather (also on the town map).</p>
+        {ipa_section_html}
       </div>
 
       <div class="step">
@@ -974,9 +983,8 @@ def create_private_router(
 
       <div class="step">
         <h2>Older Devices (iOS 5.1.1 – 7.1.2)</h2>
-        <p>The legacy builds only support the home-server setup below (DNS + certificate), not the public server.</p>
+        <p>The legacy tweak only supports the home-server setup below (DNS + certificate), not the public server.</p>
         {legacy_deb_btn}
-        {ipa_btns}
       </div>
     </div>
 

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Build & jailbreak-sign a standalone modded IPA (`sfp-private-5261.ipa`) from the stock v5.26.1 IPA.
 
-Embeds `@executable_path/Frameworks/SFPPrivate.dylib` directly into `SIMS3_UNIVERSAL`
-via `LC_LOAD_DYLIB`, applies verified static `ThumbnailCache` engine constants `(1, 0, 2, 12)`,
-strips App Store `SC_Info`/`_CodeSignature`, updates `Info.plist`, and pseudo-signs both binaries
-with `ldid` + preserved entitlements for jailbroken iOS 5.1.1, 6.1.6 & iOS 8.4.1 devices (AppSync Unified).
+Embeds `@executable_path/Frameworks/SFPPrivate.dylib` (Core) and, by default,
+`@executable_path/Frameworks/SFPPrivateAddons.dylib` (Addons) into `SIMS3_UNIVERSAL` via
+`LC_LOAD_DYLIB`, applies verified static `ThumbnailCache` engine constants `(1, 0, 2, 12)`,
+strips App Store `SC_Info`/`_CodeSignature`, updates `Info.plist`, and pseudo-signs the binaries
+with `ldid` + preserved entitlements for jailbroken devices (AppSync Unified).
+
+`MinimumOSVersion` is raised to the newest `LC_VERSION_MIN_IPHONEOS` of the embedded dylibs
+(Core/Addons 2.x need iOS 8.0), so older devices refuse the install instead of crashing.
+Hooks need Cydia Substrate on the device, as with the .deb tweaks.
 """
 
 from __future__ import annotations
@@ -43,8 +48,11 @@ LC_SEGMENT = 0x1
 LC_LOAD_DYLIB = 0xC
 LC_ID_DYLIB = 0xD
 LC_CODE_SIGNATURE = 0x1D
+LC_VERSION_MIN_IPHONEOS = 0x25
 
 DEFAULT_EMBED_NAME = "@executable_path/Frameworks/SFPPrivate.dylib"
+ADDONS_EMBED_NAME = "@executable_path/Frameworks/SFPPrivateAddons.dylib"
+_APP_DIR = "Payload/SIMS3_UNIVERSAL.app/"
 DEFAULT_DYLIB_CURRENT_VERSION = 0x00010803
 
 
@@ -170,6 +178,30 @@ def _read_dylib_current_version(raw: bytes, default: int = DEFAULT_DYLIB_CURRENT
             if cur_ver:
                 return cur_ver
     return default
+
+def _read_min_ios_version(raw: bytes) -> tuple[int, int, int] | None:
+    """`LC_VERSION_MIN_IPHONEOS` of a 32-bit Mach-O as (major, minor, patch), if present."""
+    try:
+        info = _parse_macho32(bytearray(raw))
+    except ValueError:
+        return None
+    for off, cmd, cmdsize in info["cmds"]:
+        if cmd == LC_VERSION_MIN_IPHONEOS and cmdsize >= 16:
+            ver = struct.unpack_from("<I", raw, off + 8)[0]
+            return (ver >> 16, (ver >> 8) & 0xFF, ver & 0xFF)
+    return None
+
+
+def _parse_os_version(text: str) -> tuple[int, int, int]:
+    parts = [int(x) for x in (str(text).split(".") + ["0", "0"])[:3] if x.isdigit() or x == "0"]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def _format_os_version(v: tuple[int, int, int]) -> str:
+    return f"{v[0]}.{v[1]}" + (f".{v[2]}" if v[2] else "")
+
 
 _FALLBACK_ENTITLEMENTS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -366,6 +398,7 @@ def build_modded_ipa(
     dylib_path: Path,
     output_ipa: Path,
     *,
+    addons_path: Path | None = None,
     lite: bool = False,
     strip_non_english: bool | None = None,
     strip_retina_ui: bool = False,
@@ -378,6 +411,8 @@ def build_modded_ipa(
         raise FileNotFoundError(f"Stock IPA not found: {stock_ipa}")
     if not dylib_path.is_file():
         raise FileNotFoundError(f"Dylib not found: {dylib_path}")
+    if addons_path is not None and not addons_path.is_file():
+        raise FileNotFoundError(f"Addons dylib not found: {addons_path}")
 
     if strip_non_english is None:
         strip_non_english = lite
@@ -396,6 +431,7 @@ def build_modded_ipa(
         stock_bin_path = tmp / "SIMS3_UNIVERSAL.orig"
         mod_bin_path = tmp / "SIMS3_UNIVERSAL"
         mod_dylib_path = tmp / "SFPPrivate.dylib"
+        mod_addons_path = tmp / "SFPPrivateAddons.dylib"
         ent_path = tmp / "entitlements.xml"
 
         with zipfile.ZipFile(stock_ipa, "r") as zin:
@@ -419,14 +455,30 @@ def build_modded_ipa(
             check=True,
         )
         subprocess.run([ldid_bin, "-S", str(mod_dylib_path)], env=_TOOLCHAIN_ENV, check=True)
+        if addons_path is not None:
+            shutil.copy2(addons_path, mod_addons_path)
+            subprocess.run(
+                [install_name_bin, "-id", ADDONS_EMBED_NAME, str(mod_addons_path)],
+                env=_TOOLCHAIN_ENV,
+                check=True,
+            )
+            subprocess.run([ldid_bin, "-S", str(mod_addons_path)], env=_TOOLCHAIN_ENV, check=True)
 
-        # Inject LC_LOAD_DYLIB + static engine patches, then re-sign with entitlements
+        # Inject LC_LOAD_DYLIB (Core, then Addons) + static engine patches, then re-sign
         dylib_ver = _read_dylib_current_version(mod_dylib_path.read_bytes())
         patched_bin_raw, macho_meta = inject_load_dylib_and_patch_macho32(
             stock_bin_raw,
             DEFAULT_EMBED_NAME,
             dylib_current_version=dylib_ver,
         )
+        if addons_path is not None:
+            patched_bin_raw, addons_meta = inject_load_dylib_and_patch_macho32(
+                patched_bin_raw,
+                ADDONS_EMBED_NAME,
+                patch_thumb_constants=False,
+                dylib_current_version=_read_dylib_current_version(mod_addons_path.read_bytes()),
+            )
+            macho_meta = {**macho_meta, "ncmds": addons_meta["ncmds"], "sizeofcmds": addons_meta["sizeofcmds"]}
         mod_bin_path.write_bytes(patched_bin_raw)
         subprocess.run([ldid_bin, f"-S{ent_path}", str(mod_bin_path)], env=_TOOLCHAIN_ENV, check=True)
 
@@ -435,6 +487,14 @@ def build_modded_ipa(
         pl["EnableDLC"] = "YES"
         pl["CFBundleDisplayName"] = "Sims Private"
         pl["SFPPrivateEdition"] = True
+        # Never advertise an older iOS than the embedded dylibs support
+        min_os = _parse_os_version(pl.get("MinimumOSVersion") or "0")
+        embedded = [mod_dylib_path] + ([mod_addons_path] if addons_path is not None else [])
+        for dy in embedded:
+            v = _read_min_ios_version(dy.read_bytes())
+            if v and v > min_os:
+                min_os = v
+        pl["MinimumOSVersion"] = _format_os_version(min_os)
         if lite:
             pl["SFPPrivateLite"] = True
         mod_plist_raw = plistlib.dumps(pl, fmt=plistlib.FMT_XML)
@@ -489,6 +549,7 @@ def build_modded_ipa(
                     if fn in (
                         "Payload/SIMS3_UNIVERSAL.app/Info.plist",
                         "Payload/SIMS3_UNIVERSAL.app/Frameworks/SFPPrivate.dylib",
+                        "Payload/SIMS3_UNIVERSAL.app/Frameworks/SFPPrivateAddons.dylib",
                     ):
                         continue
                     if _should_drop_lite_entry(
@@ -544,10 +605,18 @@ def build_modded_ipa(
                 zi_dy.compress_type = zipfile.ZIP_DEFLATED
                 zout.writestr(zi_dy, mod_dylib_path.read_bytes())
 
+                if addons_path is not None:
+                    zi_ad = zipfile.ZipInfo(_APP_DIR + "Frameworks/SFPPrivateAddons.dylib", date_time=bin_dt)
+                    zi_ad.external_attr = 0o100755 << 16
+                    zi_ad.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(zi_ad, mod_addons_path.read_bytes())
+
         shutil.move(str(tmp_ipa), str(output_ipa))
         return {
             "output_ipa": str(output_ipa),
             "lite": bool(lite),
+            "addons_embedded": addons_path is not None,
+            "minimum_os": pl["MinimumOSVersion"],
             "size_bytes": output_ipa.stat().st_size,
             "copied_entries": copied,
             "stripped_sig_entries": skipped,
@@ -564,7 +633,11 @@ def build_modded_ipa(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build standalone modded & ldid-signed v5.26.1 Private Edition IPA.")
     parser.add_argument("--ipa", type=Path, required=True, help="Path to stock decrypted v5.26.1 IPA")
-    parser.add_argument("--dylib", type=Path, default=_REPO_ROOT / "data" / "tweak" / "SFPPrivate.dylib")
+    parser.add_argument("--dylib", type=Path, default=_REPO_ROOT / "data" / "tweak" / "SFPPrivateCore.dylib",
+                        help="Core dylib to embed (default: data/tweak/SFPPrivateCore.dylib)")
+    parser.add_argument("--addons", type=Path, default=_REPO_ROOT / "data" / "tweak" / "SFPPrivateAddons.dylib",
+                        help="Addons dylib to embed next to Core (default: data/tweak/SFPPrivateAddons.dylib)")
+    parser.add_argument("--no-addons", action="store_true", help="Embed Core only")
     parser.add_argument("--output", type=Path, default=None, help="Output IPA path (auto-selects lite vs standard if omitted)")
     parser.add_argument("--lite", action="store_true", help="Build ultra-lightweight Lite IPA (English-only + mip-0 texture stripping)")
     parser.add_argument("--tex-max-dim", type=int, default=None, help="Max texture dimension before stripping top PVRTC4 mips (default 128 in --lite)")
@@ -582,6 +655,7 @@ def main() -> int:
         args.ipa,
         args.dylib,
         out_path,
+        addons_path=None if args.no_addons else args.addons,
         lite=args.lite,
         strip_retina_ui=args.strip_retina_ui,
         tex_max_dim=args.tex_max_dim,

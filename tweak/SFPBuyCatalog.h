@@ -3,12 +3,15 @@
  * Included once by SFPPrivateAddons.m (static functions, MRC, armv7, iOS 8+).
  *
  * Why: the stock BuildModeList builds one full "build_mode_layout" card widget per item
- * at category open (populate 0x004ac368) and keeps all of them in the scene, so big
- * categories (Living 551 items) lag. Here the game still runs populate, but with an empty
- * category mask, so it clears itself and builds nothing; we read the same item list the
- * game would show and display it in a UICollectionView that only creates visible cells.
- * A tap calls the game's own handler 0x004acd7c(list, ObjectType*, fromInventory) on the
- * game thread, which shows the locked popup or starts StatePlacement.
+ * at category open and keeps all of them in the scene, so big categories (Living room has
+ * hundreds of items) lag. The buy categories are filled by 0x004aa678(list, mask[2], flag),
+ * which asks 0x004ab720 for the sorted ObjectType* vector and then builds a card for each.
+ * We let it run unchanged, but when 0x004ab720 returns inside our populate we copy the
+ * vector and empty it (end = begin), so the game builds no cards; the copied list (exact
+ * same filter and order) is shown in a UICollectionView that only creates visible cells.
+ * A tap calls the card's own handler 0x004acd7c(list, ObjectType*, 0) on the game thread,
+ * which shows the locked popup or starts StatePlacement.
+ * (0x004ac368 is the Inventory variant of populate and is left alone.)
  *
  * Threading: populate, the list destructor and the game tick run on the game's Run Loop
  * thread; UIKit work is dispatched to the main thread. A generation counter invalidates
@@ -19,48 +22,34 @@
 
 #import <pthread.h>
 
-#define SFP_BUY_POPULATE_ADDR   0x004ac368UL   // BuildModeList::Populate(list, uint32 mask[2])
+#define SFP_BUY_POPULATE_ADDR   0x004aa678UL   // BuildModeList::PopulateBuy(list, uint32 mask[2], int flag)
+#define SFP_BUY_ENUM_ADDR       0x004ab720UL   // (vector<ObjectType*> *out, catalog, mask*, sorter*, int opts)
 #define SFP_BUY_LIST_DTOR_ADDR  0x004a99e0UL   // BuildModeList destructor body (primary this)
 #define SFP_BUY_ON_TAP_ADDR     0x004acd7cUL   // item tapped: (list, ObjectType*, int fromInventory)
-#define SFP_BUY_OBJDB_ADDR      0x00015da0UL   // returns app object; ObjectType db at +0x358
-#define SFP_BUY_GAMEINST_ADDR   0x000348acUL   // GameInstance(); store order list at *(*(gi+0xbc)+4)+0x30
-#define SFP_BUY_LIST_COUNT_ADDR 0x00d9eb88UL   // count(list)
-#define SFP_BUY_LIST_SYM_ADDR   0x002493bcUL   // objectid Symbol of entry i
-#define SFP_BUY_DB_FIND_ADDR    0x001dd848UL   // ObjectType* find(db, Symbol*)
-#define SFP_BUY_EXT_MATCH_ADDR  0x00248984UL   // special ext-category match(L, ot)
-#define SFP_BUY_INV_COUNT_ADDR  0x00248730UL   // inventory count(L, ot)
 #define SFP_BUY_UNLOCKED_ADDR   0x001e4be0UL   // unlocked(ot, uint32 *mask=0x1ff)
 
 #define SFP_NODE_OFF_PARENT     0x44U          // scene2d::Node parent (event bubbling walks it)
 #define SFP_NODE_OFF_VISIBLE    0x70U          // u8 visible
-#define SFP_OT_OFF_BUYCAT       0x48U
-#define SFP_OT_OFF_BUYCAT_EXT   0x4cU
-#define SFP_OT_OFF_STOREFLAGS   0xacU          // bit 1: shown in store
 #define SFP_BUY_MAX_ITEMS       4096U
 
 static NSString *const kSFPPrefNativeBuyCatalog = @"sfp_native_buy_catalog";
 
-typedef void (*SFPBuyPopulateFn)(void *list, uint32_t *mask);
+typedef void (*SFPBuyPopulateFn)(void *list, uint32_t *mask, int flag);
+typedef void (*SFPBuyEnumFn)(void **out, void *catalog, uint32_t *mask, void *sorter, int opts);
 typedef void *(*SFPBuyListDtorFn)(void *list);
 typedef void (*SFPBuyOnTapFn)(void *list, void *ot, int fromInventory);
-typedef void *(*SFPBuyVoidFn)(void);
-typedef uint32_t (*SFPBuyCountFn)(void *L);
-typedef uint32_t (*SFPBuySymFn)(void *L, uint32_t idx);
-typedef void *(*SFPBuyFindFn)(void *db, uint32_t *sym);
-typedef int (*SFPBuyMatchFn)(void *L, void *ot);
 typedef int (*SFPBuyUnlockedFn)(void *ot, uint32_t *mask);
 
 static SFPBuyPopulateFn sOrigBuyPopulate = NULL;
+static SFPBuyEnumFn sOrigBuyEnum = NULL;
 static SFPBuyListDtorFn sOrigBuyListDtor = NULL;
 static SFPBuyOnTapFn sSFPBuyOnTap = NULL;
-static SFPBuyVoidFn sSFPBuyObjDb = NULL;
-static SFPBuyVoidFn sSFPBuyGameInst = NULL;
-static SFPBuyCountFn sSFPBuyListCount = NULL;
-static SFPBuySymFn sSFPBuyListSym = NULL;
-static SFPBuyFindFn sSFPBuyDbFind = NULL;
-static SFPBuyMatchFn sSFPBuyExtMatch = NULL;
-static SFPBuyMatchFn sSFPBuyInvCount = NULL;
 static SFPBuyUnlockedFn sSFPBuyUnlocked = NULL;
+
+// Game thread only: set while our populate runs, filled by the enumerator hook.
+static BOOL sSFPBuyCapturing = NO;
+static BOOL sSFPBuyEnumRan = NO;
+static NSMutableArray *sSFPBuyCaptured = nil;
 
 static volatile BOOL sSFPBuyCatalogOn = NO;
 static void *volatile sSFPBuyList = NULL;      // game thread writes; tick reads
@@ -105,66 +94,60 @@ static void *SFPBuyListRootOf(void *list) {
     return top;
 }
 
-// Same filter as the stock populate loop (see NOTES.md), without building widgets.
-static NSArray *SFPBuyCollectItems(uint32_t mask0, uint32_t mask1) {
-    uint8_t *gi = (uint8_t *)sSFPBuyGameInst();
-    if (!gi) return nil;
-    uint8_t *p = *(uint8_t **)(gi + 0xbc);
-    if (!p) return nil;
-    uint8_t *L = *(uint8_t **)(p + 4);
-    if (!L) return nil;
-    L += 0x30;
-    uint8_t *app = (uint8_t *)sSFPBuyObjDb();
-    void *db = app ? *(void **)(app + 0x358) : NULL;
-    if (!db) return nil;
-
-    uint32_t count = sSFPBuyListCount(L);
-    if (count > 20000U) count = 20000U;
-    NSMutableArray *out = [NSMutableArray arrayWithCapacity:256];
-    for (uint32_t i = 0; i < count && [out count] < SFP_BUY_MAX_ITEMS; i++) {
-        uint32_t sym = sSFPBuyListSym(L, i);
-        uint8_t *ot = (uint8_t *)sSFPBuyDbFind(db, &sym);
+static void sfp_BuyEnum(void **out, void *catalog, uint32_t *mask, void *sorter, int opts) {
+    sOrigBuyEnum(out, catalog, mask, sorter, opts);
+    if (!sSFPBuyCapturing || !out || !sSFPBuyCaptured) return;
+    sSFPBuyEnumRan = YES;
+    void **begin = (void **)out[0], **end = (void **)out[1];
+    if (!begin || end < begin) return;
+    for (void **it = begin; it < end && [sSFPBuyCaptured count] < SFP_BUY_MAX_ITEMS; it++) {
+        uint8_t *ot = (uint8_t *)*it;
         if (!ot) continue;
-        uint32_t bc = *(uint32_t *)(ot + SFP_OT_OFF_BUYCAT);
-        uint32_t bx = *(uint32_t *)(ot + SFP_OT_OFF_BUYCAT_EXT);
-        BOOL match = ((mask0 & bc) != 0) || ((mask1 & bx) != 0) ||
-                     (((mask1 & 0x20000000U) != 0) && sSFPBuyExtMatch(L, ot) != 0);
-        if (!match || (ot[SFP_OT_OFF_STOREFLAGS] & 2U) == 0) continue;
         const char *tid = *(const char **)ot;   // typeid Symbol: interned C string
-        int inv = sSFPBuyInvCount(L, ot);
         uint32_t lockMask = 0x1ff;
         BOOL unlocked = sSFPBuyUnlocked(ot, &lockMask) != 0;
-        NSString *tidStr = (tid && tid[0]) ? [NSString stringWithUTF8String:tid] : @"";
-        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                        tidStr ?: @"", @"id",
-                        [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)ot], @"ot",
-                        [NSNumber numberWithInt:inv], @"inv",
-                        [NSNumber numberWithBool:(!unlocked && inv <= 0)], @"locked",
-                        nil]];
+        NSString *tidStr = (tid && tid[0]) ? [NSString stringWithUTF8String:tid] : nil;
+        [sSFPBuyCaptured addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                    tidStr ?: @"", @"id",
+                                    [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)ot], @"ot",
+                                    [NSNumber numberWithInt:0], @"inv",
+                                    [NSNumber numberWithBool:!unlocked], @"locked",
+                                    nil]];
     }
-    return out;
+    out[1] = out[0];   // the game now builds no cards (the vector is freed by capacity)
 }
 
-static void sfp_BuyPopulate(void *list, uint32_t *mask) {
-    if (!sSFPBuyCatalogOn || !list || !mask) {
-        sOrigBuyPopulate(list, mask);
+static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
+    if (!sSFPBuyCatalogOn || !list || !mask || sSFPBuyCapturing) {
+        sOrigBuyPopulate(list, mask, flag);
         return;
     }
-    uint32_t m0 = mask[0], m1 = mask[1];
-    uint32_t none[2] = { 0, 0 };
-    sOrigBuyPopulate(list, none);   // clears the stock list and builds no cards
-
-    int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
-    sSFPBuyList = list;
-    sSFPBuyListRoot = SFPBuyListRootOf(list);
-    sSFPBuyLastVisible = -1;
     @autoreleasepool {
-        NSArray *items = SFPBuyCollectItems(m0, m1);
+        sSFPBuyCaptured = [[NSMutableArray alloc] initWithCapacity:256];
+        sSFPBuyEnumRan = NO;
+        sSFPBuyCapturing = YES;
+        sOrigBuyPopulate(list, mask, flag);
+        sSFPBuyCapturing = NO;
+        NSArray *items = [sSFPBuyCaptured autorelease];
+        sSFPBuyCaptured = nil;
+
+        int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
+        if (!sSFPBuyEnumRan) {
+            // Special tabs (e.g. specials/social) build their cards another way: stock UI.
+            sSFPBuyList = NULL;
+            sSFPBuyListRoot = NULL;
+            SFPBuyCatalogPostVisible(NO, gen);
+            SFPAddonBreadcrumb("buycat", "populate: special tab, stock list");
+            return;
+        }
+        sSFPBuyList = list;
+        sSFPBuyListRoot = SFPBuyListRootOf(list);
+        sSFPBuyLastVisible = -1;
         char msg[80];
-        snprintf(msg, sizeof(msg), "populate mask=%08x/%08x items=%u", (unsigned)m0, (unsigned)m1,
+        snprintf(msg, sizeof(msg), "populate mask=%08x/%08x items=%u", (unsigned)mask[0], (unsigned)mask[1],
                  (unsigned)[items count]);
         SFPAddonBreadcrumb("buycat", msg);
-        SFPBuyCatalogPostItems(items ?: [NSArray array], gen);
+        SFPBuyCatalogPostItems(items, gen);
     }
 }
 
@@ -216,33 +199,23 @@ static void SFPBuyCatalogQueueTap(int32_t gen, void *ot, int fromInventory) {
 static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) {
     sSFPBuyCatalogOn = SFPBuyCatalogEnabledPref();
     BOOL ok =
-        SFPVerifyWords4(slide + SFP_BUY_POPULATE_ADDR,   0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0a0U) &&
-        SFPVerifyWords4(slide + SFP_BUY_LIST_DTOR_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0500U, 0xe1a08000U) &&
-        SFPVerifyWords4(slide + SFP_BUY_ON_TAP_ADDR,     0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd01cU) &&
-        SFPVerifyWords4(slide + SFP_BUY_OBJDB_ADDR,      0xe92d4080U, 0xe1a0700dU, 0xebffffb9U, 0xe2400008U) &&
-        SFPVerifyWords4(slide + SFP_BUY_GAMEINST_ADDR,   0xe30c03a0U, 0xe340012cU, 0xe79f0000U, 0xe12fff1eU) &&
-        SFPVerifyWords4(slide + SFP_BUY_LIST_COUNT_ADDR, 0xe92d4090U, 0xe28d7004U, 0xe1a04000U, 0xe3a00000U) &&
-        SFPVerifyWords4(slide + SFP_BUY_LIST_SYM_ADDR,   0xe92d4090U, 0xe28d7004U, 0xe24dd01cU, 0xe28d4004U) &&
-        SFPVerifyWords4(slide + SFP_BUY_DB_FIND_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe1a06001U) &&
-        SFPVerifyWords4(slide + SFP_BUY_EXT_MATCH_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd01cU) &&
-        SFPVerifyWords4(slide + SFP_BUY_INV_COUNT_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd01cU) &&
-        SFPVerifyWords4(slide + SFP_BUY_UNLOCKED_ADDR,   0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd038U);
+        SFPVerifyWords4(slide + SFP_BUY_POPULATE_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0e8U) &&
+        SFPVerifyWords4(slide + SFP_BUY_ENUM_ADDR,      0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd048U) &&
+        SFPVerifyWords4(slide + SFP_BUY_LIST_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0500U, 0xe1a08000U) &&
+        SFPVerifyWords4(slide + SFP_BUY_ON_TAP_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd01cU) &&
+        SFPVerifyWords4(slide + SFP_BUY_UNLOCKED_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd038U);
     if (!ok) {
         SFPAddonBreadcrumb("buycat", "SKIPPED: binary mismatch");
         return 0;
     }
-    sSFPBuyOnTap     = (SFPBuyOnTapFn)(slide + SFP_BUY_ON_TAP_ADDR);
-    sSFPBuyObjDb     = (SFPBuyVoidFn)(slide + SFP_BUY_OBJDB_ADDR);
-    sSFPBuyGameInst  = (SFPBuyVoidFn)(slide + SFP_BUY_GAMEINST_ADDR);
-    sSFPBuyListCount = (SFPBuyCountFn)(slide + SFP_BUY_LIST_COUNT_ADDR);
-    sSFPBuyListSym   = (SFPBuySymFn)(slide + SFP_BUY_LIST_SYM_ADDR);
-    sSFPBuyDbFind    = (SFPBuyFindFn)(slide + SFP_BUY_DB_FIND_ADDR);
-    sSFPBuyExtMatch  = (SFPBuyMatchFn)(slide + SFP_BUY_EXT_MATCH_ADDR);
-    sSFPBuyInvCount  = (SFPBuyMatchFn)(slide + SFP_BUY_INV_COUNT_ADDR);
-    sSFPBuyUnlocked  = (SFPBuyUnlockedFn)(slide + SFP_BUY_UNLOCKED_ADDR);
+    sSFPBuyOnTap    = (SFPBuyOnTapFn)(slide + SFP_BUY_ON_TAP_ADDR);
+    sSFPBuyUnlocked = (SFPBuyUnlockedFn)(slide + SFP_BUY_UNLOCKED_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
+    hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
     hookFn((void *)(slide + SFP_BUY_POPULATE_ADDR), (void *)sfp_BuyPopulate, (void **)&sOrigBuyPopulate);
-    return (sOrigBuyPopulate && sOrigBuyListDtor) ? 2 : 0;
+    int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor) ? 3 : 0;
+    SFPAddonBreadcrumb("buycat", n ? "hooks installed" : "hook install failed");
+    return n;
 }
 
 // ============================================================================

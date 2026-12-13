@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from sfp_server.cdn.buy_catalog import BuyCatalogCache
+from sfp_server.cdn.buy_thumbs import SurfaceThumbs
 from sfp_server.cdn.game_tweaks import get_world_weather
 from sfp_server.cdn.v119_catalog import load_v119_export_catalog
 from sfp_server.community import (
@@ -304,6 +305,7 @@ def create_private_router(
     signups = SlidingWindowLimiter(max_events=5, window_sec=60 * 60)
     updates = UpdateNotifier(cfg.tweak_dir / "sfp-private-core.deb")
     buy_catalog = BuyCatalogCache(cfg.assets_dir / "fm-0036")
+    surface_thumbs = SurfaceThumbs(cfg.assets_dir, cfg.data_dir / "buy_thumbs")
 
     def _rate_limited(retry: int, what: str) -> JSONResponse:
         mins = max(1, (retry + 59) // 60)
@@ -622,6 +624,18 @@ def create_private_router(
             return Response(status_code=304, headers=headers)
         headers["Content-Encoding"] = "gzip"
         return Response(content=gz, media_type="application/json", headers=headers)
+
+    @router.get("/private/buy-thumb/{surface_id}.png", response_model=None)
+    async def private_buy_thumb(surface_id: str, request: Request) -> Response:
+        """Picture of a build-mode surface for the native catalog (the game shows its texture)."""
+        try:
+            data = await asyncio.to_thread(surface_thumbs.png, surface_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="no picture") from exc
+        if data is None:
+            raise HTTPException(status_code=404, detail="no picture")
+        request.state.capture_note = f"Buy thumb {surface_id}"
+        return Response(content=data, media_type="image/png", headers={"Cache-Control": "max-age=604800"})
 
     @router.post("/private/store/catalog")
     async def private_store_catalog(

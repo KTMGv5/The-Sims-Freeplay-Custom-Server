@@ -28,6 +28,23 @@
 #define SFP_BUY_LIST_DTOR_ADDR  0x004a99e0UL   // BuildModeList destructor body (primary this)
 #define SFP_BUY_ON_TAP_ADDR     0x004acd7cUL   // item tapped: (list, ObjectType*, int fromInventory)
 #define SFP_BUY_UNLOCKED_ADDR   0x001e4be0UL   // unlocked(ot, uint32 *mask=0x1ff)
+#define SFP_BUY_SURF_ENUM_ADDR  0x004ab0c8UL   // build tabs: (vector<SurfaceData*> *out, catalog, mask*, uint sortFlag)
+#define SFP_BUY_SURF_TAP_ADDR   0x004adc18UL   // surface card tapped: (list, SurfaceData*) (apply, or unlock-early dialog)
+#define SFP_BUY_SURF_LOCKED_ADDR 0x0024bf48UL  // (SurfaceData*): 1 = above the player's level
+#define SFP_SURF_OFF_ID         0x04U          // surfaceid Symbol (interned C string)
+#define SFP_SURF_OFF_COST       0x50U          // Cost record (same layout as objects)
+#define SFP_BUY_NEWMGR_ADDR     0x008470f0UL   // NewItems manager singleton ("new_items" save key)
+#define SFP_BUY_MARK_SEEN_ADDR  0x0084a588UL   // (mgr, typeid Symbol): clears the "new" flag (what the stock list clear does)
+#define SFP_BUY_OBJDB_ADDR      0x00015da0UL   // returns app object; ObjectType db at +0x358
+#define SFP_BUY_GAMEINST_ADDR   0x000348acUL   // GameInstance(); inventory list at *(*(gi+0xbc)+4)+0x30
+#define SFP_BUY_LIST_COUNT_ADDR 0x00d9eb88UL   // count(list)
+#define SFP_BUY_LIST_SYM_ADDR   0x002493bcUL   // objectid Symbol of entry i
+#define SFP_BUY_DB_FIND_ADDR    0x001dd848UL   // ObjectType* find(db, Symbol*)
+#define SFP_BUY_EXT_MATCH_ADDR  0x00248984UL   // special ext-category match(L, ot)
+#define SFP_BUY_INV_COUNT_ADDR  0x00248730UL   // inventory count(L, ot)
+#define SFP_OT_OFF_BUYCAT       0x48U
+#define SFP_OT_OFF_BUYCAT_EXT   0x4cU
+#define SFP_OT_OFF_STOREFLAGS   0xacU          // bit 1: listed
 #define SFP_BUY_COST_ADDR       0x001e50bcUL   // Cost *cost(ot, int tierOffset): current price record
 #define SFP_BUY_COST_SPLIT_ADDR 0x005583d0UL   // (int out[3], Cost *): amounts (or the promo "free" record)
 
@@ -46,6 +63,23 @@ typedef int (*SFPBuyUnlockedFn)(void *ot, uint32_t *mask);
 typedef void *(*SFPBuyCostFn)(void *ot, int tierOffset);
 typedef void (*SFPBuyCostSplitFn)(int32_t *out, void *cost);
 static SFPBuyCostFn sSFPBuyCost = NULL;
+static void *(*sSFPBuyNewMgr)(void) = NULL;
+static void (*sOrigBuySurfEnum)(void **out, void *catalog, uint32_t *mask, uint32_t flag) = NULL;
+static void (*sSFPBuySurfTap)(void *list, void *surf) = NULL;
+static int (*sSFPBuySurfLocked)(void *surf) = NULL;
+static void (*sSFPBuyMarkSeen)(void *mgr, uint32_t sym) = NULL;
+static void *(*sSFPBuyObjDb)(void) = NULL;
+static void *(*sSFPBuyGameInst)(void) = NULL;
+static uint32_t (*sSFPBuyListCount)(void *L) = NULL;
+static uint32_t (*sSFPBuyListSym)(void *L, uint32_t idx) = NULL;
+static void *(*sSFPBuyDbFind)(void *db, uint32_t *sym) = NULL;
+static int (*sSFPBuyExtMatch)(void *L, void *ot) = NULL;
+static int (*sSFPBuyInvCount)(void *L, void *ot) = NULL;
+
+// "Seen" marks queued from the UI (main thread), applied on the game thread.
+static pthread_mutex_t sSFPBuySeenLock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t sSFPBuySeenQ[256];
+static int sSFPBuySeenN = 0;
 static SFPBuyCostSplitFn sSFPBuyCostSplit = NULL;
 
 static SFPBuyPopulateFn sOrigBuyPopulate = NULL;
@@ -199,6 +233,42 @@ static void sfp_BuyEnum(void **out, void *catalog, uint32_t *mask, void *sorter,
     out[1] = out[0];   // the game now builds no cards (the vector is freed by capacity)
 }
 
+// Build tabs (Floors, Walls, Exterior Walls, Roofing...): the populate takes the special-mask
+// branch and lists SurfaceData records instead of ObjectTypes. Same trick: copy, then empty.
+static void sfp_BuySurfEnum(void **out, void *catalog, uint32_t *mask, uint32_t flag) {
+    sOrigBuySurfEnum(out, catalog, mask, flag);
+    if (!sSFPBuyCapturing || !out || !sSFPBuyCaptured) return;
+    sSFPBuyEnumRan = YES;
+    void **begin = (void **)out[0], **end = (void **)out[1];
+    if (!begin || end < begin) return;
+    for (void **it = begin; it < end && [sSFPBuyCaptured count] < SFP_BUY_MAX_ITEMS; it++) {
+        uint8_t *surf = (uint8_t *)*it;
+        if (!surf) continue;
+        uint32_t sym = *(uint32_t *)(surf + SFP_SURF_OFF_ID);
+        const char *sid = (const char *)(uintptr_t)sym;
+        NSString *sidStr = (sid && sid[0]) ? [NSString stringWithUTF8String:sid] : nil;
+        volatile int32_t amt[4] = { 0, 0, 0, 0 };
+        sSFPBuyCostSplit((int32_t *)amt, surf + SFP_SURF_OFF_COST);
+        BOOL locked = sSFPBuySurfLocked(surf) == 1;
+        NSArray *gp = [NSArray arrayWithObjects:[NSNumber numberWithInt:amt[0]], [NSNumber numberWithInt:amt[1]],
+                                                [NSNumber numberWithInt:amt[2]], nil];
+        if ([sSFPBuyCaptured count] < 4) {
+            SFPBuyTrace("surf %s type=%u locked=%d %d/%d/%d", sid ? sid : "?", *(uint32_t *)surf, (int)locked,
+                        (int)amt[0], (int)amt[1], (int)amt[2]);
+        }
+        [sSFPBuyCaptured addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                    gp, @"gp",
+                                    sidStr ?: @"", @"id",
+                                    [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)surf], @"ot",
+                                    [NSNumber numberWithUnsignedInt:sym], @"sym",
+                                    [NSNumber numberWithBool:YES], @"surf",
+                                    [NSNumber numberWithInt:0], @"inv",
+                                    [NSNumber numberWithBool:locked], @"locked",
+                                    nil]];
+    }
+    out[1] = out[0];
+}
+
 static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
     if (!sSFPBuyCatalogOn || !list || !mask || sSFPBuyCapturing) {
         sOrigBuyPopulate(list, mask, flag);
@@ -237,14 +307,61 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
     }
 }
 
-// Inventory tab on the same list: the stock inventory cards are shown, hide ours.
+// Inventory tab: same filter as the stock loop (0x4ac368 walks the inventory list), no widgets.
+static NSArray *SFPBuyCollectInventory(uint32_t mask0, uint32_t mask1) {
+    uint8_t *gi = (uint8_t *)sSFPBuyGameInst();
+    uint8_t *p = gi ? *(uint8_t **)(gi + 0xbc) : NULL;
+    uint8_t *L = p ? *(uint8_t **)(p + 4) : NULL;
+    uint8_t *app = (uint8_t *)sSFPBuyObjDb();
+    void *db = app ? *(void **)(app + 0x358) : NULL;
+    if (!L || !db) return nil;
+    L += 0x30;
+    uint32_t count = sSFPBuyListCount(L);
+    if (count > 20000U) count = 20000U;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:64];
+    for (uint32_t i = 0; i < count && [out count] < SFP_BUY_MAX_ITEMS; i++) {
+        uint32_t sym = sSFPBuyListSym(L, i);
+        uint8_t *ot = (uint8_t *)sSFPBuyDbFind(db, &sym);
+        if (!ot) continue;
+        uint32_t bc = *(uint32_t *)(ot + SFP_OT_OFF_BUYCAT);
+        uint32_t bx = *(uint32_t *)(ot + SFP_OT_OFF_BUYCAT_EXT);
+        BOOL match = ((mask0 & bc) != 0) || ((mask1 & bx) != 0) ||
+                     (((mask1 & 0x20000000U) != 0) && sSFPBuyExtMatch(L, ot) != 0);
+        if (!match || (ot[SFP_OT_OFF_STOREFLAGS] & 2U) == 0) continue;
+        const char *tid = *(const char **)ot;
+        int inv = sSFPBuyInvCount(L, ot);
+        NSString *tidStr = (tid && tid[0]) ? [NSString stringWithUTF8String:tid] : @"";
+        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                        tidStr ?: @"", @"id",
+                        [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)ot], @"ot",
+                        [NSNumber numberWithInt:inv], @"inv",
+                        [NSNumber numberWithBool:NO], @"locked",
+                        [NSNumber numberWithBool:YES], @"owned",
+                        nil]];
+    }
+    return out;
+}
+
 static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
-    sOrigBuyInvPopulate(list, mask);
-    SFPBuyTrace("inventory list=%p ours=%d", list, (int)(list == sSFPBuyList));
-    if (list && list == sSFPBuyList) {
-        sSFPBuyList = NULL;
+    if (!sSFPBuyCatalogOn || !list || !mask) {
+        sOrigBuyInvPopulate(list, mask);
+        if (list && list == sSFPBuyList) {
+            sSFPBuyList = NULL;
+            SFPBuyCatalogPostVisible(NO, OSAtomicIncrement32Barrier(&sSFPBuyGen));
+        }
+        return;
+    }
+    uint32_t m0 = mask[0], m1 = mask[1];
+    uint32_t none[2] = { 0, 0 };
+    sOrigBuyInvPopulate(list, none);   // clears the stock list, builds no cards
+    @autoreleasepool {
+        NSArray *items = SFPBuyCollectInventory(m0, m1) ?: [NSArray array];
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
-        SFPBuyCatalogPostVisible(NO, gen);
+        sSFPBuyList = list;
+        sSFPBuyLastVisible = -1;
+        SFPBuyTrace("inventory list=%p gen=%d mask=%08x/%08x items=%u", list, (int)gen, (unsigned)m0, (unsigned)m1,
+                    (unsigned)[items count]);
+        SFPBuyCatalogPostItems(items, gen);
     }
 }
 
@@ -259,8 +376,38 @@ static void *sfp_BuyListDtor(void *list) {
 }
 
 // Game thread, once per frame (from the Addons game tick hook).
+// Same lookup as 0x84a588 (map header at mgr+0x60, root at +0x68, key node[4], flag node[9]).
+// The game function rewrites the "new_items" save whenever it finds the key, so only call it
+// for items still flagged new.
+static BOOL SFPBuyIsFlaggedNew(uint8_t *mgr, uint32_t sym) {
+    uint32_t *head = (uint32_t *)(mgr + 0x60);
+    uint32_t *node = *(uint32_t **)(mgr + 0x68);
+    uint32_t *best = head;
+    int guard = 0;
+    while (node && guard++ < 64) {
+        if (sym <= node[4]) { best = node; node = (uint32_t *)node[1]; }
+        else node = (uint32_t *)node[0];
+    }
+    if (best == head || best[4] > sym) return NO;
+    return best[9] != 0;
+}
+
+static void SFPBuySeenTick(void) {
+    uint32_t local[32];
+    int n = 0;
+    pthread_mutex_lock(&sSFPBuySeenLock);
+    while (sSFPBuySeenN > 0 && n < 32) local[n++] = sSFPBuySeenQ[--sSFPBuySeenN];
+    pthread_mutex_unlock(&sSFPBuySeenLock);
+    if (!n || !sSFPBuyMarkSeen) return;
+    void *mgr = sSFPBuyNewMgr();
+    if (!mgr) return;
+    for (int i = 0; i < n; i++)
+        if (SFPBuyIsFlaggedNew((uint8_t *)mgr, local[i])) sSFPBuyMarkSeen(mgr, local[i]);
+}
+
 static void SFPBuyCatalogTick(void) {
     SFPThumbTick();
+    SFPBuySeenTick();
     void *list = sSFPBuyList;
     if (!list) return;
     int32_t gen = sSFPBuyGen;
@@ -281,17 +428,23 @@ static void SFPBuyCatalogTick(void) {
     }
     pthread_mutex_unlock(&sSFPBuyTapLock);
     if (ot && vis) {
-        SFPAddonBreadcrumb("buycat", flag ? "tap (inventory)" : "tap");
-        sSFPBuyOnTap(list, ot, flag);
+        if (flag == 2) {
+            SFPAddonBreadcrumb("buycat", "tap (surface)");
+            sSFPBuySurfTap(list, ot);
+        } else {
+            SFPAddonBreadcrumb("buycat", flag ? "tap (inventory)" : "tap");
+            sSFPBuyOnTap(list, ot, flag);
+        }
     }
 }
 
 // Main thread: queue a tap for the game thread.
-static void SFPBuyCatalogQueueTap(int32_t gen, void *ot, int fromInventory) {
+// kind: 0 buy, 1 from inventory, 2 surface (build tabs).
+static void SFPBuyCatalogQueueTap(int32_t gen, void *ot, int kind) {
     pthread_mutex_lock(&sSFPBuyTapLock);
     sSFPBuyTapGen = gen;
     sSFPBuyTapOT = ot;
-    sSFPBuyTapFlag = fromInventory ? 1 : 0;
+    sSFPBuyTapFlag = kind;
     sSFPBuyTapPending = YES;
     pthread_mutex_unlock(&sSFPBuyTapLock);
 }
@@ -513,7 +666,19 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
         SFPVerifyWords4(slide + SFP_BUY_ON_TAP_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd01cU) &&
         SFPVerifyWords4(slide + SFP_BUY_UNLOCKED_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd038U) &&
         SFPVerifyWords4(slide + SFP_BUY_COST_ADDR,      0xe92d4080U, 0xe1a0700dU, 0xe5900080U, 0xeb0dcf4fU) &&
-        SFPVerifyWords4(slide + SFP_BUY_COST_SPLIT_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd004U);
+        SFPVerifyWords4(slide + SFP_BUY_COST_SPLIT_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd004U) &&
+        SFPVerifyWords4(slide + SFP_BUY_NEWMGR_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe24dd004U, 0xe30f65bcU) &&
+        SFPVerifyWords4(slide + SFP_BUY_MARK_SEEN_ADDR, 0xe5902068U, 0xe2809060U, 0xe1a03009U, 0xe3520000U) &&
+        SFPVerifyWords4(slide + SFP_BUY_OBJDB_ADDR,      0xe92d4080U, 0xe1a0700dU, 0xebffffb9U, 0xe2400008U) &&
+        SFPVerifyWords4(slide + SFP_BUY_GAMEINST_ADDR,   0xe30c03a0U, 0xe340012cU, 0xe79f0000U, 0xe12fff1eU) &&
+        SFPVerifyWords4(slide + SFP_BUY_LIST_COUNT_ADDR, 0xe92d4090U, 0xe28d7004U, 0xe1a04000U, 0xe3a00000U) &&
+        SFPVerifyWords4(slide + SFP_BUY_LIST_SYM_ADDR,   0xe92d4090U, 0xe28d7004U, 0xe24dd01cU, 0xe28d4004U) &&
+        SFPVerifyWords4(slide + SFP_BUY_DB_FIND_ADDR,    0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe1a06001U) &&
+        SFPVerifyWords4(slide + SFP_BUY_EXT_MATCH_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd01cU) &&
+        SFPVerifyWords4(slide + SFP_BUY_INV_COUNT_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd01cU) &&
+        SFPVerifyWords4(slide + SFP_BUY_SURF_ENUM_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd030U) &&
+        SFPVerifyWords4(slide + SFP_BUY_SURF_TAP_ADDR,   0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd00cU) &&
+        SFPVerifyWords4(slide + SFP_BUY_SURF_LOCKED_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe1a05000U, 0xe3a04001U);
     if (!ok) {
         SFPAddonBreadcrumb("buycat", "SKIPPED: binary mismatch");
         return 0;
@@ -522,11 +687,23 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
     sSFPBuyUnlocked = (SFPBuyUnlockedFn)(slide + SFP_BUY_UNLOCKED_ADDR);
     sSFPBuyCost      = (SFPBuyCostFn)(slide + SFP_BUY_COST_ADDR);
     sSFPBuyCostSplit = (SFPBuyCostSplitFn)(slide + SFP_BUY_COST_SPLIT_ADDR);
+    sSFPBuyNewMgr    = (void *(*)(void))(slide + SFP_BUY_NEWMGR_ADDR);
+    sSFPBuyMarkSeen  = (void (*)(void *, uint32_t))(slide + SFP_BUY_MARK_SEEN_ADDR);
+    sSFPBuyObjDb     = (void *(*)(void))(slide + SFP_BUY_OBJDB_ADDR);
+    sSFPBuyGameInst  = (void *(*)(void))(slide + SFP_BUY_GAMEINST_ADDR);
+    sSFPBuyListCount = (uint32_t (*)(void *))(slide + SFP_BUY_LIST_COUNT_ADDR);
+    sSFPBuyListSym   = (uint32_t (*)(void *, uint32_t))(slide + SFP_BUY_LIST_SYM_ADDR);
+    sSFPBuyDbFind    = (void *(*)(void *, uint32_t *))(slide + SFP_BUY_DB_FIND_ADDR);
+    sSFPBuyExtMatch  = (int (*)(void *, void *))(slide + SFP_BUY_EXT_MATCH_ADDR);
+    sSFPBuyInvCount  = (int (*)(void *, void *))(slide + SFP_BUY_INV_COUNT_ADDR);
+    sSFPBuySurfTap    = (void (*)(void *, void *))(slide + SFP_BUY_SURF_TAP_ADDR);
+    sSFPBuySurfLocked = (int (*)(void *))(slide + SFP_BUY_SURF_LOCKED_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
     hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
+    hookFn((void *)(slide + SFP_BUY_SURF_ENUM_ADDR), (void *)sfp_BuySurfEnum, (void **)&sOrigBuySurfEnum);
     hookFn((void *)(slide + SFP_BUY_INV_POPULATE_ADDR), (void *)sfp_BuyInvPopulate, (void **)&sOrigBuyInvPopulate);
     hookFn((void *)(slide + SFP_BUY_POPULATE_ADDR), (void *)sfp_BuyPopulate, (void **)&sOrigBuyPopulate);
-    int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor && sOrigBuyInvPopulate) ? 4 : 0;
+    int n = (sOrigBuyPopulate && sOrigBuyEnum && sOrigBuyListDtor && sOrigBuyInvPopulate && sOrigBuySurfEnum) ? 5 : 0;
     SFPAddonBreadcrumb("buycat", n ? "hooks installed" : "hook install failed");
     if (n) n += SFPInstallBuyThumbHooks(slide, hookFn);
     return n;
@@ -694,8 +871,44 @@ static void SFPThumbDelivered(NSString *tid, uint8_t *pixels, int w, int h) {
     });
 }
 
-// Main thread. Returns the cached picture, or nil after starting a disk load / game render.
-static UIImage *SFPThumbFor(NSString *tid, void *ot) {
+// Main thread: surfaces are plain textures in the game; the server serves them as PNGs.
+static void SFPThumbFetchSurface(NSString *key) {
+    NSString *base = [[SFPHost() serverURL] description];
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:[base length] - 1];
+    NSURL *url = [base length] ? [NSURL URLWithString:[NSString stringWithFormat:@"%@/private/buy-thumb/%@.png", base,
+                                  [key stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]]] : nil;
+    void (^finish)(UIImage *) = ^(UIImage *img) {
+        pthread_mutex_lock(&sSFPThumbLock);
+        [sSFPThumbBusy removeObject:key];
+        pthread_mutex_unlock(&sSFPThumbLock);
+        if (img) [sSFPThumbMem setObject:img forKey:key];
+        else [sSFPThumbFailed addObject:key];
+        SFPBuyTrace("thumb %s %s (server)", img ? "ok" : "none", [key UTF8String]);
+        [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThumbReadyNote object:key];
+    };
+    if (!url) { finish(nil); return; }
+    NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                     timeoutInterval:20.0];
+    [key retain];
+    void (^fin)(UIImage *) = [finish copy];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+            UIImage *img = (!err && code == 200 && [data length]) ? [[UIImage alloc] initWithData:data scale:2.0f] : nil;
+            if (img) [data writeToFile:SFPThumbPath(key) atomically:YES];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                fin(img);
+                [img release];
+                [fin release];
+                [key release];
+            });
+        }];
+    [task resume];
+}
+
+// Main thread. Returns the cached picture, or nil after starting a disk load / game render
+// (or, for a build-mode surface, a server fetch).
+static UIImage *SFPThumbFor(NSString *tid, void *ot, BOOL surface) {
     if (![tid length] || !sSFPThumbsReady) return nil;
     SFPThumbInit();
     UIImage *img = [sSFPThumbMem objectForKey:tid];
@@ -717,6 +930,8 @@ static UIImage *SFPThumbFor(NSString *tid, void *ot) {
                 [sSFPThumbBusy removeObject:key];
                 pthread_mutex_unlock(&sSFPThumbLock);
                 [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThumbReadyNote object:key];
+            } else if (surface) {
+                SFPThumbFetchSurface(key);
             } else {
                 pthread_mutex_lock(&sSFPThumbLock);
                 [sSFPThumbWanted addObject:[NSDictionary dictionaryWithObjectsAndKeys:key, @"id", otNum, @"ot", nil]];
@@ -842,11 +1057,12 @@ static void SFPThumbUnwant(NSString *tid) {
     [_tid release];
     _tid = [tid copy];
     void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
-    _thumb.image = SFPThumbFor(tid, ot);
+    _thumb.image = SFPThumbFor(tid, ot, [[item objectForKey:@"surf"] boolValue]);
     NSString *name = [info objectForKey:@"n"];
     _name.text = ([name length] ? name : SFPBuyPrettyId(tid));
     NSArray *gp = [item objectForKey:@"gp"];
-    _price.text = (info || gp) ? SFPBuyPriceText(info, gp) : @"";
+    if ([[item objectForKey:@"owned"] boolValue]) _price.text = @"In inventory";
+    else _price.text = (info || gp) ? SFPBuyPriceText(info, gp) : @"";
     int inv = [[item objectForKey:@"inv"] intValue];
     _badge.hidden = (inv <= 0);
     _badge.text = inv > 0 ? [NSString stringWithFormat:@"%d", inv] : @"";
@@ -983,6 +1199,26 @@ static void SFPThumbUnwant(NSString *tid) {
     }
 }
 
+- (void)collectionView:(UICollectionView *)cv willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)ip {
+    if ((NSUInteger)ip.item >= [_items count]) return;
+    NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
+    if ([[item objectForKey:@"owned"] boolValue]) return;
+    static NSMutableSet *marked = nil;
+    if (!marked) marked = [[NSMutableSet alloc] init];
+    NSString *tid = [item objectForKey:@"id"];
+    if (![tid length] || [marked containsObject:tid]) return;
+    [marked addObject:tid];
+    uint8_t *ot = (uint8_t *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
+    if (!ot) return;
+    // The Symbol the stock card keeps at +0x28: typeid (*ot) for objects, surfaceid for surfaces.
+    NSNumber *symNum = [item objectForKey:@"sym"];
+    uint32_t sym = symNum ? (uint32_t)[symNum unsignedIntValue] : *(uint32_t *)ot;
+    pthread_mutex_lock(&sSFPBuySeenLock);
+    if (sSFPBuySeenN < 256) sSFPBuySeenQ[sSFPBuySeenN++] = sym;
+    pthread_mutex_unlock(&sSFPBuySeenLock);
+}
+
 - (void)collectionView:(UICollectionView *)cv didEndDisplayingCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)ip {
     if ([cell isKindOfClass:[SFPBuyCell class]]) SFPThumbUnwant([(SFPBuyCell *)cell tid]);
@@ -1004,8 +1240,10 @@ static void SFPThumbUnwant(NSString *tid) {
     NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
     void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
     int inv = [[item objectForKey:@"inv"] intValue];
-    SFPBuyCatalogQueueTap(_gen, ot, inv > 0);
-    if (![[item objectForKey:@"locked"] boolValue]) {
+    SFPBuyCatalogQueueTap(_gen, ot, [[item objectForKey:@"surf"] boolValue] ? 2 : (inv > 0 ? 1 : 0));
+    // Surfaces: the game decides whether the menu stays up while painting; our visibility
+    // check follows it, so don't hide on tap (we'd hide the list with nothing to bring it back).
+    if (![[item objectForKey:@"locked"] boolValue] && ![[item objectForKey:@"surf"] boolValue]) {
         _suppressedByTap = YES;   // placement starts; come back when the buy menu does
         [self updateShown];
     }

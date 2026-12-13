@@ -26,6 +26,50 @@ def test_buy_catalog_has_names_and_prices_from_live_pack() -> None:
 
 
 @pytest.mark.skipif(not (_CDN / "datapush_dlc_events.txt").is_file(), reason="live DataPush pack not present")
+def test_buy_catalog_includes_build_mode_surfaces() -> None:
+    cat = json.loads(gzip.decompress(BuyCatalogCache(_CDN).get()[0]))
+    wp = cat["items"]["WALL_WALLPAPER_04"]
+    assert wp == {"n": "Bamboo Wallpaper", "st": 1, "s": 100, "lvl": 17}
+    assert "ABSTRACT_SURFACE_FLOOR" not in cat["items"]
+    assert sum(1 for v in cat["items"].values() if "st" in v) > 1900
+
+
+def test_surface_thumbnail_crops_like_the_game() -> None:
+    from PIL import Image
+
+    from sfp_server.cdn.buy_thumbs import surface_thumbnail
+
+    img = Image.new("RGBA", (256, 256), (255, 0, 0, 255))
+    img.paste((0, 0, 255, 255), (0, 128, 128, 256))   # lower-left quadrant: roof tiles
+    img.paste((0, 255, 0, 255), (0, 0, 128, 128))     # upper-left quadrant: pool paving
+    roof = surface_thumbnail(img, 3)
+    assert roof.size == (128, 128) and roof.getpixel((64, 64)) == (0, 0, 255, 255)
+    pool = surface_thumbnail(img, 4)
+    assert pool.getpixel((64, 64)) == (0, 255, 0, 255)
+    assert surface_thumbnail(img, 2).size == (160, 160)
+
+
+@pytest.mark.skipif(
+    not (_CDN.parent / "data-rip" / "published.texture_astc" / "textures" / "7" / "texture_wall_wallpaper_04.sba").is_file(),
+    reason="surface textures not present",
+)
+def test_buy_thumb_route_serves_surface_png(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from sfp_server.app import create_app
+    from sfp_server.config import ServerSettings
+
+    cfg = ServerSettings(data_dir=tmp_path / "data", assets_dir=_CDN.parent, certs_dir=tmp_path / "certs")
+    with TestClient(create_app(cfg)) as client:
+        r = client.get("/private/buy-thumb/WALL_WALLPAPER_04.png")
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+        assert r.content.startswith(b"\x89PNG")
+        assert (tmp_path / "data" / "buy_thumbs" / "WALL_WALLPAPER_04.png").is_file()
+        assert client.get("/private/buy-thumb/NOT_A_SURFACE.png").status_code == 404
+        assert client.get("/private/buy-thumb/a.b.png").status_code == 404
+
+
+@pytest.mark.skipif(not (_CDN / "datapush_dlc_events.txt").is_file(), reason="live DataPush pack not present")
 def test_buy_catalog_route_serves_gzip_and_304(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
@@ -53,7 +97,7 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
         (defines[m.group(1)], [int(m.group(i), 16) for i in range(2, 6)])
         for m in re.finditer(r"SFPVerifyWords4\(slide \+ (SFP_(?:BUY|THUMB)_\w+_ADDR),\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U\)", src)
     ]
-    assert len(checks) == 14   # 8 catalog + 6 thumbnail
+    assert len(checks) == 26   # 20 catalog + 6 thumbnail
     assert defines["SFP_THUMB_RTT_END_ADDR"] == 0x286F00
     # The buy populate (not the inventory one at 0x4ac368) is hooked, and the stock populate
     # always runs; the enumerator hook only empties the card vector it returns.

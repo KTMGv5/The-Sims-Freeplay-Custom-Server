@@ -84,7 +84,7 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 - **Private Edition Studio:** Toggle 12-SBIN gameplay rules (1s actions, free build, free store, XP/town multipliers, walk speed, unlocked lots) from `/admin`.
 - **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players. On iOS the town map sky follows it too (night, storm and snow skies, built by `tools/build_townmap_sky_pack.py`).
 - **Playtime Rewards & Free Store:** Earn Playtime Points automatically while playing and redeem currency/bundles in the in-game SFP Hub.
-- **Modular iOS Tweaks (`v2.6.3`):**
+- **Modular iOS Tweaks (`v2.6.4`):**
   - `SFPPrivateCore.dylib`: Accounts, RBAC, Cloud Saves, Party Boat, Free Store, Mod Catalog, Plugin Loader, Crash Reporter.
   - `SFPPrivateAddons.dylib`: essential game fixes only: the train station / town map crash fix, the park animation crash guard, server world weather in lots, and weather skies on the town map. It enters safe mode (no game hooks) after two quick launch crashes in a row.
   - The 2.4 optional plugins (`FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`) were removed in 2.6.0; the new Addons package conflicts with them, so Cydia removes them on upgrade.

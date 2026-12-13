@@ -431,6 +431,35 @@ def list_rolling_backups(cfg: ServerSettings) -> list[dict[str, Any]]:
     return out
 
 
+def _mirror_rolling_backup(cfg: ServerSettings, src: Path) -> str:
+    """Copy a finished backup to `rolling_backup_mirror_dir` and prune it. Never raises."""
+    raw_dir = (cfg.rolling_backup_mirror_dir or "").strip()
+    if not raw_dir:
+        return ""
+    try:
+        mdir = Path(raw_dir).expanduser()
+        mdir.mkdir(parents=True, exist_ok=True)
+        if mdir.resolve() == cfg.backups_dir.resolve():
+            return ""
+        tmp = mdir / f".{src.name}.{os.getpid()}.tmp"
+        tmp.write_bytes(src.read_bytes())
+        os.replace(tmp, mdir / src.name)
+        keep = max(1, int(cfg.rolling_backup_mirror_keep))
+        existing = [
+            p for p in sorted(mdir.iterdir(), reverse=True)
+            if p.is_file() and SAFE_BACKUP_NAME_RE.match(p.name)
+        ]
+        for stale in existing[keep:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return str(mdir / src.name)
+    except OSError as exc:
+        logger.warning("Backup mirror to %s failed: %s", raw_dir, exc)
+        return ""
+
+
 def write_rolling_backup(storage: ServerStorage, cfg: ServerSettings) -> dict[str, Any]:
     """Create a timestamped backup `.zip` in `data/backups/` and prune older ones."""
     cfg.backups_dir.mkdir(parents=True, exist_ok=True)
@@ -454,8 +483,11 @@ def write_rolling_backup(storage: ServerStorage, cfg: ServerSettings) -> dict[st
         except OSError:
             pass
 
+    mirror = _mirror_rolling_backup(cfg, dest)
+
     st = dest.stat()
     return {
+        "mirrored_to": mirror,
         "filename": fname,
         "size_bytes": int(st.st_size),
         "size_kb": round(st.st_size / 1024, 1),

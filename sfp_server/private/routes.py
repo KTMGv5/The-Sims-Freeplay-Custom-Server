@@ -31,6 +31,7 @@ from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.dev_bridge import DevBridge
 from sfp_server.perf_analyzer import save_perf_log
 from sfp_server.private.catalog import resolve_product
+from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
 from sfp_server.scheduler import claim_daily_reward, get_daily_status
 from sfp_server.storage import ServerStorage
 from sfp_server.ui_compat import UI_HEAD_BOOTSTRAP_SCRIPT, apply_ui_classes
@@ -42,14 +43,17 @@ _MAX_CRASH_FILES = 200
 
 class RegisterRequest(BaseModel):
     username: str
-    password: str
+    # Old clients send the typed password; Core 2.6.4+ sends only password_prehash
+    password: str = ""
+    password_prehash: str = ""
     display_name: str = ""
     member_id: int | None = None
 
 
 class LoginRequest(BaseModel):
     username: str
-    password: str
+    password: str = ""
+    password_prehash: str = ""
 
 
 class HeartbeatRequest(BaseModel):
@@ -285,6 +289,22 @@ def create_private_router(
 ) -> APIRouter:
     router = APIRouter(tags=["private"])
     bridge = dev_bridge or DevBridge()
+    # Public-server protection: failed logins and new accounts per client IP
+    login_failures = SlidingWindowLimiter(max_events=10, window_sec=15 * 60)
+    signups = SlidingWindowLimiter(max_events=5, window_sec=60 * 60)
+    updates = UpdateNotifier(cfg.tweak_dir / "sfp-private-core.deb")
+
+    def _rate_limited(retry: int, what: str) -> JSONResponse:
+        mins = max(1, (retry + 59) // 60)
+        return JSONResponse(
+            status_code=429,
+            content={"ok": False, "error": f"Too many {what}. Try again in {mins} min."},
+            headers={"Retry-After": str(retry)},
+        )
+
+    def _update_announcement(acct: dict[str, Any], request: Request) -> dict[str, Any] | None:
+        host = strip_host_port(request.headers.get("host", "")) or PUBLIC_SERVER_HOST
+        return updates.announcement_for(int(acct["account_id"]), setup_url=f"http://{host}/tweak")
 
     def _keys_for_account(acct: dict[str, Any] | None, *, device_id: str = "", member_id: str = "") -> list[str]:
         keys: list[str] = []
@@ -306,19 +326,26 @@ def create_private_router(
     # ------------------------------------------------------------------
     # Private Server Accounts (replaces Apple Game Center via SFPPrivate.dylib)
     # ------------------------------------------------------------------
-    @router.post("/private/register")
-    async def private_register(body: RegisterRequest, request: Request) -> dict[str, Any]:
+    @router.post("/private/register", response_model=None)
+    async def private_register(body: RegisterRequest, request: Request) -> dict[str, Any] | Response:
+        ip = client_ip(request)
+        retry = signups.retry_after(ip)
+        if retry:
+            request.state.capture_note = f"Private REGISTER RATE-LIMITED ip={ip}"
+            return _rate_limited(retry, "new accounts from your network")
         try:
             acct = await asyncio.to_thread(
                 storage.register_private_account,
                 username=body.username,
                 password=body.password,
+                password_prehash=body.password_prehash,
                 display_name=body.display_name,
                 starter_points=cfg.playtime_starter_points,
                 member_id=body.member_id,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        signups.record(ip)
         request.state.capture_note = (
             f"Private REGISTER user={acct['username']} gc={acct['gc_player_id']} mid={acct['member_id']}"
         )
@@ -329,14 +356,26 @@ def create_private_router(
             "points_per_minute": cfg.playtime_points_per_minute,
         }
 
-    @router.post("/private/login")
-    async def private_login(body: LoginRequest, request: Request) -> dict[str, Any]:
-        acct = await asyncio.to_thread(
-            storage.authenticate_private_account,
+    @router.post("/private/login", response_model=None)
+    async def private_login(body: LoginRequest, request: Request) -> dict[str, Any] | Response:
+        ip = client_ip(request)
+        retry = login_failures.retry_after(ip)
+        if retry:
+            request.state.capture_note = f"Private LOGIN RATE-LIMITED user={body.username} ip={ip}"
+            return _rate_limited(retry, "failed sign-ins")
+        acct, status = await asyncio.to_thread(
+            storage.authenticate_private_account_ex,
             username=body.username,
             password=body.password,
+            password_prehash=body.password_prehash,
         )
+        if acct is None and status == "needs_password":
+            # Account still has a pre-2.6.4 password record: the client sends the
+            # password once, the server re-stores it, and later logins are hashed.
+            request.state.capture_note = f"Private LOGIN needs one-time upgrade user={body.username}"
+            return {"ok": False, "code": "needs_password", "error": "Password upgrade needed."}
         if acct is None:
+            login_failures.record(ip)
             request.state.capture_note = f"Private LOGIN FAILED user={body.username}"
             return {"ok": False, "error": "Invalid username or password."}
         request.state.capture_note = (
@@ -388,6 +427,8 @@ def create_private_router(
             "achievements": storage.list_player_achievements(int(acct["account_id"])),
             "dev_commands": dev_cmds,
         }
+        if ann is None:
+            ann = _update_announcement(acct, request)
         if ann is not None:
             resp["announcement"] = ann
         return bridge.apply_rules("/private/me", resp)
@@ -466,6 +507,8 @@ def create_private_router(
             "daily_bonus": get_daily_status(storage, int(acct["account_id"])),
             "dev_commands": dev_cmds,
         }
+        if ann is None:
+            ann = _update_announcement(acct, request)
         if ann is not None:
             resp["announcement"] = ann
         return bridge.apply_rules("/private/heartbeat", resp)
@@ -477,7 +520,12 @@ def create_private_router(
         member_id: str = "",
         tweak_ver: str = "",
         model: str = "",
+        authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        if tweak_ver and authorization:
+            world_acct = storage.get_private_account_by_token(_extract_token(authorization=authorization))
+            if world_acct is not None:
+                updates.note_version(int(world_acct["account_id"]), tweak_ver)
         ww = get_world_weather(storage)
         cmds = bridge.pop_commands_for(_keys_for_account(None, device_id=device_id, member_id=member_id))
         request.state.capture_note = (

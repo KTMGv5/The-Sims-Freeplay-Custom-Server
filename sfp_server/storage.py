@@ -25,6 +25,37 @@ _TOKEN_QS_RE = re.compile(r"(^|&)(token|auth_token)=([^&]*)", re.IGNORECASE)
 VALID_ACCOUNT_ROLES: tuple[str, ...] = ("player", "dev", "admin")
 _PBKDF2_ROUNDS_ADMIN = 260_000
 
+# Client-side login hashing (Core 2.6.4+). The client sends this instead of the typed password,
+# so the password itself never crosses the network (the public server is plain http).
+# PBKDF2-HMAC-SHA1 so every client can compute it: iOS CommonCrypto and any Android version.
+LOGIN_PREHASH_SALT_PREFIX = "sfp-login-v1:"
+LOGIN_PREHASH_ROUNDS = 10_000
+_LOGIN_PREHASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_STORED_V2_PREFIX = "v2$"
+
+
+def login_prehash(username: str, password: str) -> str:
+    """The hash a 2.6.4+ client sends in place of the password (64 lowercase hex chars)."""
+    salt = (LOGIN_PREHASH_SALT_PREFIX + (username or "").strip().lower()).encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha1", (password or "").encode("utf-8"), salt, LOGIN_PREHASH_ROUNDS, 32).hex()
+
+
+def is_login_prehash(value: str) -> bool:
+    return bool(_LOGIN_PREHASH_RE.match(value or ""))
+
+
+_SECRET_JSON_FIELD_RE = re.compile(
+    rb'("(?:password|password_prehash|new_password|current_password|old_password)"\s*:\s*")((?:[^"\\]|\\.)*)("?)',
+    re.IGNORECASE,
+)
+
+
+def redact_secret_json_fields(body: bytes) -> bytes:
+    """Blank password fields in a (possibly truncated) JSON request body before it is logged."""
+    if not body or b"assword" not in body:
+        return body
+    return _SECRET_JSON_FIELD_RE.sub(lambda m: m.group(1) + b"REDACTED" + m.group(3), body)
+
 
 def hash_password_b64(password: str) -> str:
     """Hash a password using PBKDF2-HMAC-SHA256 with URL-safe base64 salt + digest."""
@@ -1381,6 +1412,31 @@ class ServerStorage:
         )
         return dk.hex()
 
+    @classmethod
+    def _stored_password_hash(cls, username: str, *, password: str = "", prehash: str = "", salt_hex: str) -> str:
+        """`v2$` record: the server's PBKDF2 over the client login prehash."""
+        pre = prehash if prehash else login_prehash(username, password)
+        return _STORED_V2_PREFIX + cls._hash_password(pre, salt_hex)
+
+    @classmethod
+    def _check_private_password(cls, row: Any, *, password: str = "", prehash: str = "") -> str:
+        """Check a login against a private_accounts row.
+
+        Returns "ok", "invalid", "upgrade" (legacy record matched the typed password:
+        re-store it as v2) or "needs_password" (legacy record, only a prehash was sent).
+        """
+        stored = str(row["password_hash"] or "")
+        salt = str(row["password_salt"] or "")
+        if stored.startswith(_STORED_V2_PREFIX):
+            pre = prehash if prehash else (login_prehash(str(row["username"]), password) if password else "")
+            if not pre:
+                return "invalid"
+            actual = cls._hash_password(pre, salt)
+            return "ok" if hmac.compare_digest(stored[len(_STORED_V2_PREFIX):], actual) else "invalid"
+        if password:
+            return "upgrade" if hmac.compare_digest(stored, cls._hash_password(password, salt)) else "invalid"
+        return "needs_password" if prehash else "invalid"
+
     @staticmethod
     def _public_account(
         row: sqlite3.Row | dict[str, Any], *, include_token: bool = False
@@ -1403,7 +1459,8 @@ class ServerStorage:
         self,
         *,
         username: str,
-        password: str,
+        password: str = "",
+        password_prehash: str = "",
         display_name: str = "",
         starter_points: int = 250,
         member_id: int | None = None,
@@ -1415,12 +1472,16 @@ class ServerStorage:
         clean_user = username.strip()
         if len(clean_user) < 2 or len(clean_user) > 32:
             raise ValueError("Username must be 2-32 characters.")
-        if len(password) < 4:
+        prehash = (password_prehash or "").strip().lower()
+        if prehash:
+            if not is_login_prehash(prehash):
+                raise ValueError("Invalid password hash.")
+        elif len(password) < 4:
             raise ValueError("Password must be at least 4 characters.")
         user_lower = clean_user.lower()
         disp = (display_name or clean_user).strip()[:40] or clean_user
         salt = secrets.token_hex(16)
-        pw_hash = self._hash_password(password, salt)
+        pw_hash = self._stored_password_hash(clean_user, password=password, prehash=prehash, salt_hex=salt)
         token = f"sfpa_{secrets.token_hex(24)}"
         now = time.time()
 
@@ -1515,23 +1576,43 @@ class ServerStorage:
             return self._public_account(row, include_token=True)
 
     def authenticate_private_account(
-        self, *, username: str, password: str
+        self, *, username: str, password: str = "", password_prehash: str = ""
     ) -> dict[str, Any] | None:
+        acct, _status = self.authenticate_private_account_ex(
+            username=username, password=password, password_prehash=password_prehash
+        )
+        return acct
+
+    def authenticate_private_account_ex(
+        self, *, username: str, password: str = "", password_prehash: str = ""
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Log in with the typed password (old clients) or the login prehash (2.6.4+).
+
+        Returns (account, "ok") or (None, "invalid" | "needs_password"). A legacy record
+        verified by the typed password is upgraded to v2, so prehash logins work after it.
+        """
         user_lower = username.strip().lower()
-        if not user_lower or not password:
-            return None
+        prehash = (password_prehash or "").strip().lower()
+        if prehash and not is_login_prehash(prehash):
+            prehash = ""
+        if not user_lower or not (password or prehash):
+            return None, "invalid"
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM private_accounts WHERE username_lower = ?",
                 (user_lower,),
             ).fetchone()
         if row is None:
-            return None
+            return None, "invalid"
         # Compute 100k-round PBKDF2 outside self._lock so concurrent game requests aren't stalled
-        expected = str(row["password_hash"])
-        actual = self._hash_password(password, str(row["password_salt"]))
-        if not hmac.compare_digest(expected, actual):
-            return None
+        status = self._check_private_password(row, password=password, prehash=prehash)
+        if status not in ("ok", "upgrade"):
+            return None, status
+        new_hash = ""
+        if status == "upgrade":
+            new_hash = self._stored_password_hash(
+                str(row["username"]), password=password, salt_hex=str(row["password_salt"])
+            )
         now = time.time()
         acct_id = int(row["account_id"])
         with self._lock, self._conn:
@@ -1539,11 +1620,16 @@ class ServerStorage:
                 "UPDATE private_accounts SET last_login_at = ? WHERE account_id = ?",
                 (now, acct_id),
             )
+            if new_hash:
+                self._conn.execute(
+                    "UPDATE private_accounts SET password_hash = ? WHERE account_id = ?",
+                    (new_hash, acct_id),
+                )
             updated = self._conn.execute(
                 "SELECT * FROM private_accounts WHERE account_id = ?",
                 (acct_id,),
             ).fetchone()
-            return self._public_account(updated, include_token=True) if updated else None
+            return (self._public_account(updated, include_token=True), "ok") if updated else (None, "invalid")
 
     def get_private_account_by_token(self, token: str) -> dict[str, Any] | None:
         clean = (token or "").strip()
@@ -1665,8 +1751,14 @@ class ServerStorage:
         new_pw_hash: str | None = None
         new_token: str | None = None
         if new_password is not None:
+            with self._lock:
+                urow = self._conn.execute(
+                    "SELECT username FROM private_accounts WHERE account_id = ?", (account_id,)
+                ).fetchone()
             new_salt = secrets.token_hex(16)
-            new_pw_hash = self._hash_password(new_password, new_salt)
+            new_pw_hash = self._stored_password_hash(
+                str(urow["username"]) if urow is not None else "", password=new_password, salt_hex=new_salt
+            )
             new_token = f"sfpa_{secrets.token_hex(24)}"
 
         with self._lock, self._conn:
@@ -2251,7 +2343,7 @@ class ServerStorage:
             req_size,
             resp_size,
             note,
-            req_preview[:512].hex() if req_preview else "",
+            redact_secret_json_fields(req_preview[:512]).hex() if req_preview else "",
         )
         should_wake = False
         with self._traffic_lock:
@@ -2444,9 +2536,7 @@ class ServerStorage:
                 "source": "admin_users",
             }
         if priv is not None:
-            expected = str(priv["password_hash"])
-            actual = self._hash_password(password, str(priv["password_salt"]))
-            if not hmac.compare_digest(expected, actual):
+            if self._check_private_password(priv, password=password) not in ("ok", "upgrade"):
                 return None
             return {
                 "username": str(priv["username"]),

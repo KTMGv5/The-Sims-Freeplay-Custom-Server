@@ -32,6 +32,8 @@
 #import <sys/ucontext.h>
 #import <time.h>
 #import <unistd.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
 
 #import "SFPAddonAPI.h"
 #import "SFPTheme.h"
@@ -1641,6 +1643,24 @@ static id SFPJSONSafeObject(id obj) {
     return YES;
 }
 
+// Login hash sent instead of the password (server: sfp_server.storage.login_prehash).
+// PBKDF2-HMAC-SHA1, salt "sfp-login-v1:" + lowercased username, 10000 rounds, 32 bytes, hex.
+static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
+    NSString *saltStr = [@"sfp-login-v1:" stringByAppendingString:
+                         [[username stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]];
+    NSData *pw = [password dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *salt = [saltStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (!pw || !salt) return nil;
+    uint8_t dk[32];
+    int rc = CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)[pw bytes], [pw length],
+                                  (const uint8_t *)[salt bytes], [salt length],
+                                  kCCPRFHmacAlgSHA1, 10000, dk, sizeof(dk));
+    if (rc != kCCSuccess) return nil;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (size_t i = 0; i < sizeof(dk); i++) [hex appendFormat:@"%02x", dk[i]];
+    return hex;
+}
+
 - (void)submitAuthPath:(NSString *)path {
     [_userField resignFirstResponder];
     [_passField resignFirstResponder];
@@ -1660,14 +1680,26 @@ static id SFPJSONSafeObject(id obj) {
     _loginBtn.enabled = NO;
     _regBtn.enabled = NO;
     _statusLabel.text = @"Connecting to private server...";
+    [self sendAuthPath:path user:u password:p hashed:YES];
+}
 
+// hashed=YES sends only the login hash. hashed=NO (the password itself) is used once,
+// when the server says the account still has a pre-2.6.4 password record to upgrade.
+- (void)sendAuthPath:(NSString *)path user:(NSString *)u password:(NSString *)p hashed:(BOOL)hashed {
+    NSString *pre = hashed ? SFPLoginPrehash(u, p) : nil;
     NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
                           u, @"username",
-                          p, @"password",
+                          (pre ?: p), (pre ? @"password_prehash" : @"password"),
                           u, @"display_name",
                           nil];
     [[SFPPrivateManager shared] requestPath:path method:@"POST" body:body completion:^(NSDictionary *json, NSError *err) {
         if (_dismissing) return;
+        if (!err && json && pre && !SFPJsonBool(json, @"ok") &&
+            [SFPJsonStr(json, @"code", @"") isEqualToString:@"needs_password"]) {
+            _statusLabel.text = @"Upgrading account security...";
+            [self sendAuthPath:path user:u password:p hashed:NO];
+            return;
+        }
         _loginBtn.enabled = YES;
         _regBtn.enabled = YES;
         if (err || !json) {

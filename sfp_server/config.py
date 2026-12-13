@@ -128,6 +128,9 @@ class ServerSettings(BaseSettings):
     # Automated rolling backups
     rolling_backup_interval_hours: int = 6
     rolling_backup_keep: int = 10
+    # Optional second copy of every rolling backup, ideally on another disk (empty = off)
+    rolling_backup_mirror_dir: str = ""
+    rolling_backup_mirror_keep: int = 28
 
     def current_server_time(self) -> float:
         """Return the effective Unix timestamp in seconds."""

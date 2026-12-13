@@ -967,8 +967,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--server-url",
-        default="http://192.168.1.100",
-        help="Default Private Server URL baked into the APK (editable live in-app via HUD pill)",
+        default="http://fp.idobyte.com",
+        help="Default Private Server URL baked into the APK (editable live in-app via HUD pill; "
+        "default: the public community server)",
     )
     parser.add_argument(
         "--certs-dir",

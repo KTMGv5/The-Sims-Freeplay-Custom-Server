@@ -1211,3 +1211,48 @@ def test_townmap_sky_variants_and_models() -> None:
     for code in SKY_VARIANTS:
         assert assets[f"/published.texture_pvrtc/textures/texture_town_skydome_{code}.m3g"][:7] == b"\xabIM3M3G"
         assert assets[f"/published/models/townmap_skydome_{code}.m3g"] == patch_skydome_model(model, code)
+
+
+def test_ios_direct_server_mode_defaults_to_public_server() -> None:
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    core_src = (root / "tweak" / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    assert 'static NSString *const kSFPDefaultServerURL = @"http://fp.idobyte.com";' in core_src
+
+    # Every EA domain the Android client redirects is redirected on iOS too
+    smali = (root / "android-tweak" / "smali" / "com" / "sfp" / "privateclient" / "SFPPrivateClient.smali").read_text(
+        encoding="utf-8"
+    )
+    body = smali.split(".method public static isTargetEADomain(", 1)[1].split(".end method", 1)[0]
+    # Domain suffixes only ("synergy" is a substring check; iOS covers syn-*.sn.eamobile.com via eamobile.com)
+    android_domains = {d for d in re.findall(r'const-string v0, "([a-z0-9.-]+)"', body) if "." in d}
+    ios_block = core_src.split("static const char *const kSFPEAHostSuffixes[] = {", 1)[1].split("};", 1)[0]
+    ios_domains = set(re.findall(r'"([a-z0-9.-]+)"', ios_block))
+    assert android_domains and android_domains <= ios_domains
+
+    # An EA-host server URL keeps the DNS mode; the redirect is live before the game starts
+    update = core_src.split("static void SFPUpdateServerRedirect(NSString *serverURL) {", 1)[1].split("\n}\n", 1)[0]
+    assert "!SFPHostIsEAHost(host)" in update
+    ctor = core_src.split("static void SFPPrivateCoreInitialize(void) {", 1)[1]
+    assert ctor.index("SFPInstallServerRedirect();") < ctor.index("SFPSwizzleInstance([SKProductsRequest class]")
+    assert "SFPUpdateServerRedirect(clean);" in core_src
+
+    # Engine HTTP + Nimble + DNS lookups; http targets never get the engine's SSL settings
+    for sym in (
+        '"CFHTTPMessageCreateRequest"',
+        '"CFReadStreamCreateForHTTPRequest"',
+        '"CFHTTPMessageSetHeaderFieldValue"',
+        '"CFReadStreamSetProperty"',
+        '"CFReadStreamClose"',
+        '"gethostbyname"',
+        "@selector(sfp_initWithURL:cachePolicy:timeoutInterval:)",
+        "@selector(sfp_setURL:)",
+    ):
+        assert sym in core_src, sym
+    setprop = core_src.split("static Boolean sfp_CFReadStreamSetProperty(", 1)[1].split("\n}\n", 1)[0]
+    assert 'if (![sSFPRedirectScheme isEqualToString:@"https"]) return true;' in setprop
+    assert "CFDictionaryRemoveValue(d, sSFPKeySSLPeerName);" in setprop
+
+    patcher = (root / "tools" / "patch_android_apk.py").read_text(encoding="utf-8")
+    assert 'default="http://fp.idobyte.com",' in patcher

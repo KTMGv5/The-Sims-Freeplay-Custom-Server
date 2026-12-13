@@ -46,6 +46,15 @@ Place your `5.26.1` DLC files (`manifest_400` and `.bin` packs) into `assets/fm-
 
 > **Patience on first launch:** Depending on how many update/DLC packs and custom assets you import, the game can take **10+ minutes** on first launch (or after a large DataPush update) to finish downloading, verifying, and unpacking everything—especially on older iOS hardware. Leave the app open on Wi-Fi until the progress finishes.
 
+### Just Want to Play? Join the Public Server
+
+The iOS tweaks (`2.6.1+`) and the Android APK connect to the public community server **`http://fp.idobyte.com`** out of the box, with no DNS changes and no certificate to install:
+
+- **iOS (`8.0+`, Jailbroken):** install `sfp-private-core.deb` and `sfp-private-addons.deb` (from the [latest release](https://github.com/KTMGv5/The-Sims-Freeplay-Private-Server/releases/latest) or `http://fp.idobyte.com/tweak`), launch the game, tap the **SFP** pill and create an account.
+- **Android (`v119`):** install `sfp-v119-private.apk` from `http://fp.idobyte.com/tweak`, open the game and sign in from the **SFP** pill.
+
+To use your own server instead, open the **SFP** pill and set the server URL to your server's address (e.g. `http://192.168.1.10`). Both clients then send all of the game's EA traffic straight to that address. On iOS, setting the URL to `http://cdn.skum.eamobile.com` switches back to the classic DNS mode (LAN DNS + Root CA, step 4 below); upgrades keep whatever URL was already saved.
+
 ### 4. Connect Your Phone or Tablet
 
 Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `start.sh` launches):
@@ -75,7 +84,7 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 - **Private Edition Studio:** Toggle 12-SBIN gameplay rules (1s actions, free build, free store, XP/town multipliers, walk speed, unlocked lots) from `/admin`.
 - **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players. On iOS the town map sky follows it too (night, storm and snow skies, built by `tools/build_townmap_sky_pack.py`).
 - **Playtime Rewards & Free Store:** Earn Playtime Points automatically while playing and redeem currency/bundles in the in-game SFP Hub.
-- **Modular iOS Tweaks (`v2.6.0`):**
+- **Modular iOS Tweaks (`v2.6.1`):**
   - `SFPPrivateCore.dylib`: Accounts, RBAC, Cloud Saves, Party Boat, Free Store, Mod Catalog, Plugin Loader, Crash Reporter.
   - `SFPPrivateAddons.dylib`: essential game fixes only: the train station / town map crash fix, the park animation crash guard, server world weather in lots, and weather skies on the town map. It enters safe mode (no game hooks) after two quick launch crashes in a row.
   - The 2.4 optional plugins (`FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`) were removed in 2.6.0; the new Addons package conflicts with them, so Cydia removes them on upgrade.

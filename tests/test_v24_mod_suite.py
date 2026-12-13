@@ -82,3 +82,32 @@ def test_ios_tweak_is_core_plus_slim_addons_only() -> None:
         "sfp_LoadModel",
     ):
         assert kept in addons_src, kept
+
+
+def test_setup_page_points_players_at_the_public_server(tmp_path: Path) -> None:
+    cfg = ServerSettings(
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        certs_dir=tmp_path / "certs",
+        routing_mode="multi_domain",
+    )
+    cfg.ensure_dirs()
+    (cfg.tweak_dir / "sfp-private-core.deb").write_bytes(b"!<arch>\ncore")
+    (cfg.tweak_dir / "sfp-private-addons.deb").write_bytes(b"!<arch>\naddons")
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        public = client.get("/tweak", headers={"host": "fp.idobyte.com"}).text
+        lan = client.get("/tweak", headers={"host": "192.168.2.120"}).text
+    for page in (public, lan):
+        assert "http://fp.idobyte.com" in page
+        assert "/tweak/sfp-private-core.deb" in page and "/tweak/sfp-private-addons.deb" in page
+        # Retired content: plugin list, 60 FPS / Dev Lab blurbs, raw dylib links
+        for gone in ("Optional Dynamic Plugins", "60 FPS", "Dev Lab", "SFPPrivateAddons.dylib", "Point Wi-Fi DNS"):
+            assert gone not in page, gone
+    # Own-server hint: this server's address on the LAN, GitHub on the public host
+    assert "<code>http://192.168.2.120</code>" in lan
+    assert "<code>http://fp.idobyte.com</code> (this server)" not in public
+    assert "github.com/KTMGv5/The-Sims-Freeplay-Private-Server" in public
+    # Certificate / VPN links only make sense on the home network
+    assert 'href="/vpn"' in lan and 'href="/profile.mobileconfig"' in lan
+    assert 'href="/vpn"' not in public and 'href="/profile.mobileconfig"' not in public

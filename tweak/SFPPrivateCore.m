@@ -492,7 +492,7 @@ static BOOL SFPIsPlaytimeLocale(NSLocale *loc) {
 // Async-Signal-Safe Crash Capture, Exception Logger & Auto-Upload Helpers
 // ============================================================================
 #define SFP_MAX_IMAGES 640
-#define SFP_CORE_BUILD_VERSION "2.6.1"
+#define SFP_CORE_BUILD_VERSION "2.6.2"
 #define SFP_BREADCRUMB_SLOTS 64
 #define SFP_BREADCRUMB_LEN 128
 #define SFP_CRASH_STACK_SIZE 32768
@@ -1562,7 +1562,7 @@ static id SFPJSONSafeObject(id obj) {
                              text:@""] retain];
     [card addSubview:_passField];
 
-    _serverField = [[self makeField:@"Server URL"
+    _serverField = [[self makeField:@"Server URL (empty = http://fp.idobyte.com)"
                               frame:CGRectMake(pad, 196.0f, fw, 38.0f)
                              secure:NO
                                text:[[SFPPrivateManager shared] serverURL]] retain];
@@ -1644,10 +1644,10 @@ static id SFPJSONSafeObject(id obj) {
     [_passField resignFirstResponder];
     [_serverField resignFirstResponder];
 
+    // An empty field means the default (public) server
     NSString *srv = [_serverField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (srv.length > 0) {
-        [[SFPPrivateManager shared] setServerURL:srv];
-    }
+    [[SFPPrivateManager shared] setServerURL:(srv ?: @"")];
+    _serverField.text = [[SFPPrivateManager shared] serverURL];
     NSString *u = [_userField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString *p = _passField.text ?: @"";
     if (u.length < 2 || p.length < 4) {
@@ -1901,10 +1901,8 @@ static id SFPJSONSafeObject(id obj) {
     UIView *_tabTrack;
     NSMutableArray *_tabButtons;
     UIView *_rewardsTabView;
-    UIView *_modsTabView;
     UIView *_accountTabView;
     CGFloat _rewardsContentH;
-    CGFloat _modsContentH;
     CGFloat _accountContentH;
     NSInteger _activeTab;
 
@@ -1931,7 +1929,6 @@ static id SFPJSONSafeObject(id obj) {
     [_tabTrack release]; _tabTrack = nil;
     [_tabButtons release]; _tabButtons = nil;
     [_rewardsTabView release]; _rewardsTabView = nil;
-    [_modsTabView release]; _modsTabView = nil;
     [_accountTabView release]; _accountTabView = nil;
     [_avatarLabel release]; _avatarLabel = nil;
     [_infoLabel release]; _infoLabel = nil;
@@ -1984,7 +1981,7 @@ static id SFPJSONSafeObject(id obj) {
 }
 
 - (void)selectTab:(NSInteger)tabIdx {
-    if (tabIdx < 0 || tabIdx > 2) tabIdx = 0;
+    if (tabIdx < 0 || tabIdx > 1) tabIdx = 0;
     _activeTab = tabIdx;
     for (NSUInteger i = 0; i < [_tabButtons count]; i++) {
         UIButton *tb = [_tabButtons objectAtIndex:i];
@@ -1995,10 +1992,9 @@ static id SFPJSONSafeObject(id obj) {
                   forState:UIControlStateNormal];
     }
     _rewardsTabView.hidden = (tabIdx != 0);
-    _modsTabView.hidden = (tabIdx != 1);
-    _accountTabView.hidden = (tabIdx != 2);
+    _accountTabView.hidden = (tabIdx != 1);
 
-    CGFloat h = (tabIdx == 0) ? _rewardsContentH : ((tabIdx == 1) ? _modsContentH : _accountContentH);
+    CGFloat h = (tabIdx == 0) ? _rewardsContentH : _accountContentH;
     _scrollView.contentSize = CGSizeMake(_scrollView.bounds.size.width, MAX(_scrollView.bounds.size.height, h));
     [_scrollView setContentOffset:CGPointZero animated:NO];
 }
@@ -2161,9 +2157,9 @@ static id SFPJSONSafeObject(id obj) {
     [card addSubview:_tabTrack];
 
     _tabButtons = [[NSMutableArray alloc] init];
-    NSArray *tabTitles = [NSArray arrayWithObjects:@"Rewards", @"Mods & Perf", @"Account", nil];
-    CGFloat tabSegW = (innerW - 8.0f) / 3.0f;
-    for (NSInteger t = 0; t < 3; t++) {
+    NSArray *tabTitles = [NSArray arrayWithObjects:@"Rewards", @"Account", nil];
+    CGFloat tabSegW = (innerW - 8.0f) / (CGFloat)[tabTitles count];
+    for (NSInteger t = 0; t < (NSInteger)[tabTitles count]; t++) {
         UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
         tb.frame = CGRectMake(4.0f + tabSegW * (CGFloat)t, 4.0f, tabSegW, 30.0f);
         tb.tag = t;
@@ -2305,123 +2301,7 @@ static id SFPJSONSafeObject(id obj) {
     _rewardsTabView.frame = CGRectMake(0.0f, 0.0f, w, _rewardsContentH);
 
     // ------------------------------------------------------------------
-    // TAB 1: MODS & PERF (Modular Addons Host Container)
-    // ------------------------------------------------------------------
-    _modsTabView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 320.0f)];
-    _modsTabView.backgroundColor = [UIColor clearColor];
-    [_scrollView addSubview:_modsTabView];
-
-    CGFloat my = 4.0f;
-    SFPPrivateManager *pmgr = [SFPPrivateManager shared];
-    NSInteger curRoleRank = SFPRoleRank([pmgr userRole]);
-    NSArray *delegates = [pmgr panelDelegatesSnapshot];
-    [_pluginButtonIds release];
-    _pluginButtonIds = [[NSMutableArray alloc] init];
-    NSInteger renderedDelegates = 0;
-
-    for (id<SFPAddonPanelDelegate> del in delegates) {
-        NSString *pid = nil;
-        if ([del respondsToSelector:@selector(sfpPluginIdentifier)]) {
-            pid = [del sfpPluginIdentifier];
-        } else if ([del respondsToSelector:@selector(addonDisplayName)]) {
-            pid = [del addonDisplayName];
-        }
-        NSString *minRole = [del respondsToSelector:@selector(sfpPluginMinRole)] ? ([del sfpPluginMinRole] ?: @"player") : @"player";
-        BOOL enabled = (pid.length == 0) || [pmgr isPluginEnabled:pid];
-        BOOL roleOk = (curRoleRank >= SFPRoleRank(minRole));
-        if (enabled && roleOk && [del respondsToSelector:@selector(buildAddonUIInContainer:startY:width:controller:)]) {
-            my = [del buildAddonUIInContainer:_modsTabView startY:my width:w controller:self];
-            renderedDelegates++;
-        }
-    }
-    if (renderedDelegates == 0) {
-        UIView *emptyAddon = SFPMaterialMakeCard(CGRectMake(pad, my, innerW, 74.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.10f);
-        UILabel *noAddonLbl = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, 12.0f, innerW - 32.0f, 50.0f)];
-        noAddonLbl.backgroundColor = [UIColor clearColor];
-        noAddonLbl.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_VAR_HEX, 1.0f);
-        noAddonLbl.font = [UIFont systemFontOfSize:12.0f];
-        noAddonLbl.textAlignment = NSTextAlignmentCenter;
-        noAddonLbl.numberOfLines = 3;
-        noAddonLbl.text = ([delegates count] > 0)
-            ? @"Active plugins are disabled or require a higher account role.\nManage installed plugins below."
-            : @"Core-Only Mode Active\nInstall sfp-private-addons.deb or dynamic plugins from /tweak.";
-        [emptyAddon addSubview:noAddonLbl];
-        [noAddonLbl release];
-        [_modsTabView addSubview:emptyAddon];
-        my += 84.0f;
-    }
-
-    [_modsTabView addSubview:SFPMaterialMakeButton(@"Browse Server Mod Catalog (.deb)",
-                                                     CGRectMake(pad, my, innerW, 40.0f),
-                                                     SFPMaterialRoleSecondaryTonal,
-                                                     SFP_M3_RADIUS_TILE,
-                                                     self,
-                                                     @selector(onOpenModCatalog),
-                                                     0)];
-    my += 48.0f;
-
-    NSArray *pluginsList = [pmgr loadedPluginsInfo];
-    if ([pluginsList count] > 0) {
-        my += 6.0f;
-        [_modsTabView addSubview:SFPMaterialMakeEyebrow(@"INSTALLED PLUGINS & CRASH GUARD",
-                                                        CGRectMake(pad + 2.0f, my, innerW - 4.0f, 15.0f),
-                                                        SFP_M3_ON_SURFACE_VAR_HEX)];
-        my += 19.0f;
-        for (NSDictionary *pinfo in pluginsList) {
-            NSString *pid = [pinfo objectForKey:@"plugin_id"] ?: @"unknown";
-            NSString *pName = [pinfo objectForKey:@"display_name"] ?: pid;
-            NSString *pVer = [pinfo objectForKey:@"version"] ?: @"1.0";
-            NSString *pState = [pinfo objectForKey:@"status"] ?: @"ready";
-            BOOL pEnabled = [[pinfo objectForKey:@"enabled"] boolValue];
-            BOOL pQuar = [[pinfo objectForKey:@"quarantined"] boolValue];
-
-            UIView *pCard = SFPMaterialMakeCard(CGRectMake(pad, my, innerW, 56.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
-            UILabel *pTitle = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 8.0f, innerW - 118.0f, 19.0f)];
-            pTitle.backgroundColor = [UIColor clearColor];
-            pTitle.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_HEX, 1.0f);
-            pTitle.font = [UIFont boldSystemFontOfSize:13.0f];
-            pTitle.adjustsFontSizeToFitWidth = YES;
-            pTitle.text = [NSString stringWithFormat:@"%@ v%@", pName, pVer];
-            [pCard addSubview:pTitle];
-            [pTitle release];
-
-            UILabel *pSub = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 29.0f, innerW - 118.0f, 18.0f)];
-            pSub.backgroundColor = [UIColor clearColor];
-            pSub.textColor = SFPColorFromHex(pQuar ? SFP_M3_ON_ERROR_TONAL_HEX : SFP_M3_ON_SURFACE_VAR_HEX, 1.0f);
-            pSub.font = [UIFont systemFontOfSize:11.0f];
-            pSub.adjustsFontSizeToFitWidth = YES;
-            pSub.text = pState;
-            [pCard addSubview:pSub];
-            [pSub release];
-
-            NSInteger idx = (NSInteger)[_pluginButtonIds count];
-            [_pluginButtonIds addObject:pid];
-            if (pQuar) {
-                [pCard addSubview:SFPMaterialMakeButton(@"Reset",
-                                                        CGRectMake(innerW - 96.0f, 11.0f, 84.0f, 34.0f),
-                                                        SFPMaterialRoleTertiaryTonal,
-                                                        17.0f,
-                                                        self,
-                                                        @selector(onResetPluginButton:),
-                                                        idx)];
-            } else {
-                [pCard addSubview:SFPMaterialMakeButton((pEnabled ? @"Enabled" : @"Disabled"),
-                                                        CGRectMake(innerW - 96.0f, 11.0f, 84.0f, 34.0f),
-                                                        (pEnabled ? SFPMaterialRolePrimaryTonal : SFPMaterialRoleNeutralTonal),
-                                                        17.0f,
-                                                        self,
-                                                        @selector(onTogglePluginButton:),
-                                                        idx)];
-            }
-            [_modsTabView addSubview:pCard];
-            my += 62.0f;
-        }
-    }
-    _modsContentH = my + 8.0f;
-    _modsTabView.frame = CGRectMake(0.0f, 0.0f, w, _modsContentH);
-
-    // ------------------------------------------------------------------
-    // TAB 2: ACCOUNT & SERVER
+    // TAB 1: ACCOUNT & SERVER
     // ------------------------------------------------------------------
     _accountTabView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 320.0f)];
     _accountTabView.backgroundColor = [UIColor clearColor];

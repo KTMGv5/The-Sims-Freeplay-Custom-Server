@@ -393,7 +393,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
 
         setup_html = client.get("/tweak")
         assert setup_html.status_code == 200
-        assert "/tweak/sfp-private.deb" in setup_html.text
+        assert "/tweak/sfp-private-core.deb" in setup_html.text
         assert "/profile.mobileconfig" in setup_html.text
         assert client.get("/install").status_code == 200
 

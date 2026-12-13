@@ -1256,3 +1256,13 @@ def test_ios_direct_server_mode_defaults_to_public_server() -> None:
 
     patcher = (root / "tools" / "patch_android_apk.py").read_text(encoding="utf-8")
     assert 'default="http://fp.idobyte.com",' in patcher
+
+
+def test_ios_panel_has_rewards_and_account_tabs_only() -> None:
+    core_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateCore.m").read_text(encoding="utf-8")
+    assert 'NSArray *tabTitles = [NSArray arrayWithObjects:@"Rewards", @"Account", nil];' in core_src
+    assert "Mods & Perf" not in core_src and "_modsTabView" not in core_src
+    # Clearing the server field falls back to the default (public) server
+    submit = core_src.split("- (void)submitAuthPath:(NSString *)path {", 1)[1].split("\n}\n", 1)[0]
+    assert '[[SFPPrivateManager shared] setServerURL:(srv ?: @"")];' in submit
+    assert "if (clean.length == 0) clean = kSFPDefaultServerURL;" in core_src

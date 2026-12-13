@@ -28,7 +28,7 @@
 
 #import "SFPAddonAPI.h"
 
-#define SFP_ADDONS_BUILD_VERSION "2.6.1"
+#define SFP_ADDONS_BUILD_VERSION "2.6.2"
 
 // Exported so SFPPrivateCore can stamp the exact Addons build into crash reports.
 __attribute__((used, visibility("default"))) const char SFPAddonsBuildVersion[] = SFP_ADDONS_BUILD_VERSION;

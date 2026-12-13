@@ -272,6 +272,12 @@ def _dev_required_response(message: str = "Developer or Admin role required.") -
     )
 
 
+# Public community server the clients connect to by default (tweak/SFPPrivateCore.m,
+# tools/patch_android_apk.py)
+PUBLIC_SERVER_URL = "http://fp.idobyte.com"
+PUBLIC_SERVER_HOST = PUBLIC_SERVER_URL.split("://", 1)[1]
+
+
 def create_private_router(
     cfg: ServerSettings,
     storage: ServerStorage,
@@ -809,12 +815,12 @@ def create_private_router(
         host_only = strip_host_port(request.headers.get("host") or "") or "your-server-ip"
         safe_host_html = html.escape(host_only, quote=True)
         core_deb_btn = (
-            f'<a class="btn primary" href="/tweak/sfp-private-core.deb">1. Install Core Tweak (.deb · {core_deb_kb} KB)</a>'
+            f'<a class="btn primary" href="/tweak/sfp-private-core.deb">1. Install Core (.deb · {core_deb_kb} KB)</a>'
             if core_deb_ready
             else '<div class="warn">Core Tweak .deb not built yet — run <code>bash tweak/build.sh</code> on the server.</div>'
         )
         addons_deb_btn = (
-            f'<a class="btn green" href="/tweak/sfp-private-addons.deb">2. Install Feature Addons (.deb · {addons_deb_kb} KB)</a>'
+            f'<a class="btn green" href="/tweak/sfp-private-addons.deb">2. Install Addons (.deb · {addons_deb_kb} KB)</a>'
             if addons_deb_ready
             else '<div class="warn">Addons .deb not built yet — run <code>bash tweak/build.sh</code> on the server.</div>'
         )
@@ -827,7 +833,7 @@ def create_private_router(
         except OSError:
             pass
         legacy_deb_btn = (
-            f'<a class="btn slate" href="/tweak/sfp-private-ios5-7-legacy.deb">Install Legacy All-in-One Tweak (.deb · {legacy_deb_kb} KB · Experimental iOS 5.1.1–7.1.2)</a>'
+            f'<a class="btn slate" href="/tweak/sfp-private-ios5-7-legacy.deb">Legacy All-in-One Tweak (.deb · {legacy_deb_kb} KB · iOS 5.1.1–7.1.2)</a>'
             if legacy_deb_ready
             else '<div class="warn">Legacy iOS 5–7 .deb not built yet — run <code>bash tweak/legacy/build_legacy.sh</code>.</div>'
         )
@@ -848,43 +854,42 @@ def create_private_router(
         except OSError:
             pass
         lite_ipa_btn = (
-            f'<a class="btn primary" href="/tweak/sfp-private-5261-lite.ipa">Download Stripped Lite IPA ({lite_ipa_mb} MB · Fastest Old iOS)</a>'
+            f'<a class="btn slate" href="/tweak/sfp-private-5261-lite.ipa">Lite Modded IPA ({lite_ipa_mb} MB · oldest devices)</a>'
             if lite_ipa_ready
             else ""
         )
         ipa_btn = (
-            f'<a class="btn green" href="/tweak/sfp-private-5261.ipa">Download Modded Full IPA ({ipa_mb} MB · No .deb Needed)</a>'
+            f'<a class="btn slate" href="/tweak/sfp-private-5261.ipa">Full Modded IPA ({ipa_mb} MB)</a>'
             if ipa_ready
-            else '<div class="warn">Standalone modded IPA not built yet — run <code>python tools/build_modded_ipa.py</code>.</div>'
-        )
-        ipa_btns = f"{lite_ipa_btn}\n        {ipa_btn}" if lite_ipa_btn else ipa_btn
-        ios_plugins = storage.list_plugins(platform="ios", enabled_only=True)
-        plugin_btns_list: list[str] = []
-        for p in ios_plugins:
-            pname = html.escape(str(p.get("name") or p.get("plugin_id") or "Plugin"), quote=True)
-            pver = html.escape(str(p.get("version") or "1.0.0"), quote=True)
-            pfile = str(p.get("filename") or "")
-            prole = html.escape(str(p.get("required_role") or "player"), quote=True)
-            if pfile:
-                epfile = html.escape(pfile, quote=True)
-                role_badge = f" · Role: {prole}+" if prole != "player" else ""
-                plugin_btns_list.append(
-                    f'<a class="btn slate" href="/tweak/plugins/{epfile}">'
-                    f'Plugin: {pname} v{pver}{role_badge} ({epfile})</a>'
-                )
-        plugins_section_html = (
-            '<p style="margin-top:10px;font-size:12px;color:#cbd5e1"><b>Optional Dynamic Plugins (.deb):</b></p>\n        '
-            + "\n        ".join(plugin_btns_list)
-            if plugin_btns_list
             else ""
         )
+        ipa_btns = f"{lite_ipa_btn}\n        {ipa_btn}" if lite_ipa_btn else ipa_btn
+        if host_only.lower() == PUBLIC_SERVER_HOST:
+            own_server_html = (
+                '<p>Host one yourself with the free server software on '
+                '<a href="https://github.com/KTMGv5/The-Sims-Freeplay-Private-Server" style="color:#7dd3fc">GitHub</a>, '
+                "then set the server URL in the <b>SFP</b> pill to your server's address.</p>"
+            )
+        else:
+            own_server_html = (
+                f'<p>Set the server URL in the <b>SFP</b> pill to <code>http://{safe_host_html}</code> (this server). '
+                "The tweaks and the APK then talk to it directly.</p>\n      "
+                f"<p>The older iOS builds instead need <b>Settings &rarr; Wi-Fi &rarr; (i) &rarr; DNS</b> set to "
+                f"<code>{safe_host_html}</code> plus the certificate below (on 2.6.1+ the same DNS setup is used "
+                "when the server URL is <code>http://cdn.skum.eamobile.com</code>).</p>\n      "
+                '<div class="row">\n'
+                '        <a class="btn slate half" href="/profile.mobileconfig">iOS Certificate Profile</a>\n'
+                '        <a class="btn slate half r" href="/ca.crt">Raw ca.crt</a>\n'
+                "      </div>\n"
+                '      <a class="btn slate" href="/vpn">Home VPN Portal</a>'
+            )
         admin_dash_btn = (
             ""
             if cfg.admin_auth_enabled
             else '    <a class="btn slate" href="/admin">Open Server Admin Dashboard</a>\n'
         )
         apk_btn = (
-            f'<a class="btn green" href="/tweak/sfp-v119-private.apk">Download Android Patched APK ({apk_mb} MB)</a>'
+            f'<a class="btn green" href="/tweak/sfp-v119-private.apk">Download Android APK ({apk_mb} MB)</a>'
             if apk_ready
             else '<div class="warn">Android APK not placed in <code>data/android/sfp-v119-private.apk</code> yet.</div>'
         )
@@ -927,7 +932,7 @@ def create_private_router(
 <body>
   <div class="card">
     <h1>Sims FreePlay Private Server</h1>
-    <p class="sub">v5.26.1 · Android + iOS 8.0+ Modular Tweak Setup</p>
+    <p class="sub">iOS 5.26.1 &amp; Android v119 · Public server <code>{PUBLIC_SERVER_HOST}</code></p>
 
     <div class="top-bar">
       <button type="button" class="btn slate" id="ui-mode-toggle" onclick="sfpToggleUiMode()" style="display:inline-block;width:auto;padding:5px 12px;font-size:12px;margin:0">Classic UI</button>
@@ -941,61 +946,43 @@ def create_private_router(
     <!-- ANDROID SETUP PANE -->
     <div class="plat-pane" id="setup-android">
       <div class="step">
-        <h2>1. Install Private Server Android APK (No Ads)</h2>
-        <p>Includes ad removal, Skip-Time ads removed, Playtime Store &amp; automatic server routing.</p>
+        <h2>1. Install the APK</h2>
+        <p>Ad-free v119 with the Playtime Store. It connects to the public server <code>{PUBLIC_SERVER_URL}</code> by itself: no VPN, DNS change or certificate needed.</p>
         {apk_btn}
       </div>
 
       <div class="step">
-        <h2>2. Connect Home VPN (Away From Home)</h2>
-        <p>Android 12–16+ supports built-in <b>IKEv2/IPSec PSK</b> (zero extra apps), or tap below to download a one-tap <b>strongSwan (.sswan)</b> profile.</p>
-        <a class="btn primary" href="/vpn#android">Open Android VPN Setup</a>
-        <a class="btn slate" href="/vpn/android.sswan">Download 1-Tap .sswan Profile</a>
-      </div>
-
-      <div class="step">
-        <h2>3. Optional: Private Root CA (LAN Direct Mode)</h2>
-        <p>If playing on home Wi-Fi without VPN using DNS <code>{safe_host_html}</code>, install our Root CA in Android Security settings if prompted.</p>
-        <a class="btn slate" href="/ca.crt">Download ca.crt</a>
+        <h2>2. Sign In</h2>
+        <p>Open the game, tap the floating <b>SFP</b> pill and create an account. First launch downloads the updates, which can take 10+ minutes; keep the game open on Wi-Fi.</p>
       </div>
     </div>
 
     <!-- iOS SETUP PANE -->
     <div class="plat-pane" id="setup-ios">
       <div class="step">
-        <h2>1. Point Wi-Fi DNS to this Server</h2>
-        <p>In iOS <b>Settings &rarr; Wi-Fi &rarr; (i) &rarr; DNS</b>, set DNS to <code>{safe_host_html}</code> (or use our Home VPN below).</p>
-      </div>
-
-      <div class="step">
-        <h2>2. Install Private Server Root CA</h2>
-        <p>Allows your iPad / iPhone to trust the private Cloudcell &amp; Synergy HTTPS endpoints.</p>
-        <a class="btn green" href="/profile.mobileconfig">Install iOS Root CA Profile</a>
-        <a class="btn slate" href="/ca.crt">Download Raw ca.crt</a>
-      </div>
-
-      <div class="step">
-        <h2>3. Install Private Edition (Modded IPA OR Cydia Tweak)</h2>
-        <p><b>Option A (All-in-One Modded IPA · iOS 5.1.1 / 6.1.6 / 8.4.1):</b> Install with AppSync Unified (Filza / iFile / Sideload) — includes Turbo + GL Scaler + static engine patches built-in, zero Cydia Substrate tweak needed. Pick <b>Stripped Lite IPA</b> for 3GS / iPhone 4 / iPad 2 (English + stripped mip-0 textures):</p>
-        {ipa_btns}
-        <p style="margin-top:10px"><b>Option B (Modular Cydia Tweaks for iOS 8.0+ · Recommended):</b> Tap in Safari &rarr; <b>Open in Filza</b> (or <b>iFile</b>) &rarr; <b>Install</b> Core first, then Addons (Weather, 60 FPS, Dev Lab).</p>
+        <h2>1. Install the Tweaks (iOS 8.0+, Jailbroken)</h2>
+        <p>Tap each one in Safari &rarr; <b>Open in Filza</b> (or <b>iFile</b>) &rarr; <b>Install</b>, Core first. They connect to the public server <code>{PUBLIC_SERVER_URL}</code> by themselves: no DNS change or certificate needed.</p>
         {core_deb_btn}
         {addons_deb_btn}
-        <p style="margin-top:6px;font-size:11.5px;color:#94a3b8">Legacy single link: <a href="/tweak/sfp-private.deb" style="color:#7dd3fc">/tweak/sfp-private.deb</a></p>
-        <div class="row">
-          <a class="btn slate half" href="/tweak/SFPPrivateCore.dylib">Core .dylib</a>
-          <a class="btn slate half r" href="/tweak/SFPPrivateAddons.dylib">Addons .dylib</a>
-        </div>
-        <p style="margin-top:10px"><b>Option C (Experimental · iOS 5.1.1 – 7.1.2 Legacy Edition):</b> All-in-one tweak for older iOS 5.1.1–7.1.2 devices (iPhone 3GS / 4 / 4S, iPad 1 / 2 / 3). On iOS 8.0+, use Option B above instead.</p>
-        {legacy_deb_btn}
-        {plugins_section_html}
+        <p style="font-size:11.5px;color:#94a3b8;margin:0"><b>Core:</b> accounts, cloud saves, neighbors, Playtime Store. <b>Addons:</b> train station &amp; park crash fixes, server weather (also on the town map).</p>
       </div>
 
       <div class="step">
-        <h2>4. Play Away From Home (Home VPN Portal)</h2>
-        <p>Install a native iOS L2TP/IPSec VPN profile (zero extra apps) to connect back to this server from any Wi-Fi or cellular network.</p>
-        <a class="btn primary" href="/vpn">Open Local VPN Portal</a>
+        <h2>2. Sign In</h2>
+        <p>Launch the game, tap the floating <b>SFP</b> pill &rarr; <b>Account</b> &rarr; <b>Log In / Switch</b> and create an account. Leave the server URL empty for the public server. First launch downloads the updates, which can take 10+ minutes; keep the game open on Wi-Fi.</p>
       </div>
+
+      <div class="step">
+        <h2>Older Devices (iOS 5.1.1 – 7.1.2)</h2>
+        <p>The legacy builds only support the home-server setup below (DNS + certificate), not the public server.</p>
+        {legacy_deb_btn}
+        {ipa_btns}
+      </div>
+    </div>
+
+    <div class="step">
+      <h2>Your Own Server</h2>
+      {own_server_html}
     </div>
 
 {admin_dash_btn}    <a class="btn primary" href="/community">Open Community Hub &amp; Leaderboards</a>

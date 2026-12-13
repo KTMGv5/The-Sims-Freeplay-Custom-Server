@@ -48,6 +48,10 @@
 #define SFP_BUY_COST_ADDR       0x001e50bcUL   // Cost *cost(ot, int tierOffset): current price record
 #define SFP_BUY_COST_SPLIT_ADDR 0x005583d0UL   // (int out[3], Cost *): amounts (or the promo "free" record)
 
+#define SFP_LIST_OFF_CTRL       0xe0U          // list -> build controller (taps go to 0x33d080 / 0x33d158 on it)
+#define SFP_CTRL_OFF_STATE      0x48U          // controller -> build state
+#define SFP_STATE_OFF_TOOLS     0xf0U          // state: vector<Tool*> begin/end; selecting an item pushes one (0x2b3fa0)
+#define SFP_BUY_HOUSE_MASK_HI   0x10000000U    // build mode "House" tab: no shop list needed, stock UI
 #define SFP_NODE_OFF_PARENT     0x44U          // scene2d::Node parent (event bubbling walks it)
 #define SFP_NODE_OFF_VISIBLE    0x70U          // u8 visible
 #define SFP_VT_SCROLLABLE       0x0121c69cUL   // im::app::Scrollable (unslid first-slot vtable)
@@ -98,6 +102,8 @@ static volatile BOOL sSFPBuyCatalogOn = NO;
 static void *volatile sSFPBuyList = NULL;      // game thread writes; tick reads
 static volatile int32_t sSFPBuyGen = 0;
 static int sSFPBuyLastVisible = -1;
+static int sSFPBuyBaseTools = -1;   // tool-stack depth while browsing (set at populate)
+static int SFPBuyToolDepth(void *list);
 
 static pthread_mutex_t sSFPBuyTapLock = PTHREAD_MUTEX_INITIALIZER;
 static int32_t sSFPBuyTapGen = 0;
@@ -274,6 +280,13 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
         sOrigBuyPopulate(list, mask, flag);
         return;
     }
+    if (mask[0] == 0 && mask[1] == SFP_BUY_HOUSE_MASK_HI) {
+        sOrigBuyPopulate(list, mask, flag);
+        sSFPBuyList = NULL;
+        SFPBuyCatalogPostVisible(NO, OSAtomicIncrement32Barrier(&sSFPBuyGen));
+        SFPBuyTrace("populate list=%p house tab: stock list", list);
+        return;
+    }
     @autoreleasepool {
         sSFPBuyCaptured = [[NSMutableArray alloc] initWithCapacity:256];
         sSFPBuyEnumRan = NO;
@@ -299,6 +312,7 @@ static void sfp_BuyPopulate(void *list, uint32_t *mask, int flag) {
         }
         sSFPBuyList = list;
         sSFPBuyLastVisible = -1;
+        { int d = SFPBuyToolDepth(list); if (d >= 0 && (sSFPBuyBaseTools < 0 || d < sSFPBuyBaseTools)) sSFPBuyBaseTools = d; }
         char msg[80];
         snprintf(msg, sizeof(msg), "populate mask=%08x/%08x items=%u", (unsigned)mask[0], (unsigned)mask[1],
                  (unsigned)[items count]);
@@ -359,6 +373,7 @@ static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
         sSFPBuyList = list;
         sSFPBuyLastVisible = -1;
+        { int d = SFPBuyToolDepth(list); if (d >= 0 && (sSFPBuyBaseTools < 0 || d < sSFPBuyBaseTools)) sSFPBuyBaseTools = d; }
         SFPBuyTrace("inventory list=%p gen=%d mask=%08x/%08x items=%u", list, (int)gen, (unsigned)m0, (unsigned)m1,
                     (unsigned)[items count]);
         SFPBuyCatalogPostItems(items, gen);
@@ -367,6 +382,7 @@ static void sfp_BuyInvPopulate(void *list, uint32_t *mask) {
 
 static void *sfp_BuyListDtor(void *list) {
     SFPBuyTrace("dtor list=%p ours=%d", list, (int)(list == sSFPBuyList));
+    sSFPBuyBaseTools = -1;   // next build-mode session measures its own browsing depth
     if (list && list == sSFPBuyList) {
         sSFPBuyList = NULL;
         int32_t gen = OSAtomicIncrement32Barrier(&sSFPBuyGen);
@@ -405,6 +421,17 @@ static void SFPBuySeenTick(void) {
         if (SFPBuyIsFlaggedNew((uint8_t *)mgr, local[i])) sSFPBuyMarkSeen(mgr, local[i]);
 }
 
+// Depth of the build state's tool stack; -1 if unreadable. Selecting an object or surface
+// pushes a placement/paint tool; placing, cancelling or going back pops it.
+static int SFPBuyToolDepth(void *list) {
+    uint8_t *ctrl = *(uint8_t **)((uint8_t *)list + SFP_LIST_OFF_CTRL);
+    uint8_t *state = ctrl ? *(uint8_t **)(ctrl + SFP_CTRL_OFF_STATE) : NULL;
+    if (!state) return -1;
+    uintptr_t b = *(uintptr_t *)(state + SFP_STATE_OFF_TOOLS), e = *(uintptr_t *)(state + SFP_STATE_OFF_TOOLS + 4);
+    if (!b || e < b || e - b > 4096) return -1;
+    return (int)((e - b) / 4);
+}
+
 static void SFPBuyCatalogTick(void) {
     SFPThumbTick();
     SFPBuySeenTick();
@@ -412,11 +439,16 @@ static void SFPBuyCatalogTick(void) {
     if (!list) return;
     int32_t gen = sSFPBuyGen;
     BOOL vis = SFPBuyListOnScreen(list);
+    int depth = SFPBuyToolDepth(list);
+    if (depth >= 0 && (sSFPBuyBaseTools < 0 || depth < sSFPBuyBaseTools)) sSFPBuyBaseTools = depth;   // browsing = lowest
+    BOOL busy = depth >= 0 && sSFPBuyBaseTools >= 0 && depth > sSFPBuyBaseTools;
+    vis = vis && !busy;   // an item is being placed/painted: stay out of the way
     if ((int)vis != sSFPBuyLastVisible) {
         sSFPBuyLastVisible = (int)vis;
         char chain[480];
         SFPBuyChainString(list, chain, sizeof(chain));
-        SFPBuyTrace("tick vis=%d gen=%d chain=%s", (int)vis, (int)gen, chain);
+        SFPBuyTrace("tick vis=%d busy=%d tools=%d/%d gen=%d chain=%s", (int)vis, (int)busy, depth, sSFPBuyBaseTools,
+                    (int)gen, chain);
         SFPBuyCatalogPostVisible(vis, gen);
     }
     void *ot = NULL;
@@ -984,6 +1016,7 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 - (void)configureWithItem:(NSDictionary *)item info:(NSDictionary *)info;
 - (void)refreshThumbFor:(NSString *)tid;
+- (void)setChosen:(BOOL)chosen;
 @property (nonatomic, readonly) NSString *tid;
 @end
 
@@ -1060,6 +1093,11 @@ static void SFPThumbUnwant(NSString *tid) {
     _badge.frame = CGRectMake(b.size.width - 34.0f, 6.0f, 28.0f, 20.0f);
 }
 
+- (void)setChosen:(BOOL)chosen {
+    self.contentView.layer.borderWidth = chosen ? 3.0f : 0.0f;
+    self.contentView.layer.borderColor = [UIColor colorWithRed:1.0f green:0.84f blue:0.2f alpha:1.0f].CGColor;
+}
+
 - (void)refreshThumbFor:(NSString *)tid {
     if (tid && [tid isEqualToString:_tid]) _thumb.image = [sSFPThumbMem objectForKey:tid];
 }
@@ -1094,6 +1132,8 @@ static void SFPThumbUnwant(NSString *tid) {
     BOOL _haveItems;
     BOOL _listVisible;
     BOOL _suppressedByTap;
+    BOOL _hiddenSinceTap;
+    NSString *_selectedId;
 }
 + (instancetype)shared;
 - (void)setItems:(NSArray *)items gen:(int32_t)gen;
@@ -1196,6 +1236,7 @@ static void SFPThumbUnwant(NSString *tid) {
     SFPBuyTrace("ui setListVisible=%d gen=%d cur=%d", (int)visible, (int)gen, (int)_gen);
     if (gen < _gen) return;
     if (visible && !_listVisible) _suppressedByTap = NO;   // buy menu came back
+    if (!visible) _hiddenSinceTap = YES;
     _listVisible = visible;
     if (!visible) _haveItems = (gen == _gen) && _haveItems;
     [self updateShown];
@@ -1245,6 +1286,7 @@ static void SFPThumbUnwant(NSString *tid) {
     SFPBuyCell *cell = (SFPBuyCell *)[cv dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:ip];
     NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
     [cell configureWithItem:item info:[sSFPBuyNames objectForKey:[item objectForKey:@"id"]]];
+    [cell setChosen:(_selectedId && [_selectedId isEqualToString:[item objectForKey:@"id"]])];
     return cell;
 }
 
@@ -1254,10 +1296,24 @@ static void SFPThumbUnwant(NSString *tid) {
     void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
     int inv = [[item objectForKey:@"inv"] intValue];
     SFPBuyCatalogQueueTap(_gen, ot, [[item objectForKey:@"surf"] boolValue] ? 2 : (inv > 0 ? 1 : 0));
-    // Surfaces: the game decides whether the menu stays up while painting; our visibility
-    // check follows it, so don't hide on tap (we'd hide the list with nothing to bring it back).
-    if (![[item objectForKey:@"locked"] boolValue] && ![[item objectForKey:@"surf"] boolValue]) {
-        _suppressedByTap = YES;   // placement starts; come back when the buy menu does
+    [_selectedId release];
+    _selectedId = [[item objectForKey:@"id"] copy];
+    for (SFPBuyCell *c in [_cv visibleCells]) [c setChosen:[c.tid isEqualToString:_selectedId]];
+    if (![[item objectForKey:@"locked"] boolValue]) {
+        // Placement/painting starts: the tick reports the list hidden while the game's tool
+        // is active and visible again once it is placed or cancelled.
+        _suppressedByTap = YES;
+        _hiddenSinceTap = NO;
+        [self updateShown];
+        [self performSelector:@selector(tapFallback) withObject:nil afterDelay:1.5];
+    }
+}
+
+// The game started no tool (e.g. it showed a dialog instead): don't stay hidden.
+- (void)tapFallback {
+    if (_suppressedByTap && !_hiddenSinceTap) {
+        SFPBuyTrace("ui tap fallback: no tool started");
+        _suppressedByTap = NO;
         [self updateShown];
     }
 }

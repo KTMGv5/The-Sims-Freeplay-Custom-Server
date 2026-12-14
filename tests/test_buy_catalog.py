@@ -154,3 +154,32 @@ def test_object_icons_come_from_texture_packs_right_side_up(tmp_path: Path) -> N
     cat = json.loads(gzip.decompress(BuyCatalogCache(_CDN, icon_ids=icons.object_ids).get()[0]))
     assert cat["items"]["OBJECT_DUCK_POND"].get("ic") == 1
     assert "ic" not in cat["items"]["OBJECT_BED_CHEAP"]
+
+
+def test_placeholder_names_become_readable() -> None:
+    from sfp_server.cdn.buy_catalog import display_name
+
+    strings = {"S_GOOD": "Achey Breaky Bed", "S_FIX": "*FIXME* string_x"}
+    assert display_name("OBJECT_BED_CHEAP", "S_GOOD", strings) == "Achey Breaky Bed"
+    assert display_name("WALL_INTERIOR_TILE_META_05", "S_FIX", strings) == "Olive Faded Stucco Interior"
+    assert display_name("OBJECT_SHOWGROUNDS_TRICKS_AREA", "STRING_MISSING", strings) == "Showgrounds Tricks Area"
+    assert display_name("OBJECT_X_Y", "S_FIX", strings) == "X Y"
+
+
+@pytest.mark.skipif(not (_CDN / "datapush_dlc_models.txt").is_file(), reason="DLC model pack not present")
+def test_server_draws_objects_the_game_cannot(tmp_path: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    from sfp_server.cdn.buy_thumbs import ObjectIcons, SurfaceThumbs
+
+    icons = ObjectIcons(_CDN.parent)
+    thumbs = SurfaceThumbs(_CDN.parent, tmp_path, icons=icons)
+    for tid in ("OBJECT_OWL_ON_PERCH", "OBJECT_GUITAR"):
+        data = thumbs.png(tid)
+        assert data and data.startswith(b"\x89PNG"), tid
+        img = Image.open(io.BytesIO(data)).convert("RGBA")
+        opaque = sum(1 for a in img.getchannel("A").getdata() if a > 0)
+        assert img.size == (160, 160) and 0.1 < opaque / (160 * 160) < 0.95, (tid, opaque)
+    assert thumbs.png("OBJECT_AUTONOMOUS_TEDDYBEAR") is None   # no model file: still no picture

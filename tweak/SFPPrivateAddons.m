@@ -223,8 +223,9 @@ static void sfp_TownMapFloodFill(void *m, void *grid) {
 // {0, S, S+1}, where S is the engine's shared empty-string buffer (pointer slot
 // 0x0120c1fc), i.e. a valid empty string whose `begin` word had been zeroed.
 // The copy then memmoves (S - 0) bytes from address 0. The guard restores
-// exactly that pattern to {S, S, S+1} (which the destructor never frees), logs
-// it and attaches the entry to the crash report. Other odd strings are only logged.
+// that to {S, S, S+1} (which the destructor never frees), logs it and attaches the
+// entry to the crash report. 2.6.12 report: {S, S-0xcf, S+1} (end's low byte hit),
+// so every string the copy would choke on is now reset to the empty string.
 #define SFP_RIG_COPY_ADDR   0x00e59070UL
 #define SFP_EMPTY_STR_SLOT  0x0120c1fcUL
 #define SFP_RIG_ENTRY_SIZE  0x30U
@@ -237,20 +238,21 @@ static volatile int32_t sSFPRigRepairs = 0;
 static void sfp_rig_check_string(uint32_t *entry, uint32_t off, uint32_t emptyBuf, BOOL *flagged) {
     volatile uint32_t *str = (volatile uint32_t *)((uint8_t *)entry + off);
     uint32_t b = str[0], e = str[1], c = str[2];
-    if (b == 0 && e == emptyBuf && c == emptyBuf + 1U) {
-        str[0] = emptyBuf;
-        int32_t n = OSAtomicIncrement32Barrier(&sSFPRigRepairs);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "repaired empty str entry=%p +0x%x (#%d)", (void *)entry, (unsigned)off, (int)n);
-        SFPAddonBreadcrumb("rig_copy", msg);
-        *flagged = YES;
-    } else if ((b == 0) != (e == 0) || (b != 0 && e < b) || (e - b) > 0x10000U) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "BAD str entry=%p +0x%x b=%x e=%x c=%x", (void *)entry, (unsigned)off,
-                 (unsigned)b, (unsigned)e, (unsigned)c);
-        SFPAddonBreadcrumb("rig_copy", msg);
-        *flagged = YES;
-    }
+    BOOL emptyCap = (c == emptyBuf + 1U);   // capacity of the shared empty buffer: must be {S, S, S+1}
+    BOOL sharedBad = emptyCap && (b != emptyBuf || e != emptyBuf);
+    BOOL broken = (b == 0) != (e == 0) || (b != 0 && e < b) || (e - b) > 0x10000U || (c != 0 && c < e);
+    if (!sharedBad && !broken) return;
+    // Anything the copy would choke on becomes the shared empty string. The destructor never
+    // frees that buffer, so at worst a corrupted heap string leaks instead of aborting the game.
+    str[0] = emptyBuf;
+    str[1] = emptyBuf;
+    str[2] = emptyBuf + 1U;
+    int32_t n = OSAtomicIncrement32Barrier(&sSFPRigRepairs);
+    char msg[112];
+    snprintf(msg, sizeof(msg), "repaired str entry=%p +0x%x b=%x e=%x c=%x (#%d)", (void *)entry, (unsigned)off,
+             (unsigned)b, (unsigned)e, (unsigned)c, (int)n);
+    SFPAddonBreadcrumb("rig_copy", msg);
+    *flagged = YES;
 }
 
 static void sfp_RigEntryCopy(void *inst, void *entry) {

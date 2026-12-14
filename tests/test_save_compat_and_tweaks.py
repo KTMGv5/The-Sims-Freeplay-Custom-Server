@@ -1089,12 +1089,15 @@ def test_ios_town_map_cap_also_trims_sites_for_other_readers() -> None:
     assert "if (sOrigTownMapFloodFill != NULL) {\n        capRc = SFPPatchCodeWords(" in addons_src
 
 
-def test_ios_rig_entry_copy_guard_repairs_only_zeroed_empty_strings() -> None:
+def test_ios_rig_entry_copy_guard_resets_broken_strings_to_empty() -> None:
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert "#define SFP_RIG_COPY_ADDR   0x00e59070UL" in addons_src
     assert "0xe92d0d00U, 0xed2d8b02U)) {\n        hookFn((void *)(slide + SFP_RIG_COPY_ADDR)" in addons_src
-    # Only {0, S, S+1} is rewritten, and only to the engine's own empty string
-    assert "if (b == 0 && e == emptyBuf && c == emptyBuf + 1U) {\n        str[0] = emptyBuf;" in addons_src
+    # A string the copy would choke on ({0,S,S+1}, end < begin, shared-buffer capacity with
+    # a moved end, ...) becomes the engine's own empty string {S, S, S+1}, which is never freed
+    assert "BOOL emptyCap = (c == emptyBuf + 1U);" in addons_src
+    assert "(b != 0 && e < b)" in addons_src
+    assert "str[0] = emptyBuf;\n    str[1] = emptyBuf;\n    str[2] = emptyBuf + 1U;" in addons_src
     assert "sOrigRigEntryCopy(inst, entry);" in addons_src
     assert '"rig entry (before repair)"' in addons_src
 

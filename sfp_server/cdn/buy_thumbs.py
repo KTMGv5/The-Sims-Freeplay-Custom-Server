@@ -5,6 +5,8 @@
   server decodes the same texture from the Android ASTC `.sba` files.
 * Objects with an `inventory_icon_path`: the game shows that prebuilt icon (a sprite in a
   `texturepacks_*` atlas) instead of rendering the model, so the render capture never fires.
+* Objects with neither (and whose model the game fails to draw, e.g. the Imperial Barn Owl):
+  the server draws the model itself (`model_thumb`).
 
 Both are served as small PNGs and cached on disk.
 """
@@ -21,6 +23,8 @@ from PIL import Image
 
 from sfp_server.cdn.backport import SbinDoc, parse_sbin_chunks
 from sfp_server.cdn.buy_catalog import EVENTS_LIST_NAME, _OBJECTS, _SURFACES, read_pack_entries, surface_rows
+from sfp_server.cdn.model_thumb import render_model_thumbnail
+from sfp_server.cdn.pack import parse_asset_list_bytes
 from sfp_server.cdn.converter import (
     SBIN_V4_UNCOMPRESSED_BARG_PREFIX,
     decode_lz4_indexed8_to_pil,
@@ -37,6 +41,11 @@ _PACK_ROOTS = (
 )
 _PACK_DIRS = ("texturepacks_thumbnails", "texturepacks_ui", "texturepacks_universal")
 _MAX_PACK_BYTES = 20_000_000
+# Per-object camera for model renders (default: three-quarter view of the whole model).
+_MODEL_RENDER_OPTS: dict[str, dict] = {
+    "OBJECT_OWL_ON_PERCH": {"skinned_only": True, "yaw": 25.0, "pitch": 15.0},
+}
+_MODEL_ROOTS = ("data-rip/published/models", "119.0.286149 (android)/cache/published/models")
 _TEXTURE_ROOTS = (
     "data-rip/published.texture_astc/textures",
     "119.0.286149 (android)/cache/published.texture_astc/textures",
@@ -138,6 +147,7 @@ class ObjectIcons:
         self._lock = threading.Lock()
         self._where: dict[str, Path] | None = None
         self._icons: dict[str, str] | None = None   # typeid -> icon path (lowercase)
+        self._meshes: dict[str, str] = {}             # typeid -> model file name
         self._packs: dict[Path, _TexturePack] = {}
 
     def _index(self) -> None:
@@ -170,12 +180,19 @@ class ObjectIcons:
                 path = (r.get("inventory_icon_path") or "").lower()
                 if r.get("typeid") and path in where:
                     icons[r["typeid"]] = path
+                if r.get("typeid") and (r.get("mesh") or "").endswith(".m3g"):
+                    self._meshes[r["typeid"]] = r["mesh"]
         self._where, self._icons = where, icons
 
     def object_ids(self) -> set[str]:
         with self._lock:
             self._index()
             return set(self._icons or {})
+
+    def mesh(self, typeid: str) -> str:
+        with self._lock:
+            self._index()
+            return self._meshes.get(typeid, "")
 
     def image(self, typeid: str) -> Image.Image | None:
         with self._lock:
@@ -198,6 +215,8 @@ class SurfaceThumbs:
         self._lock = threading.Lock()
         self._rows: dict[str, dict] | None = None
         self._tex: dict[str, Path] | None = None
+        self._models: dict[str, tuple[Path, str]] | None = None   # file name -> (DataPush list, pack path)
+        self._no_model: set[str] = set()
 
     def _load(self) -> None:
         if self._rows is not None:
@@ -228,10 +247,13 @@ class SurfaceThumbs:
             img = surface_thumbnail(decode_sba_to_pil(path.read_bytes()), int(row.get("type") or 0))
         else:
             icon = self._icons.image(surface_id) if self._icons else None
-            if icon is None:
-                return None
-            img = icon.convert("RGBA")
-            img.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
+            if icon is not None:
+                img = icon.convert("RGBA")
+                img.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
+            else:
+                img = self._render_model(surface_id)
+                if img is None:
+                    return None
         buf = io.BytesIO()
         img.save(buf, "PNG", optimize=True)
         data = buf.getvalue()
@@ -240,3 +262,51 @@ class SurfaceThumbs:
         tmp.write_bytes(data)
         tmp.replace(cached)
         return data
+
+    def _model_bytes(self, name: str) -> bytes | None:
+        """The 5.26.1 DataPush copy of a model file, else an extracted v119 copy."""
+        if self._models is None:
+            models: dict[str, tuple[Path, str]] = {}
+            for lst in sorted((self._assets / "fm-0036").glob("*.txt")):
+                try:
+                    manifest = parse_asset_list_bytes(lst.read_bytes(), name=lst.name)
+                except (ValueError, struct.error):
+                    continue
+                for e in manifest.entries:
+                    if e.path.startswith("/published/models/") and e.path.endswith(".m3g"):
+                        models.setdefault(e.path.rsplit("/", 1)[-1], (lst, e.path))
+            self._models = models
+        hit = self._models.get(name)
+        if hit is not None:
+            data = read_pack_entries(hit[0], {hit[1]}).get(hit[1])
+            if data:
+                return data
+        for rel in _MODEL_ROOTS:
+            root = self._assets / rel
+            if root.is_dir():
+                for p in root.rglob(name):
+                    return p.read_bytes()
+        return None
+
+    def _render_model(self, typeid: str) -> Image.Image | None:
+        if not typeid.startswith("OBJECT_") or not self._icons or typeid in self._no_model:
+            return None
+        mesh = self._icons.mesh(typeid)
+        with self._lock:
+            self._load()
+            data = self._model_bytes(mesh) if mesh else None
+        tex = self._tex or {}
+
+        def texture(name: str) -> Image.Image | None:
+            path = tex.get(name.lower().removeprefix("texture_"))
+            return decode_sba_to_pil(path.read_bytes()).convert("RGBA") if path else None
+
+        img = None
+        if data:
+            try:
+                img = render_model_thumbnail(data, texture, THUMB_PX, **_MODEL_RENDER_OPTS.get(typeid, {}))
+            except (ValueError, struct.error, IndexError, KeyError):
+                img = None
+        if img is None:
+            self._no_model.add(typeid)
+        return img

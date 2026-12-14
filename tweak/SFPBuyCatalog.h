@@ -569,6 +569,13 @@ static void SFPThumbRelease(void *p) {
 }
 
 static void sfp_ThumbRender(void *p, void *arg) {
+    // The provider's model node (+0x3c) is added to the render world unchecked (vf 0x1c ->
+    // Group::addChild): null when the object's mesh has not loaded, which crashed at 0xcc0474
+    // (2.6.11 report). Skip the pass: the picture comes out empty and the catalog asks the server.
+    if (!p || !*(void **)((uint8_t *)p + 0x3c)) {
+        SFPAddonBreadcrumb("buythumb", "skipped render: no model");
+        return;
+    }
     SFPThumbJob *job = NULL;
     for (int i = 0; i < SFP_THUMB_MAX_INFLIGHT; i++) {
         if (sSFPThumbJobs[i].provider == p && !sSFPThumbJobs[i].pixels) { job = &sSFPThumbJobs[i]; break; }

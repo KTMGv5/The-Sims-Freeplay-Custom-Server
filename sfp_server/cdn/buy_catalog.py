@@ -29,6 +29,31 @@ _SURFACES = "/published/data/surfaces.sb"
 _SOURCES = {_OBJECTS, _ECONOMY, _STRINGS, _SURFACES}
 EXCLUDE_FROM_HOME_STORE_MASK = 1 << 27
 
+# EA shipped these with "*FIXME*" placeholder names (5.26.1 and v119 alike); named after
+# their colors to match the rest of the Faded Stucco set (META_01..04).
+_NAME_OVERRIDES = {
+    "WALL_INTERIOR_TILE_META_05": "Olive Faded Stucco Interior",
+    "WALL_INTERIOR_TILE_META_06": "Slate Faded Stucco Interior",
+    "WALL_INTERIOR_TILE_META_07": "Ochre Faded Stucco Interior",
+    "WALL_INTERIOR_TILE_META_08": "Gray Faded Stucco Interior",
+}
+_ID_PREFIXES = ("OBJECT_", "WALL_INTERIOR_", "WALL_EXTERIOR_", "WALL_", "FLOOR_", "ROOF_", "POOL_")
+
+
+def display_name(item_id: str, key: str, strings: dict[str, str]) -> str:
+    """English name; ids or EA placeholders ("*FIXME*", raw STRING_ keys) become readable."""
+    if item_id in _NAME_OVERRIDES:
+        return _NAME_OVERRIDES[item_id]
+    name = (strings.get(key) or "").strip() if key else ""
+    if name and "FIXME" not in name.upper() and not name.startswith("STRING_") and name != item_id:
+        return name
+    base = item_id
+    for pre in _ID_PREFIXES:
+        if base.startswith(pre):
+            base = base[len(pre):]
+            break
+    return " ".join(w.capitalize() for w in base.split("_") if w) or item_id
+
 
 def read_pack_entries(list_path: Path, wanted: set[str]) -> dict[str, bytes]:
     """Return the decompressed bytes of the `wanted` paths from one DataPush pack."""
@@ -73,7 +98,7 @@ def build_buy_catalog(
             continue
         e = eco.get(tid, {})
         key = r["description"]
-        item: dict[str, Any] = {"n": strings.get(key) or key or tid}
+        item: dict[str, Any] = {"n": display_name(tid, key, strings)}
         for src, dst in (("simoleons", "s"), ("lp", "lp"), ("sp", "sp"), ("unlock_level", "lvl")):
             v = int(e.get(src, 0) or 0)
             if v:
@@ -85,7 +110,7 @@ def build_buy_catalog(
         if sid in items:
             continue
         key = r.get("description") or ""
-        item = {"n": strings.get(key) or key or sid, "st": int(r.get("type") or 0)}
+        item = {"n": display_name(sid, key, strings), "st": int(r.get("type") or 0)}
         for src, dst in (("buy_price_simoleons", "s"), ("buy_price_lsp", "lp"), ("unlock_level", "lvl")):
             v = int(r.get(src, 0) or 0)
             if v:

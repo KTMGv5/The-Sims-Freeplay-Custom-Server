@@ -30,6 +30,8 @@
 #define SFP_BUY_UNLOCKED_ADDR   0x001e4be0UL   // unlocked(ot, uint32 *mask=0x1ff)
 #define SFP_BUY_SURF_ENUM_ADDR  0x004ab0c8UL   // build tabs: (vector<SurfaceData*> *out, catalog, mask*, uint sortFlag)
 #define SFP_BUY_SURF_TAP_ADDR   0x004adc18UL   // surface card tapped: (list, SurfaceData*) (apply, or unlock-early dialog)
+#define SFP_BUY_STARS_ADDR       0x001e50d0UL  // (ObjectType*): 1 = the stock card shows its quality stars
+#define SFP_OT_OFF_ECONOMY       0xb8          // ObjectEconomy*; int16 quality at +2 (1..5)
 #define SFP_BUY_SURF_LOCKED_ADDR 0x0024bf48UL  // (SurfaceData*): 1 = available (level/event met or bought early)
 #define SFP_SURF_OFF_ID         0x04U          // surfaceid Symbol (interned C string)
 #define SFP_SURF_OFF_COST       0x50U          // Cost record (same layout as objects)
@@ -71,6 +73,16 @@ static void *(*sSFPBuyNewMgr)(void) = NULL;
 static void (*sOrigBuySurfEnum)(void **out, void *catalog, uint32_t *mask, uint32_t flag) = NULL;
 static void (*sSFPBuySurfTap)(void *list, void *surf) = NULL;
 static int (*sSFPBuySurfAvailable)(void *surf) = NULL;
+static int (*sSFPBuyShowsStars)(void *ot) = NULL;
+
+// The stock card (0x4b8d88): stars only when 0x1e50d0 says so, quality from the economy record.
+static int SFPBuyStars(uint8_t *ot) {
+    if (!ot || !sSFPBuyShowsStars || sSFPBuyShowsStars(ot) != 1) return 0;
+    uint8_t *eco = *(uint8_t **)(ot + SFP_OT_OFF_ECONOMY);
+    if (!eco) return 0;
+    int q = *(int16_t *)(eco + 2);
+    return (q >= 1 && q <= 5) ? q : 0;
+}
 static void (*sSFPBuyMarkSeen)(void *mgr, uint32_t sym) = NULL;
 static void *(*sSFPBuyObjDb)(void) = NULL;
 static void *(*sSFPBuyGameInst)(void) = NULL;
@@ -234,6 +246,7 @@ static void sfp_BuyEnum(void **out, void *catalog, uint32_t *mask, void *sorter,
                                     [NSNumber numberWithUnsignedLong:(unsigned long)(uintptr_t)ot], @"ot",
                                     [NSNumber numberWithInt:0], @"inv",
                                     [NSNumber numberWithBool:!unlocked], @"locked",
+                                    [NSNumber numberWithInt:SFPBuyStars(ot)], @"q",
                                     nil]];
     }
     out[1] = out[0];   // the game now builds no cards (the vector is freed by capacity)
@@ -351,6 +364,7 @@ static NSArray *SFPBuyCollectInventory(uint32_t mask0, uint32_t mask1) {
                         [NSNumber numberWithInt:inv], @"inv",
                         [NSNumber numberWithBool:NO], @"locked",
                         [NSNumber numberWithBool:YES], @"owned",
+                        [NSNumber numberWithInt:SFPBuyStars(ot)], @"q",
                         nil]];
     }
     return out;
@@ -710,7 +724,8 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
         SFPVerifyWords4(slide + SFP_BUY_INV_COUNT_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd01cU) &&
         SFPVerifyWords4(slide + SFP_BUY_SURF_ENUM_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd030U) &&
         SFPVerifyWords4(slide + SFP_BUY_SURF_TAP_ADDR,   0xe92d40f0U, 0xe28d700cU, 0xe52d8004U, 0xe24dd00cU) &&
-        SFPVerifyWords4(slide + SFP_BUY_SURF_LOCKED_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe1a05000U, 0xe3a04001U);
+        SFPVerifyWords4(slide + SFP_BUY_SURF_LOCKED_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe1a05000U, 0xe3a04001U) &&
+        SFPVerifyWords4(slide + SFP_BUY_STARS_ADDR,       0xe92d40f0U, 0xe28d700cU, 0xe92d0500U, 0xe24dd024U);
     if (!ok) {
         SFPAddonBreadcrumb("buycat", "SKIPPED: binary mismatch");
         return 0;
@@ -730,6 +745,7 @@ static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn
     sSFPBuyInvCount  = (int (*)(void *, void *))(slide + SFP_BUY_INV_COUNT_ADDR);
     sSFPBuySurfTap    = (void (*)(void *, void *))(slide + SFP_BUY_SURF_TAP_ADDR);
     sSFPBuySurfAvailable = (int (*)(void *))(slide + SFP_BUY_SURF_LOCKED_ADDR);
+    sSFPBuyShowsStars    = (int (*)(void *))(slide + SFP_BUY_STARS_ADDR);
     hookFn((void *)(slide + SFP_BUY_LIST_DTOR_ADDR), (void *)sfp_BuyListDtor, (void **)&sOrigBuyListDtor);
     hookFn((void *)(slide + SFP_BUY_ENUM_ADDR), (void *)sfp_BuyEnum, (void **)&sOrigBuyEnum);
     hookFn((void *)(slide + SFP_BUY_SURF_ENUM_ADDR), (void *)sfp_BuySurfEnum, (void **)&sOrigBuySurfEnum);
@@ -1004,17 +1020,109 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 
 // ============================================================================
+// Seasonal theme (picked in /admin, read from /private/store-theme when buy mode opens)
+// ============================================================================
+static UIColor *sSFPThemeBg = nil, *sSFPThemeCard = nil, *sSFPThemeBorder = nil;
+static UIColor *sSFPThemeAccent = nil, *sSFPThemeText = nil;
+static NSString *sSFPThemeId = nil, *sSFPThemeBanner = nil;
+static NSArray *sSFPThemeFall = nil;
+static BOOL sSFPThemeFetching = NO;
+static CFAbsoluteTime sSFPThemeFetchedAt = 0;
+static NSString *const kSFPThemeChangedNote = @"SFPBuyThemeChanged";
+
+static UIColor *SFPThemeColor(id hex, float r, float g, float b) {
+    unsigned v = 0;
+    if ([hex isKindOfClass:[NSString class]] && [(NSString *)hex length] == 7 && [(NSString *)hex hasPrefix:@"#"] &&
+        [[NSScanner scannerWithString:[(NSString *)hex substringFromIndex:1]] scanHexInt:&v]) {
+        r = ((v >> 16) & 0xff) / 255.0f; g = ((v >> 8) & 0xff) / 255.0f; b = (v & 0xff) / 255.0f;
+    }
+    return [[UIColor colorWithRed:r green:g blue:b alpha:1.0f] retain];
+}
+
+static void SFPThemeApply(NSDictionary *t) {
+    [sSFPThemeBg release];     sSFPThemeBg     = SFPThemeColor([t objectForKey:@"bg"], 0.20f, 0.64f, 0.80f);
+    [sSFPThemeCard release];   sSFPThemeCard   = SFPThemeColor([t objectForKey:@"card"], 1.0f, 1.0f, 1.0f);
+    [sSFPThemeBorder release]; sSFPThemeBorder = SFPThemeColor([t objectForKey:@"border"], 0.80f, 0.86f, 0.92f);
+    [sSFPThemeAccent release]; sSFPThemeAccent = SFPThemeColor([t objectForKey:@"accent"], 0.10f, 0.50f, 0.20f);
+    [sSFPThemeText release];   sSFPThemeText   = SFPThemeColor([t objectForKey:@"text"], 0.13f, 0.20f, 0.30f);
+    id tid = [t objectForKey:@"id"], banner = [t objectForKey:@"banner"], fall = [t objectForKey:@"fall"];
+    [sSFPThemeId release];     sSFPThemeId     = [([tid isKindOfClass:[NSString class]] ? tid : @"default") copy];
+    [sSFPThemeBanner release]; sSFPThemeBanner = [([banner isKindOfClass:[NSString class]] ? banner : @"") copy];
+    NSMutableArray *glyphs = [NSMutableArray array];
+    if ([fall isKindOfClass:[NSArray class]]) {
+        for (id g in (NSArray *)fall) {
+            if ([g isKindOfClass:[NSString class]] && [(NSString *)g length] && [(NSString *)g length] <= 4 && [glyphs count] < 3)
+                [glyphs addObject:g];
+        }
+    }
+    [sSFPThemeFall release];   sSFPThemeFall   = [glyphs copy];
+}
+
+static void SFPThemeInit(void) {
+    if (sSFPThemeBg) return;
+    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"sfp_buy_theme"];
+    SFPThemeApply(saved ?: [NSDictionary dictionary]);
+}
+
+// At most once a minute; the last theme is kept on disk so the strip opens themed offline.
+static void SFPThemeRefresh(void) {
+    SFPThemeInit();
+    if (sSFPThemeFetching || (sSFPThemeFetchedAt > 0 && CFAbsoluteTimeGetCurrent() - sSFPThemeFetchedAt < 60.0)) return;
+    NSString *base = [[SFPHost() serverURL] description];
+    if ([base length] == 0) return;
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:[base length] - 1];
+    NSURL *url = [NSURL URLWithString:[base stringByAppendingString:@"/private/store-theme"]];
+    if (!url) return;
+    sSFPThemeFetching = YES;
+    sSFPThemeFetchedAt = CFAbsoluteTimeGetCurrent();
+    NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:15.0];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+            id json = (!err && code == 200 && data) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                sSFPThemeFetching = NO;
+                if (![json isKindOfClass:[NSDictionary class]]) return;
+                NSString *old = [[sSFPThemeId retain] autorelease];
+                SFPThemeApply(json);
+                [[NSUserDefaults standardUserDefaults] setObject:json forKey:@"sfp_buy_theme"];
+                SFPBuyTrace("theme %s", [sSFPThemeId UTF8String]);
+                if (![old isEqualToString:sSFPThemeId]) {
+                    [[NSNotificationCenter defaultCenter] postNotificationName:kSFPThemeChangedNote object:nil];
+                }
+            });
+        }];
+    [task resume];
+}
+
+static UIImage *SFPThemeGlyphImage(NSString *glyph) {
+    UIFont *font = [UIFont systemFontOfSize:22.0f];
+    NSDictionary *attrs = [NSDictionary dictionaryWithObjectsAndKeys:font, NSFontAttributeName,
+                           [UIColor whiteColor], NSForegroundColorAttributeName, nil];
+    CGSize sz = [glyph sizeWithAttributes:attrs];
+    if (sz.width < 1.0f || sz.height < 1.0f) return nil;
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    [glyph drawAtPoint:CGPointZero withAttributes:attrs];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+// ============================================================================
 // Search + sort (UI side, main thread)
 // ============================================================================
-enum { SFPBuySortGame = 0, SFPBuySortPriceLow, SFPBuySortPriceHigh, SFPBuySortName, SFPBuySortLevel, SFPBuySortCount };
+enum { SFPBuySortGame = 0, SFPBuySortPriceLow, SFPBuySortPriceHigh, SFPBuySortName, SFPBuySortLevel, SFPBuySortStars,
+       SFPBuySortCount };
 
 static NSString *SFPBuySortTitle(int mode) {
     switch (mode) {
-        case SFPBuySortPriceLow:  return @"Price: low";
-        case SFPBuySortPriceHigh: return @"Price: high";
-        case SFPBuySortName:      return @"Name: A-Z";
-        case SFPBuySortLevel:     return @"Level";
-        default:                  return @"Sort: game";
+        case SFPBuySortPriceLow:  return @"Lowest Price";
+        case SFPBuySortPriceHigh: return @"Highest Price";
+        case SFPBuySortName:      return @"Name (A-Z)";
+        case SFPBuySortLevel:     return @"Unlock Level";
+        case SFPBuySortStars:     return @"Best Quality";
+        default:                  return @"Featured";
     }
 }
 
@@ -1066,6 +1174,9 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         NSComparisonResult r = NSOrderedSame;
         if (mode == SFPBuySortName) {
             r = [SFPBuyItemName(x) localizedCaseInsensitiveCompare:SFPBuyItemName(y)];
+        } else if (mode == SFPBuySortStars) {
+            int qx = [[x objectForKey:@"q"] intValue], qy = [[y objectForKey:@"q"] intValue];
+            r = qx > qy ? NSOrderedAscending : (qx < qy ? NSOrderedDescending : NSOrderedSame);
         } else if (mode == SFPBuySortLevel) {
             long lx = [[[sSFPBuyNames objectForKey:[x objectForKey:@"id"]] objectForKey:@"lvl"] longValue];
             long ly = [[[sSFPBuyNames objectForKey:[y objectForKey:@"id"]] objectForKey:@"lvl"] longValue];
@@ -1098,6 +1209,7 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     UILabel *_price;
     UILabel *_badge;
     UILabel *_lock;
+    UILabel *_stars;
 }
 - (void)configureWithItem:(NSDictionary *)item info:(NSDictionary *)info;
 - (void)refreshThumbFor:(NSString *)tid;
@@ -1151,6 +1263,14 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         _lock.backgroundColor = [UIColor colorWithWhite:0.25f alpha:0.85f];
         _lock.textAlignment = NSTextAlignmentCenter;
         [bg addSubview:_lock];
+
+        _stars = [[UILabel alloc] initWithFrame:CGRectZero];
+        _stars.backgroundColor = [UIColor clearColor];
+        _stars.font = [UIFont systemFontOfSize:13.0f];
+        _stars.textAlignment = NSTextAlignmentLeft;
+        _stars.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
+        _stars.shadowOffset = CGSizeMake(0.0f, 1.0f);
+        [bg addSubview:_stars];
     }
     return self;
 }
@@ -1164,6 +1284,7 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     [_price release];
     [_badge release];
     [_lock release];
+    [_stars release];
     [super dealloc];
 }
 
@@ -1176,11 +1297,14 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     _price.frame = CGRectMake(5.0f, b.size.height - 18.0f, b.size.width - 10.0f, 16.0f);
     _lock.frame = CGRectMake(0.0f, 4.0f + side - 18.0f, b.size.width, 18.0f);
     _badge.frame = CGRectMake(b.size.width - 34.0f, 6.0f, 28.0f, 20.0f);
+    _stars.frame = CGRectMake(6.0f, 4.0f, b.size.width - 44.0f, 16.0f);
 }
 
 - (void)setChosen:(BOOL)chosen {
-    self.contentView.layer.borderWidth = chosen ? 3.0f : 0.0f;
-    self.contentView.layer.borderColor = [UIColor colorWithRed:1.0f green:0.84f blue:0.2f alpha:1.0f].CGColor;
+    BOOL themed = sSFPThemeId && ![sSFPThemeId isEqualToString:@"default"];
+    self.contentView.layer.borderWidth = chosen ? 3.0f : (themed ? 1.5f : 0.0f);
+    self.contentView.layer.borderColor = chosen ? [UIColor colorWithRed:1.0f green:0.84f blue:0.2f alpha:1.0f].CGColor
+                                                : sSFPThemeBorder.CGColor;
 }
 
 - (void)refreshThumbFor:(NSString *)tid {
@@ -1196,6 +1320,11 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     _thumb.image = SFPThumbFor(tid, ot, [[item objectForKey:@"surf"] boolValue] || [[info objectForKey:@"ic"] boolValue]);
     NSString *name = [info objectForKey:@"n"];
     _name.text = ([name length] ? name : SFPBuyPrettyId(tid));
+    if (sSFPThemeCard) {
+        self.contentView.backgroundColor = [sSFPThemeCard colorWithAlphaComponent:0.96f];
+        _name.textColor = sSFPThemeText;
+        _price.textColor = sSFPThemeAccent;
+    }
     NSArray *gp = [item objectForKey:@"gp"];
     if ([[item objectForKey:@"owned"] boolValue]) _price.text = @"In inventory";
     else _price.text = (info || gp) ? SFPBuyPriceText(info, gp) : @"";
@@ -1205,6 +1334,23 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     BOOL locked = [[item objectForKey:@"locked"] boolValue];
     long lvl = [[info objectForKey:@"lvl"] longValue];
     _lock.hidden = !locked;
+    // Quality stars like the stock card: filled stars of 3 (quality 4-5 shows them all filled).
+    int q = [[item objectForKey:@"q"] intValue];
+    if (q > 0) {
+        int total = q > 3 ? q : 3;
+        NSMutableAttributedString *st = [[[NSMutableAttributedString alloc] init] autorelease];
+        for (int k = 0; k < total; k++) {
+            UIColor *c = k < q ? [UIColor colorWithRed:1.0f green:0.78f blue:0.10f alpha:1.0f]
+                               : [UIColor colorWithWhite:0.75f alpha:1.0f];
+            [st appendAttributedString:[[[NSAttributedString alloc] initWithString:@"\u2605"
+                attributes:[NSDictionary dictionaryWithObject:c forKey:NSForegroundColorAttributeName]] autorelease]];
+        }
+        _stars.attributedText = st;
+        _stars.hidden = NO;
+    } else {
+        _stars.attributedText = nil;
+        _stars.hidden = YES;
+    }
     _lock.text = lvl > 0 ? [NSString stringWithFormat:@"Level %ld", lvl] : @"Locked";
     self.contentView.alpha = locked ? 0.65f : 1.0f;
 }
@@ -1219,6 +1365,9 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     UILabel *_empty;
     int _sortMode;
     CGFloat _kbTop;             // top of the keyboard in window coords, 0 when it is down
+    UILabel *_banner;           // theme banner, a tab on the strip's top edge
+    CAEmitterLayer *_fall;      // theme decorations drifting down over the strip
+    NSString *_appliedTheme;
     int32_t _gen;
     BOOL _haveItems;
     BOOL _listVisible;
@@ -1296,7 +1445,24 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         _empty.hidden = YES;
         [self addSubview:_empty];
 
+        _banner = [[UILabel alloc] initWithFrame:CGRectZero];
+        _banner.font = [UIFont boldSystemFontOfSize:13.0f];
+        _banner.textColor = [UIColor whiteColor];
+        _banner.textAlignment = NSTextAlignmentCenter;
+        _banner.layer.cornerRadius = 6.0f;
+        _banner.clipsToBounds = YES;
+        _banner.hidden = YES;
+        [self addSubview:_banner];
+
+        _fall = [[CAEmitterLayer layer] retain];
+        _fall.emitterShape = kCAEmitterLayerLine;
+        _fall.renderMode = kCAEmitterLayerUnordered;
+        _fall.masksToBounds = YES;
+        _fall.birthRate = 0.0f;
+        [self.layer addSublayer:_fall];
+
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(applyTheme) name:kSFPThemeChangedNote object:nil];
         [nc addObserver:self selector:@selector(keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
         [nc addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
     }
@@ -1311,14 +1477,62 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     [_search release];
     [_sort release];
     [_empty release];
+    [_banner release];
+    [_fall release];
+    [_appliedTheme release];
     [super dealloc];
+}
+
+- (void)applyTheme {
+    SFPThemeInit();
+    self.backgroundColor = sSFPThemeBg;
+    _banner.backgroundColor = sSFPThemeBg;
+    _banner.text = sSFPThemeBanner;
+    _banner.hidden = ([sSFPThemeBanner length] == 0);
+    [_sort setTitleColor:sSFPThemeText forState:UIControlStateNormal];
+    if (![_appliedTheme isEqualToString:sSFPThemeId]) {
+        [_appliedTheme release];
+        _appliedTheme = [sSFPThemeId copy];
+        NSMutableArray *cells = [NSMutableArray array];
+        for (NSString *g in sSFPThemeFall) {
+            UIImage *img = SFPThemeGlyphImage(g);
+            if (!img) continue;
+            CAEmitterCell *c = [CAEmitterCell emitterCell];
+            c.contents = (id)img.CGImage;
+            c.birthRate = 0.5f;
+            c.lifetime = 14.0f;
+            c.velocity = 22.0f;
+            c.velocityRange = 10.0f;
+            c.emissionLongitude = (CGFloat)M_PI;       // straight down (layer y grows downward)
+            c.emissionRange = (CGFloat)(M_PI / 8.0);
+            c.spin = 0.0f;
+            c.spinRange = 1.2f;
+            c.scale = 0.55f;
+            c.scaleRange = 0.2f;
+            c.alphaSpeed = -0.03f;
+            [cells addObject:c];
+        }
+        _fall.emitterCells = cells;
+    }
+    [_cv reloadData];
+    [self layoutFall];
+}
+
+- (void)layoutFall {
+    CGRect b = self.bounds;
+    _fall.frame = b;
+    _fall.emitterPosition = CGPointMake(b.size.width * 0.5f, -10.0f);
+    _fall.emitterSize = CGSizeMake(b.size.width, 1.0f);
+    BOOL on = !self.hidden && [_fall.emitterCells count] > 0;
+    _fall.birthRate = on ? 1.0f : 0.0f;
 }
 
 - (void)rebuildShown {
     [_shown release];
     _shown = [SFPBuyFilterSort(_items, _search.text, _sortMode) retain];
     _empty.hidden = !([_shown count] == 0 && [_items count] > 0);
-    _search.placeholder = [_items count] ? [NSString stringWithFormat:@"Search %lu", (unsigned long)[_items count]] : @"Search";
+    _search.placeholder = [_items count] ? [NSString stringWithFormat:@"Search %lu items", (unsigned long)[_items count]]
+                                         : @"Search items";
 }
 
 - (void)refilter {
@@ -1398,6 +1612,13 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     _sort.frame = CGRectMake(gap, top + rowH + gap, cw, rowH);
     _cv.frame = CGRectMake(cw + gap, 0.0f, self.bounds.size.width - cw - gap, h);
     _empty.frame = _cv.frame;
+    if (!_banner.hidden) {
+        CGSize bs = [_banner.text sizeWithAttributes:[NSDictionary dictionaryWithObject:_banner.font forKey:NSFontAttributeName]];
+        CGFloat bw = MIN(self.bounds.size.width - 16.0f, ceilf(bs.width) + 24.0f);
+        _banner.frame = CGRectMake(floorf((self.bounds.size.width - bw) * 0.5f), -20.0f, bw, 26.0f);
+        [self sendSubviewToBack:_banner];   // its rounded bottom tucks behind the strip
+    }
+    [self layoutFall];
     UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)_cv.collectionViewLayout;
     CGFloat cellH = h - 16.0f;
     fl.sectionInset = UIEdgeInsetsMake(8.0f, 8.0f, 8.0f, 8.0f);
@@ -1411,9 +1632,14 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         SFPBuyTrace("ui show=%d have=%d listVis=%d tapSup=%d gen=%d", (int)show, (int)_haveItems, (int)_listVisible,
                     (int)_suppressedByTap, (int)_gen);
     }
+    if (show && self.hidden) {
+        SFPThemeRefresh();
+        [self applyTheme];
+    }
     if (show) [self layoutInWindow];
     else if ([_search isFirstResponder]) [_search resignFirstResponder];
     self.hidden = !show;
+    [self layoutFall];
 }
 
 - (void)setItems:(NSArray *)items gen:(int32_t)gen {

@@ -66,6 +66,7 @@ from sfp_server.scheduler import (
     write_rolling_backup,
 )
 from sfp_server.storage import VALID_ACCOUNT_ROLES, ServerStorage
+from sfp_server.store_theme import resolve_store_theme, set_store_theme_choice, theme_options
 from sfp_server.ui_compat import apply_ui_classes
 from sfp_server.vpn.routes import require_local_access
 
@@ -119,6 +120,10 @@ STOCK_5261_PACKS: tuple[dict[str, Any], ...] = (
         "description": "Bridging PVRTC textures",
     },
 )
+
+
+class StoreThemeRequest(BaseModel):
+    theme: str
 
 
 class TimeControlRequest(BaseModel):
@@ -1323,6 +1328,18 @@ def create_admin_router(
             state,
         )
         return {"ok": True, **state, "android_datapush": android_dp}
+
+    @router.get("/admin/store-theme")
+    async def admin_get_store_theme() -> dict[str, Any]:
+        return {"options": theme_options(), **resolve_store_theme(storage)}
+
+    @router.post("/admin/store-theme")
+    async def admin_set_store_theme(body: StoreThemeRequest) -> dict[str, Any]:
+        try:
+            set_store_theme_choice(storage, body.theme)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "options": theme_options(), **resolve_store_theme(storage)}
 
     @router.post("/admin/db/cleanup")
     async def admin_db_cleanup(body: DbCleanupRequest | None = None) -> dict[str, Any]:

@@ -999,6 +999,32 @@
   <section class="tab-panel" id="tab-tweaks">
     <div class="card">
       <div class="card-header">
+        <h2>Buy Catalog Theme</h2>
+        <div class="card-header-actions">
+          <span class="mono muted" id="st-status-lbl">Loading...</span>
+        </div>
+      </div>
+      <p class="muted" style="font-size:12px;margin-top:6px">
+        Seasonal look for the tweak's <b>Fast buy catalog</b> (colors, a banner and falling decorations). Players see it the next time they open buy mode. Only the catalog strip changes, not the game or saves.
+      </p>
+      <div class="split-2" style="margin-top:12px">
+        <div class="col">
+          <label for="st-theme">Theme</label>
+          <select id="st-theme" onchange="saveStoreTheme()"></select>
+        </div>
+        <div class="col">
+          <label>Preview</label>
+          <div id="st-preview" style="border-radius:6px;padding:10px;display:flex;gap:8px;align-items:center;min-height:64px">
+            <div id="st-prev-card" style="border-radius:8px;border:2px solid;width:64px;height:48px;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:12px">&sect;600</div>
+            <div id="st-prev-banner" style="font-weight:bold;color:#fff;font-size:14px"></div>
+            <div id="st-prev-fall" style="font-size:18px;margin-left:auto"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <h2>Server-Wide Weather Control (All Connected Clients)</h2>
         <div class="card-header-actions">
           <span class="mono muted" id="ww-status-lbl">Loading...</span>
@@ -2931,6 +2957,7 @@ function refreshAll() {
   loadSaves();
   loadCrashes();
   loadPerfLogs();
+  loadStoreTheme();
   loadWorldWeather();
   loadWeatherSchedule();
   loadDailyRewards();
@@ -3361,6 +3388,42 @@ function renderWorldWeatherState(ww) {
   var wwSub = document.getElementById("stat-weather-sub");
   if (wwEl) wwEl.textContent = ww.enabled ? (fmtWeatherLabel(ww.weather) + " · " + fmtTodLabel(ww.time_of_day)) : "Local Auto";
   if (wwSub) wwSub.textContent = ww.enabled ? ("Sync ACTIVE (rev " + (ww.revision || 0) + ")") : ("Server off (rev " + (ww.revision || 0) + ")");
+}
+
+function renderStoreTheme(d) {
+  var sel = document.getElementById("st-theme");
+  if (!sel || !d) return;
+  if (d.options && sel.options.length !== d.options.length) {
+    sel.innerHTML = "";
+    d.options.forEach(function(o) {
+      var opt = document.createElement("option");
+      opt.value = o.id; opt.textContent = o.label;
+      sel.appendChild(opt);
+    });
+  }
+  sel.value = d.choice;
+  document.getElementById("st-status-lbl").textContent = "Showing: " + (d.label || d.id);
+  document.getElementById("st-preview").style.background = d.bg;
+  var card = document.getElementById("st-prev-card");
+  card.style.background = d.card; card.style.borderColor = d.border; card.style.color = d.accent;
+  document.getElementById("st-prev-banner").textContent = d.banner || "";
+  document.getElementById("st-prev-fall").textContent = (d.fall || []).join(" ");
+}
+
+function loadStoreTheme() {
+  api("/admin/store-theme", {}, function(err, data) {
+    if (err || !data) return;
+    renderStoreTheme(data);
+  });
+}
+
+function saveStoreTheme() {
+  var v = document.getElementById("st-theme").value;
+  api("/admin/store-theme", { method: "POST", body: JSON.stringify({ theme: v }) }, function(err, res) {
+    if (err) return toast(err.message, true);
+    renderStoreTheme(res);
+    toast("Buy catalog theme: " + (res.choice === "auto" ? "Auto (" + res.label + ")" : res.label));
+  });
 }
 
 function loadWorldWeather() {

@@ -20,6 +20,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from sfp_server.store_theme import resolve_store_theme
 from sfp_server.cdn.buy_catalog import BuyCatalogCache
 from sfp_server.cdn.buy_thumbs import ObjectIcons, SurfaceThumbs
 from sfp_server.cdn.game_tweaks import get_world_weather
@@ -625,6 +626,13 @@ def create_private_router(
             return Response(status_code=304, headers=headers)
         headers["Content-Encoding"] = "gzip"
         return Response(content=gz, media_type="application/json", headers=headers)
+
+    @router.get("/private/store-theme")
+    async def private_store_theme(request: Request) -> dict[str, Any]:
+        """Seasonal look for the native buy catalog, picked in /admin."""
+        theme = resolve_store_theme(storage)
+        request.state.capture_note = f"Store theme {theme['id']}"
+        return theme
 
     @router.get("/private/buy-thumb/{surface_id}.png", response_model=None)
     async def private_buy_thumb(surface_id: str, request: Request) -> Response:

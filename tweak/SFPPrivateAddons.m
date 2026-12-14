@@ -29,7 +29,7 @@
 #import "SFPAddonAPI.h"
 
 #ifndef SFP_TWEAK_VERSION
-#define SFP_TWEAK_VERSION "2.6.11" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#define SFP_TWEAK_VERSION "2.6.12" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
 #endif
 #ifndef SFP_ADDONS_BUILD_VERSION
 #define SFP_ADDONS_BUILD_VERSION SFP_TWEAK_VERSION

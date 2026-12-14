@@ -13,7 +13,7 @@
 #import <UIKit/UIKit.h>
 
 #ifndef SFP_TWEAK_VERSION
-#define SFP_TWEAK_VERSION "2.6.11" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
+#define SFP_TWEAK_VERSION "2.6.12" /* build.sh passes -DSFP_TWEAK_VERSION from VER */
 #endif
 #define SFP_ADDON_API_VERSION 4
 

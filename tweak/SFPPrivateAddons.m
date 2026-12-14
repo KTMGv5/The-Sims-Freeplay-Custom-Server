@@ -371,6 +371,35 @@ typedef void (*SFPAnimSampleFn)(void *cursor);
 static SFPAnimSampleFn sOrigAnimSample = NULL;
 static volatile int32_t sSFPAnimSkips = 0;
 
+static BOOL sfp_addon_safe_read32(uint32_t addr, uint32_t *out);
+
+// An animation source keeps its file path at +0x70 as an engine string {begin, end, cap}.
+// Copies the file name (after the last '/') into `out` with checked reads; "?" if unreadable.
+static void sfp_anim_source_name(const uint8_t *src, char *out, uint32_t cap) {
+    uint32_t b = 0, e = 0, w = 0, n = 0;
+    out[0] = '?';
+    out[1] = 0;
+    if (!src || cap < 8 || !sfp_addon_safe_read32((uint32_t)(uintptr_t)(src + 0x70), &b) ||
+        !sfp_addon_safe_read32((uint32_t)(uintptr_t)(src + 0x74), &e) || e <= b || e - b > 256U) {
+        return;
+    }
+    uint32_t start = b;
+    for (uint32_t a = b; a < e; a++) {
+        if ((a & 3U) == 0 || a == b) {
+            if (!sfp_addon_safe_read32(a & ~3U, &w)) return;
+        }
+        if ((char)(w >> ((a & 3U) * 8)) == '/') start = a + 1;
+    }
+    for (uint32_t a = start; a < e && n < cap - 1; a++) {
+        if ((a & 3U) == 0 || a == start) {
+            if (!sfp_addon_safe_read32(a & ~3U, &w)) break;
+        }
+        char ch = (char)(w >> ((a & 3U) * 8));
+        out[n++] = (ch >= 32 && ch < 127) ? ch : '.';
+    }
+    out[n] = 0;
+}
+
 // 0x00e64a84 resets a cursor onto its source (called from InterleavedAnimationSource vf5
 // 0x00e65a68 on attach). It reads the source's snapshot pointer at +0x98, which vf5 set to
 // buffer(+0xa0)->data(+0xc) + offset(+0x8c); +0x9c likewise uses +0x90. 2.6.12 report: +0x98
@@ -393,8 +422,9 @@ static void sfp_AnimReset(void *cursor) {
         if (data && (*p98 != want98 || *p9c != want9c)) {
             int32_t k = OSAtomicIncrement32Barrier(&sSFPAnimRepairs);
             if (k <= 3 || (k & 255) == 0) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "repaired src=%p +98 %x->%x +9c %x->%x (#%d)", (void *)src,
+                char msg[192], name[64];
+                sfp_anim_source_name(src, name, sizeof(name));
+                snprintf(msg, sizeof(msg), "repaired %s src=%p +98 %x->%x +9c %x->%x (#%d)", name, (void *)src,
                          (unsigned)*p98, (unsigned)want98, (unsigned)*p9c, (unsigned)want9c, (int)k);
                 SFPAddonBreadcrumb("anim_guard", msg);
             }
@@ -437,9 +467,10 @@ static void sfp_AnimSample(void *cursor) {
         if (bad) {
             int32_t k = OSAtomicIncrement32Barrier(&sSFPAnimSkips);
             if (k <= 3 || (k & 255) == 0) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "skipped bad cursor=%p src=%p tbl=%p n=%d off=%x stride=%x (#%d)",
-                         cursor, (const void *)src, (const void *)tbl, (int)n, (unsigned)badOff,
+                char msg[192], name[64];
+                sfp_anim_source_name(src, name, sizeof(name));
+                snprintf(msg, sizeof(msg), "skipped %s cursor=%p src=%p tbl=%p n=%d off=%x stride=%x (#%d)",
+                         name, cursor, (const void *)src, (const void *)tbl, (int)n, (unsigned)badOff,
                          (unsigned)badStride, (int)k);
                 SFPAddonBreadcrumb("anim_guard", msg);
             }

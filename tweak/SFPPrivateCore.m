@@ -2445,33 +2445,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     [_accountTabView addSubview:diagCard];
     ay += 84.0f;
 
-    // Fast buy catalog (implemented in Addons; shared NSUserDefaults key)
-    UIView *buyCard = SFPMaterialMakeCard(CGRectMake(pad, ay, innerW, 74.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
-    [buyCard addSubview:SFPMaterialMakeEyebrow(@"BUY MODE", CGRectMake(14.0f, 9.0f, innerW - 90.0f, 14.0f), SFP_M3_ON_SURFACE_VAR_HEX)];
-    UILabel *buyTitle = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 25.0f, innerW - 90.0f, 18.0f)];
-    buyTitle.backgroundColor = [UIColor clearColor];
-    buyTitle.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_HEX, 1.0f);
-    buyTitle.font = [UIFont boldSystemFontOfSize:13.0f];
-    buyTitle.text = @"Fast buy catalog (beta)";
-    [buyCard addSubview:buyTitle];
-    [buyTitle release];
-    UILabel *buySub = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 43.0f, innerW - 90.0f, 26.0f)];
-    buySub.backgroundColor = [UIColor clearColor];
-    buySub.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_MUTED_HEX, 1.0f);
-    buySub.font = [UIFont systemFontOfSize:10.0f];
-    buySub.numberOfLines = 2;
-    buySub.text = @"Smooth scrolling in big categories. Text cards for now, no pictures yet.";
-    [buyCard addSubview:buySub];
-    [buySub release];
-    UISwitch *buySwitch = [[[UISwitch alloc] init] autorelease];
-    CGSize bsz = buySwitch.frame.size;
-    buySwitch.frame = CGRectMake(innerW - bsz.width - 14.0f, (74.0f - bsz.height) * 0.5f, bsz.width, bsz.height);
-    buySwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"sfp_native_buy_catalog"];
-    [buySwitch addTarget:self action:@selector(onBuyCatalogSwitch:) forControlEvents:UIControlEventValueChanged];
-    [buyCard addSubview:buySwitch];
-    [_accountTabView addSubview:buyCard];
-    ay += 84.0f;
-
     _accountContentH = ay + 6.0f;
     _accountTabView.frame = CGRectMake(0.0f, 0.0f, w, _accountContentH);
 
@@ -2541,15 +2514,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     [m setHUDStatus:(sw.on ? @"Diagnostics on: thank you!" : @"Diagnostics off: server copies deleted")
            duration:3.0
             isError:NO];
-}
-
-- (void)onBuyCatalogSwitch:(UISwitch *)sw {
-    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:@"sfp_native_buy_catalog"];
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"SFPNativeBuyCatalogChanged" object:nil];
-    [[SFPPrivateManager shared] setHUDStatus:(sw.on ? @"Fast buy catalog on: reopen a buy category"
-                                                    : @"Stock buy catalog: reopen a buy category")
-                                    duration:3.0
-                                     isError:NO];
 }
 
 - (void)onSwitchAccount {

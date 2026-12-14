@@ -59,7 +59,6 @@
 #define SFP_VT_SCROLLABLE       0x0121c69cUL   // im::app::Scrollable (unslid first-slot vtable)
 #define SFP_BUY_MAX_ITEMS       4096U
 
-static NSString *const kSFPPrefNativeBuyCatalog = @"sfp_native_buy_catalog";
 
 typedef void (*SFPBuyPopulateFn)(void *list, uint32_t *mask, int flag);
 typedef void (*SFPBuyEnumFn)(void **out, void *catalog, uint32_t *mask, void *sorter, int opts);
@@ -198,9 +197,10 @@ static void SFPBuyChainString(void *list, char *out, size_t cap) {
 }
 static void SFPBuyCatalogPostVisible(BOOL visible, int32_t gen);
 
+// The fast catalog is the buy UI now (no switch). The stock list still takes over when the
+// prologue checks fail (another game build) or a tab has no enumerator (event items).
 static BOOL SFPBuyCatalogEnabledPref(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kSFPPrefNativeBuyCatalog];
-    return v ? [v boolValue] : NO;   // off by default until thumbnails land (stage 2)
+    return YES;
 }
 
 // On screen = the list and every ancestor have their visible flag set, except the list's
@@ -1446,11 +1446,14 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         [self addSubview:_empty];
 
         _banner = [[UILabel alloc] initWithFrame:CGRectZero];
-        _banner.font = [UIFont boldSystemFontOfSize:13.0f];
+        _banner.font = [UIFont boldSystemFontOfSize:12.0f];
+        _banner.adjustsFontSizeToFitWidth = YES;
+        _banner.minimumScaleFactor = 0.6f;
+        _banner.backgroundColor = [UIColor clearColor];
+        _banner.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.4f];
+        _banner.shadowOffset = CGSizeMake(0.0f, 1.0f);
         _banner.textColor = [UIColor whiteColor];
         _banner.textAlignment = NSTextAlignmentCenter;
-        _banner.layer.cornerRadius = 6.0f;
-        _banner.clipsToBounds = YES;
         _banner.hidden = YES;
         [self addSubview:_banner];
 
@@ -1459,7 +1462,7 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
         _fall.renderMode = kCAEmitterLayerUnordered;
         _fall.masksToBounds = YES;
         _fall.birthRate = 0.0f;
-        [self.layer addSublayer:_fall];
+        [self.layer insertSublayer:_fall atIndex:0];   // behind the cards and controls
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(applyTheme) name:kSFPThemeChangedNote object:nil];
@@ -1486,7 +1489,6 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
 - (void)applyTheme {
     SFPThemeInit();
     self.backgroundColor = sSFPThemeBg;
-    _banner.backgroundColor = sSFPThemeBg;
     _banner.text = sSFPThemeBanner;
     _banner.hidden = ([sSFPThemeBanner length] == 0);
     [_sort setTitleColor:sSFPThemeText forState:UIControlStateNormal];
@@ -1606,18 +1608,16 @@ static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
     // Search box over the sort button, in a column left of the items.
     BOOL pad = (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad);
     CGFloat cw = pad ? 130.0f : 96.0f, gap = 8.0f;
-    CGFloat rowH = MIN(34.0f, floorf((h - 3.0f * gap) * 0.5f));
-    CGFloat top = floorf((h - 2.0f * rowH - gap) * 0.5f);
+    // The theme banner sits on top of the column, inside the strip (not over the game's tabs).
+    CGFloat bannerH = _banner.hidden ? 0.0f : 18.0f;
+    CGFloat rowH = MIN(34.0f, floorf((h - 3.0f * gap - bannerH) * 0.5f));
+    CGFloat top = floorf((h - 2.0f * rowH - gap - bannerH) * 0.5f);
+    _banner.frame = CGRectMake(gap, top, cw, bannerH);
+    top += bannerH;
     _search.frame = CGRectMake(gap, top, cw, rowH);
     _sort.frame = CGRectMake(gap, top + rowH + gap, cw, rowH);
     _cv.frame = CGRectMake(cw + gap, 0.0f, self.bounds.size.width - cw - gap, h);
     _empty.frame = _cv.frame;
-    if (!_banner.hidden) {
-        CGSize bs = [_banner.text sizeWithAttributes:[NSDictionary dictionaryWithObject:_banner.font forKey:NSFontAttributeName]];
-        CGFloat bw = MIN(self.bounds.size.width - 16.0f, ceilf(bs.width) + 24.0f);
-        _banner.frame = CGRectMake(floorf((self.bounds.size.width - bw) * 0.5f), -20.0f, bw, 26.0f);
-        [self sendSubviewToBack:_banner];   // its rounded bottom tucks behind the strip
-    }
     [self layoutFall];
     UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)_cv.collectionViewLayout;
     CGFloat cellH = h - 16.0f;

@@ -44,6 +44,8 @@ _MAX_PACK_BYTES = 20_000_000
 # Per-object camera for model renders (default: three-quarter view of the whole model).
 _MODEL_RENDER_OPTS: dict[str, dict] = {
     "OBJECT_OWL_ON_PERCH": {"skinned_only": True, "yaw": 25.0, "pitch": 15.0},
+    # A CAS character (cas_livingteddybear.sb) with no `mesh` of its own: same bear as the toy.
+    "OBJECT_AUTONOMOUS_TEDDYBEAR": {"mesh": "object_teddybear.m3g", "yaw": 20.0, "pitch": 15.0},
 }
 _MODEL_ROOTS = ("data-rip/published/models", "119.0.286149 (android)/cache/published/models")
 _TEXTURE_ROOTS = (
@@ -291,7 +293,8 @@ class SurfaceThumbs:
     def _render_model(self, typeid: str) -> Image.Image | None:
         if not typeid.startswith("OBJECT_") or not self._icons or typeid in self._no_model:
             return None
-        mesh = self._icons.mesh(typeid)
+        opts = dict(_MODEL_RENDER_OPTS.get(typeid, {}))
+        mesh = opts.pop("mesh", "") or self._icons.mesh(typeid)
         with self._lock:
             self._load()
             data = self._model_bytes(mesh) if mesh else None
@@ -304,7 +307,7 @@ class SurfaceThumbs:
         img = None
         if data:
             try:
-                img = render_model_thumbnail(data, texture, THUMB_PX, **_MODEL_RENDER_OPTS.get(typeid, {}))
+                img = render_model_thumbnail(data, texture, THUMB_PX, **opts)
             except (ValueError, struct.error, IndexError, KeyError):
                 img = None
         if img is None:

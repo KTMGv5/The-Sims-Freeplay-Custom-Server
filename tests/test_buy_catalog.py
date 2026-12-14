@@ -176,10 +176,9 @@ def test_server_draws_objects_the_game_cannot(tmp_path: Path) -> None:
 
     icons = ObjectIcons(_CDN.parent)
     thumbs = SurfaceThumbs(_CDN.parent, tmp_path, icons=icons)
-    for tid in ("OBJECT_OWL_ON_PERCH", "OBJECT_GUITAR"):
+    for tid in ("OBJECT_OWL_ON_PERCH", "OBJECT_GUITAR", "OBJECT_AUTONOMOUS_TEDDYBEAR"):
         data = thumbs.png(tid)
         assert data and data.startswith(b"\x89PNG"), tid
         img = Image.open(io.BytesIO(data)).convert("RGBA")
         opaque = sum(1 for a in img.getchannel("A").getdata() if a > 0)
         assert img.size == (160, 160) and 0.1 < opaque / (160 * 160) < 0.95, (tid, opaque)
-    assert thumbs.png("OBJECT_AUTONOMOUS_TEDDYBEAR") is None   # no model file: still no picture

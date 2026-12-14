@@ -1004,6 +1004,91 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 
 // ============================================================================
+// Search + sort (UI side, main thread)
+// ============================================================================
+enum { SFPBuySortGame = 0, SFPBuySortPriceLow, SFPBuySortPriceHigh, SFPBuySortName, SFPBuySortLevel, SFPBuySortCount };
+
+static NSString *SFPBuySortTitle(int mode) {
+    switch (mode) {
+        case SFPBuySortPriceLow:  return @"Price: low";
+        case SFPBuySortPriceHigh: return @"Price: high";
+        case SFPBuySortName:      return @"Name: A-Z";
+        case SFPBuySortLevel:     return @"Level";
+        default:                  return @"Sort: game";
+    }
+}
+
+static NSString *SFPBuyItemName(NSDictionary *item) {
+    NSString *tid = [item objectForKey:@"id"];
+    NSString *n = [[sSFPBuyNames objectForKey:tid] objectForKey:@"n"];
+    return [n length] ? n : SFPBuyPrettyId(tid);
+}
+
+// Simoleons first (by amount), then LP, then SP prices; the game's own price when it gave one.
+static void SFPBuyItemPrice(NSDictionary *item, int *tier, long *amount) {
+    NSDictionary *info = [sSFPBuyNames objectForKey:[item objectForKey:@"id"]];
+    long s = [[info objectForKey:@"s"] longValue], lp = [[info objectForKey:@"lp"] longValue];
+    long sp = [[info objectForKey:@"sp"] longValue];
+    NSArray *gp = [item objectForKey:@"gp"];
+    if ([gp count] == 3) {
+        s = [[gp objectAtIndex:0] longValue];
+        lp = [[gp objectAtIndex:1] longValue];
+        sp = [[gp objectAtIndex:2] longValue];
+    }
+    if (sp > 0)      { *tier = 2; *amount = sp; }
+    else if (lp > 0) { *tier = 1; *amount = lp; }
+    else             { *tier = 0; *amount = s; }
+}
+
+static NSArray *SFPBuyFilterSort(NSArray *items, NSString *query, int mode) {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:[items count]];
+    NSMutableArray *order = [NSMutableArray arrayWithCapacity:[items count]];
+    NSString *q = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSStringCompareOptions opts = NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch;
+    NSUInteger i = 0;
+    for (NSDictionary *item in items) {
+        NSUInteger pos = i++;
+        if ([q length]) {
+            NSString *n = SFPBuyItemName(item);
+            if ([n rangeOfString:q options:opts].location == NSNotFound &&
+                [[item objectForKey:@"id"] rangeOfString:q options:opts].location == NSNotFound) continue;
+        }
+        [out addObject:item];
+        [order addObject:[NSNumber numberWithUnsignedInteger:pos]];
+    }
+    if (mode == SFPBuySortGame || [out count] < 2) return out;
+    // Sort indices so ties keep the game's order.
+    NSUInteger n = [out count];
+    NSMutableArray *idx = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger k = 0; k < n; k++) [idx addObject:[NSNumber numberWithUnsignedInteger:k]];
+    [idx sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        NSDictionary *x = [out objectAtIndex:[a unsignedIntegerValue]], *y = [out objectAtIndex:[b unsignedIntegerValue]];
+        NSComparisonResult r = NSOrderedSame;
+        if (mode == SFPBuySortName) {
+            r = [SFPBuyItemName(x) localizedCaseInsensitiveCompare:SFPBuyItemName(y)];
+        } else if (mode == SFPBuySortLevel) {
+            long lx = [[[sSFPBuyNames objectForKey:[x objectForKey:@"id"]] objectForKey:@"lvl"] longValue];
+            long ly = [[[sSFPBuyNames objectForKey:[y objectForKey:@"id"]] objectForKey:@"lvl"] longValue];
+            r = lx < ly ? NSOrderedAscending : (lx > ly ? NSOrderedDescending : NSOrderedSame);
+        } else {
+            int tx, ty; long ax, ay;
+            SFPBuyItemPrice(x, &tx, &ax);
+            SFPBuyItemPrice(y, &ty, &ay);
+            if (tx != ty) r = tx < ty ? NSOrderedAscending : NSOrderedDescending;
+            else if (ax != ay) r = ax < ay ? NSOrderedAscending : NSOrderedDescending;
+            if (mode == SFPBuySortPriceHigh) r = (NSComparisonResult)(-(NSInteger)r);
+        }
+        if (r != NSOrderedSame) return r;
+        NSUInteger ox = [[order objectAtIndex:[a unsignedIntegerValue]] unsignedIntegerValue];
+        NSUInteger oy = [[order objectAtIndex:[b unsignedIntegerValue]] unsignedIntegerValue];
+        return ox < oy ? NSOrderedAscending : (ox > oy ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableArray *sorted = [NSMutableArray arrayWithCapacity:n];
+    for (NSNumber *k in idx) [sorted addObject:[out objectAtIndex:[k unsignedIntegerValue]]];
+    return sorted;
+}
+
+// ============================================================================
 // UI
 // ============================================================================
 @interface SFPBuyCell : UICollectionViewCell {
@@ -1125,9 +1210,15 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 @end
 
-@interface SFPBuyCatalogView : UIView <UICollectionViewDataSource, UICollectionViewDelegate> {
+@interface SFPBuyCatalogView : UIView <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate> {
     UICollectionView *_cv;
-    NSArray *_items;
+    NSArray *_items;            // what the game listed
+    NSArray *_shown;            // _items filtered by the search and sorted
+    UITextField *_search;
+    UIButton *_sort;
+    UILabel *_empty;
+    int _sortMode;
+    CGFloat _kbTop;             // top of the keyboard in window coords, 0 when it is down
     int32_t _gen;
     BOOL _haveItems;
     BOOL _listVisible;
@@ -1140,6 +1231,7 @@ static void SFPThumbUnwant(NSString *tid) {
 - (void)setListVisible:(BOOL)visible gen:(int32_t)gen;
 - (void)reloadNames;
 - (void)updateShown;
+- (void)rebuildShown;
 @end
 
 @implementation SFPBuyCatalogView
@@ -1169,14 +1261,107 @@ static void SFPThumbUnwant(NSString *tid) {
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onThumbReady:)
                                                      name:kSFPThumbReadyNote object:nil];
         [self addSubview:_cv];
+
+        _sortMode = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"sfp_buy_sort"];
+        if (_sortMode < 0 || _sortMode >= SFPBuySortCount) _sortMode = SFPBuySortGame;
+
+        _search = [[UITextField alloc] initWithFrame:CGRectZero];
+        _search.borderStyle = UITextBorderStyleRoundedRect;
+        _search.font = [UIFont systemFontOfSize:13.0f];
+        _search.placeholder = @"Search";
+        _search.autocorrectionType = UITextAutocorrectionTypeNo;
+        _search.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        _search.returnKeyType = UIReturnKeyDone;
+        _search.clearButtonMode = UITextFieldViewModeAlways;
+        _search.delegate = self;
+        [_search addTarget:self action:@selector(queryChanged) forControlEvents:UIControlEventEditingChanged];
+        [self addSubview:_search];
+
+        _sort = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
+        _sort.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.96f];
+        _sort.layer.cornerRadius = 6.0f;
+        _sort.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
+        _sort.titleLabel.adjustsFontSizeToFitWidth = YES;
+        [_sort setTitleColor:[UIColor colorWithRed:0.13f green:0.20f blue:0.30f alpha:1.0f] forState:UIControlStateNormal];
+        [_sort setTitle:SFPBuySortTitle(_sortMode) forState:UIControlStateNormal];
+        [_sort addTarget:self action:@selector(nextSort) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_sort];
+
+        _empty = [[UILabel alloc] initWithFrame:CGRectZero];
+        _empty.backgroundColor = [UIColor clearColor];
+        _empty.textColor = [UIColor whiteColor];
+        _empty.font = [UIFont boldSystemFontOfSize:15.0f];
+        _empty.textAlignment = NSTextAlignmentCenter;
+        _empty.text = @"No matches";
+        _empty.hidden = YES;
+        [self addSubview:_empty];
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+        [nc addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_cv release];
     [_items release];
+    [_shown release];
+    [_search release];
+    [_sort release];
+    [_empty release];
     [super dealloc];
+}
+
+- (void)rebuildShown {
+    [_shown release];
+    _shown = [SFPBuyFilterSort(_items, _search.text, _sortMode) retain];
+    _empty.hidden = !([_shown count] == 0 && [_items count] > 0);
+    _search.placeholder = [_items count] ? [NSString stringWithFormat:@"Search %lu", (unsigned long)[_items count]] : @"Search";
+}
+
+- (void)refilter {
+    [self rebuildShown];
+    [_cv reloadData];
+    if ([_shown count]) [_cv setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)queryChanged {
+    [self refilter];
+}
+
+- (void)nextSort {
+    _sortMode = (_sortMode + 1) % SFPBuySortCount;
+    [[NSUserDefaults standardUserDefaults] setInteger:_sortMode forKey:@"sfp_buy_sort"];
+    [_sort setTitle:SFPBuySortTitle(_sortMode) forState:UIControlStateNormal];
+    [self refilter];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)tf {
+    [tf resignFirstResponder];
+    return YES;
+}
+
+- (BOOL)textFieldShouldClear:(UITextField *)tf {
+    tf.text = @"";
+    [self refilter];
+    return YES;
+}
+
+// The strip sits where the keyboard comes up: lift it above the keyboard while typing.
+- (void)keyboardWillShow:(NSNotification *)note {
+    if (![_search isFirstResponder] || !self.superview) return;
+    CGRect kb = [[[note userInfo] objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    kb = [self.superview convertRect:kb fromView:nil];
+    _kbTop = kb.origin.y;
+    if (!self.hidden) [self layoutInWindow];
+}
+
+- (void)keyboardWillHide:(NSNotification *)note {
+    if (_kbTop == 0.0f) return;
+    _kbTop = 0.0f;
+    if (!self.hidden) [self layoutInWindow];
 }
 
 - (void)layoutInWindow {
@@ -1199,7 +1384,20 @@ static void SFPThumbUnwant(NSString *tid) {
         h = MIN(MAX(H * 0.24f, 120.0f), 200.0f);
         self.frame = CGRectMake(8.0f, H - h - 8.0f, W - 16.0f, h);
     }
-    _cv.frame = self.bounds;
+    if (_kbTop > 0.0f && CGRectGetMaxY(self.frame) > _kbTop - 6.0f) {
+        CGRect f = self.frame;
+        f.origin.y = MAX(0.0f, _kbTop - h - 6.0f);
+        self.frame = f;
+    }
+    // Search box over the sort button, in a column left of the items.
+    BOOL pad = (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad);
+    CGFloat cw = pad ? 130.0f : 96.0f, gap = 8.0f;
+    CGFloat rowH = MIN(34.0f, floorf((h - 3.0f * gap) * 0.5f));
+    CGFloat top = floorf((h - 2.0f * rowH - gap) * 0.5f);
+    _search.frame = CGRectMake(gap, top, cw, rowH);
+    _sort.frame = CGRectMake(gap, top + rowH + gap, cw, rowH);
+    _cv.frame = CGRectMake(cw + gap, 0.0f, self.bounds.size.width - cw - gap, h);
+    _empty.frame = _cv.frame;
     UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)_cv.collectionViewLayout;
     CGFloat cellH = h - 16.0f;
     fl.sectionInset = UIEdgeInsetsMake(8.0f, 8.0f, 8.0f, 8.0f);
@@ -1214,6 +1412,7 @@ static void SFPThumbUnwant(NSString *tid) {
                     (int)_suppressedByTap, (int)_gen);
     }
     if (show) [self layoutInWindow];
+    else if ([_search isFirstResponder]) [_search resignFirstResponder];
     self.hidden = !show;
 }
 
@@ -1226,8 +1425,9 @@ static void SFPThumbUnwant(NSString *tid) {
     // Selecting an item makes the game re-populate the list right away, a tick before its
     // placement tool shows up: keep the tap's hide until the tool starts (or the fallback).
     if (_hiddenSinceTap) _suppressedByTap = NO;
+    [self rebuildShown];
     [_cv reloadData];
-    if ([_items count]) [_cv setContentOffset:CGPointZero animated:NO];
+    if ([_shown count]) [_cv setContentOffset:CGPointZero animated:NO];
     [self updateShown];
     if (!sSFPBuyNames || [sSFPBuyNames count] == 0) {
         SFPBuyFetchCatalog(^{ [[SFPBuyCatalogView shared] reloadNames]; });
@@ -1245,6 +1445,7 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 
 - (void)reloadNames {
+    [self rebuildShown];
     [_cv reloadData];
 }
 
@@ -1257,8 +1458,8 @@ static void SFPThumbUnwant(NSString *tid) {
 
 - (void)collectionView:(UICollectionView *)cv willDisplayCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)ip {
-    if ((NSUInteger)ip.item >= [_items count]) return;
-    NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
+    if ((NSUInteger)ip.item >= [_shown count]) return;
+    NSDictionary *item = [_shown objectAtIndex:(NSUInteger)ip.item];
     if ([[item objectForKey:@"owned"] boolValue]) return;
     static NSMutableSet *marked = nil;
     if (!marked) marked = [[NSMutableSet alloc] init];
@@ -1281,20 +1482,20 @@ static void SFPThumbUnwant(NSString *tid) {
 }
 
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section {
-    return (NSInteger)[_items count];
+    return (NSInteger)[_shown count];
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)ip {
     SFPBuyCell *cell = (SFPBuyCell *)[cv dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:ip];
-    NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
+    NSDictionary *item = [_shown objectAtIndex:(NSUInteger)ip.item];
     [cell configureWithItem:item info:[sSFPBuyNames objectForKey:[item objectForKey:@"id"]]];
     [cell setChosen:(_selectedId && [_selectedId isEqualToString:[item objectForKey:@"id"]])];
     return cell;
 }
 
 - (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)ip {
-    if ((NSUInteger)ip.item >= [_items count]) return;
-    NSDictionary *item = [_items objectAtIndex:(NSUInteger)ip.item];
+    if ((NSUInteger)ip.item >= [_shown count]) return;
+    NSDictionary *item = [_shown objectAtIndex:(NSUInteger)ip.item];
     void *ot = (void *)(uintptr_t)[[item objectForKey:@"ot"] unsignedLongValue];
     int inv = [[item objectForKey:@"inv"] intValue];
     SFPBuyCatalogQueueTap(_gen, ot, [[item objectForKey:@"surf"] boolValue] ? 2 : (inv > 0 ? 1 : 0));

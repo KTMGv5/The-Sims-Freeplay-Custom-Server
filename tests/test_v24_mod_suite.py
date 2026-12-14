@@ -107,7 +107,7 @@ def test_setup_page_points_players_at_the_public_server(tmp_path: Path) -> None:
     # Own-server hint: this server's address on the LAN, GitHub on the public host
     assert "<code>http://192.168.2.120</code>" in lan
     assert "<code>http://fp.idobyte.com</code> (this server)" not in public
-    assert "github.com/KTMGv5/The-Sims-Freeplay-Private-Server" in public
+    assert "github.com/KTMGv5/The-Sims-Freeplay-Custom-Server" in public
     # Certificate / VPN links only make sense on the home network
     assert 'href="/vpn"' in lan and 'href="/profile.mobileconfig"' in lan
     assert 'href="/vpn"' not in public and 'href="/profile.mobileconfig"' not in public

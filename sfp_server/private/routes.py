@@ -966,7 +966,7 @@ def create_private_router(
         if host_only.lower() == PUBLIC_SERVER_HOST:
             own_server_html = (
                 '<p>Host one yourself with the free server software on '
-                '<a href="https://github.com/KTMGv5/The-Sims-Freeplay-Private-Server" style="color:#7dd3fc">GitHub</a>, '
+                '<a href="https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server" style="color:#7dd3fc">GitHub</a>, '
                 "then set the server URL in the <b>SFP</b> pill to your server's address.</p>"
             )
         else:

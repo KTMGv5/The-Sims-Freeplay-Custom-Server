@@ -1,6 +1,6 @@
-# Sims FreePlay Private Server (iOS v5.26.1 & Android v119)
+# Sims FreePlay Custom Server (iOS v5.26.1 & Android v119)
 
-A self-hosted private server, modular iOS `8.0+` tweak suite, and Android `v119` client mod for **The Sims FreePlay**.
+A self-hosted custom server, modular iOS `8.0+` tweak suite, and Android `v119` client mod for **The Sims FreePlay**.
 
 > **Note:** No copyrighted EA game files, `.ipa`s, `.apk`s, or assets are included in this repo—you bring your own game copy and local DLC files.
 
@@ -22,8 +22,8 @@ A self-hosted private server, modular iOS `8.0+` tweak suite, and Android `v119`
 ### 1. Install Dependencies
 
 ```bash
-git clone https://github.com/KTMGv5/The-Sims-Freeplay-Private-Server.git
-cd The-Sims-Freeplay-Private-Server
+git clone https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server.git
+cd The-Sims-Freeplay-Custom-Server
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -50,7 +50,7 @@ Place your `5.26.1` DLC files (`manifest_400` and `.bin` packs) into `assets/fm-
 
 The iOS tweaks (`2.6.1+`) and the Android APK connect to the public community server **`http://fp.idobyte.com`** out of the box, with no DNS changes and no certificate to install:
 
-- **iOS (`8.0+`, Jailbroken):** install `sfp-private-core.deb` and `sfp-private-addons.deb` (from the [latest release](https://github.com/KTMGv5/The-Sims-Freeplay-Private-Server/releases/latest) or `http://fp.idobyte.com/tweak`), launch the game, tap the **SFP** pill and create an account.
+- **iOS (`8.0+`, Jailbroken):** install `sfp-private-core.deb` and `sfp-private-addons.deb` (from the [latest release](https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server/releases/latest) or `http://fp.idobyte.com/tweak`), launch the game, tap the **SFP** pill and create an account.
 - **Android (`v119`):** install `sfp-v119-private.apk` from `http://fp.idobyte.com/tweak`, open the game and sign in from the **SFP** pill.
 
 To use your own server instead, open the **SFP** pill and set the server URL to your server's address (e.g. `http://192.168.1.10`). Both clients then send all of the game's EA traffic straight to that address. On iOS, setting the URL to `http://cdn.skum.eamobile.com` switches back to the classic DNS mode (LAN DNS + Root CA, step 4 below); upgrades keep whatever URL was already saved.

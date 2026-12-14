@@ -255,30 +255,104 @@ static void sfp_rig_check_string(uint32_t *entry, uint32_t off, uint32_t emptyBu
     *flagged = YES;
 }
 
-static void sfp_RigEntryCopy(void *inst, void *entry) {
-    // The original dereferences `entry` unconditionally, so plain reads add no new risk.
+// Every live entry starts with the vtable the entry destructor (0x00e57154) installs:
+// *(0x01210640) + 8. 2.6.12 report: an entry with vtable 0x13478 (junk) and a zeroed name
+// had its strings repaired on the way in, then crashed the park's teardown (0x00e62a00)
+// calling vf2 through the junk vtable when the player left. A junk entry is turned into a
+// valid empty one (vtable + both strings empty); its destructor then frees nothing.
+#define SFP_RIG_ENTRY_VT_SLOT 0x01210640UL
+#define SFP_RIG_DTOR_ADDR     0x00e62a00UL
+#define SFP_VTABLES_BEGIN     0x0121a480UL   // __DATA,__const: every C++ vtable lives here
+#define SFP_VTABLES_END       0x012560bcUL
+
+static BOOL sfp_is_vtable(uint32_t v) {
+    return v >= sSFPSlide + SFP_VTABLES_BEGIN && v < sSFPSlide + SFP_VTABLES_END && (v & 3U) == 0;
+}
+
+static uint32_t sfp_rig_empty_buf(void) {
     static uint32_t sEmptyBuf = 0;
     if (!sEmptyBuf) sEmptyBuf = *(const volatile uint32_t *)(sSFPSlide + SFP_EMPTY_STR_SLOT);
-    if (entry && sEmptyBuf) {
-        const uint32_t *w = (const uint32_t *)entry;
-        // Fast path: both strings look sane (begin set, end >= begin)
-        if (!(w[3] != 0 && w[4] >= w[3] && w[7] != 0 && w[8] >= w[7])) {
-            uint32_t snap[SFP_RIG_ENTRY_SIZE / 4];
-            for (uint32_t i = 0; i < SFP_RIG_ENTRY_SIZE / 4; i++) snap[i] = w[i];
-            BOOL flagged = NO;
-            sfp_rig_check_string((uint32_t *)entry, 0x0cU, sEmptyBuf, &flagged);
-            sfp_rig_check_string((uint32_t *)entry, 0x1cU, sEmptyBuf, &flagged);
-            if (flagged) {
-                if (!sSFPCrashAttachSnapshot) {
-                    sSFPCrashAttachSnapshot = (SFPCrashAttachFn)dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot");
-                }
-                if (sSFPCrashAttachSnapshot) {
-                    sSFPCrashAttachSnapshot(3, "rig entry (before repair)", snap, sizeof(snap));
-                }
-            }
-        }
+    return sEmptyBuf;
+}
+
+static uint32_t sfp_rig_entry_vt(void) {
+    static uint32_t sVt = 0;
+    if (!sVt) {
+        uint32_t base = *(const volatile uint32_t *)(sSFPSlide + SFP_RIG_ENTRY_VT_SLOT);
+        if (base) sVt = base + 8U;
+    }
+    return sVt;
+}
+
+static void sfp_rig_attach(const char *label, const uint32_t *snap) {
+    if (!sSFPCrashAttachSnapshot) {
+        sSFPCrashAttachSnapshot = (SFPCrashAttachFn)dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot");
+    }
+    if (sSFPCrashAttachSnapshot) sSFPCrashAttachSnapshot(3, label, snap, SFP_RIG_ENTRY_SIZE);
+}
+
+// Returns YES when the entry's vtable was junk (the entry has been rebuilt as an empty one).
+static BOOL sfp_rig_sanitize_entry(uint32_t *entry, const char *where, BOOL *flagged) {
+    uint32_t emptyBuf = sfp_rig_empty_buf(), vt = sfp_rig_entry_vt();
+    if (!entry || !emptyBuf || !vt) return NO;
+    volatile uint32_t *w = (volatile uint32_t *)entry;
+    if (!sfp_is_vtable(w[0])) {
+        uint32_t snap[SFP_RIG_ENTRY_SIZE / 4];
+        for (uint32_t i = 0; i < SFP_RIG_ENTRY_SIZE / 4; i++) snap[i] = w[i];
+        w[0] = vt;
+        w[3] = emptyBuf; w[4] = emptyBuf; w[5] = emptyBuf + 1U;
+        w[7] = emptyBuf; w[8] = emptyBuf; w[9] = emptyBuf + 1U;
+        int32_t n = OSAtomicIncrement32Barrier(&sSFPRigRepairs);
+        char msg[112];
+        snprintf(msg, sizeof(msg), "%s: rebuilt junk entry=%p vt=%x (#%d)", where, (void *)entry,
+                 (unsigned)snap[0], (int)n);
+        SFPAddonBreadcrumb("rig_copy", msg);
+        sfp_rig_attach("rig entry (junk vtable)", snap);
+        *flagged = YES;
+        return YES;
+    }
+    // Fast path: both strings look sane (begin set, end >= begin)
+    if (w[3] != 0 && w[4] >= w[3] && w[7] != 0 && w[8] >= w[7]) return NO;
+    uint32_t snap[SFP_RIG_ENTRY_SIZE / 4];
+    for (uint32_t i = 0; i < SFP_RIG_ENTRY_SIZE / 4; i++) snap[i] = w[i];
+    BOOL strFlag = NO;
+    sfp_rig_check_string(entry, 0x0cU, emptyBuf, &strFlag);
+    sfp_rig_check_string(entry, 0x1cU, emptyBuf, &strFlag);
+    if (strFlag) {
+        sfp_rig_attach("rig entry (before repair)", snap);
+        *flagged = YES;
+    }
+    return NO;
+}
+
+static void sfp_RigEntryCopy(void *inst, void *entry) {
+    // The original dereferences `entry` unconditionally, so plain reads add no new risk.
+    BOOL flagged = NO;
+    if (sfp_rig_sanitize_entry((uint32_t *)entry, "copy", &flagged)) {
+        return;   // junk source: copying it would only spread garbage; the rig keeps one entry fewer
     }
     sOrigRigEntryCopy(inst, entry);
+}
+
+typedef void *(*SFPRigDtorFn)(void *rig);
+static SFPRigDtorFn sOrigRigDtor = NULL;
+
+static void sfp_rig_sanitize_vector(uint8_t *rig, uint32_t off) {
+    uint32_t b = *(const uint32_t *)(rig + off), e = *(const uint32_t *)(rig + off + 4);
+    if (!b || e <= b || (e - b) % SFP_RIG_ENTRY_SIZE != 0 || (e - b) > SFP_RIG_ENTRY_SIZE * 4096U) return;
+    BOOL flagged = NO;
+    for (uint32_t p = b; p < e; p += SFP_RIG_ENTRY_SIZE) {
+        uint32_t *entry = (uint32_t *)(uintptr_t)p;
+        if (!sfp_is_vtable(entry[0])) sfp_rig_sanitize_entry(entry, "teardown", &flagged);
+    }
+}
+
+static void *sfp_RigDtor(void *rig) {
+    if (rig) {
+        sfp_rig_sanitize_vector((uint8_t *)rig, 0x0c);
+        sfp_rig_sanitize_vector((uint8_t *)rig, 0x1c);
+    }
+    return sOrigRigDtor(rig);
 }
 
 // ============================================================================
@@ -822,6 +896,10 @@ static void SFPInstallGameHooks(void) {
     if (SFPVerifyWords4(slide + SFP_RIG_COPY_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xed2d8b02U)) {
         hookFn((void *)(slide + SFP_RIG_COPY_ADDR), (void *)sfp_RigEntryCopy, (void **)&sOrigRigEntryCopy);
         hooked++;
+    }
+    if (SFPVerifyWords4(slide + SFP_RIG_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe1a04000U, 0xe30c0c04U)) {
+        hookFn((void *)(slide + SFP_RIG_DTOR_ADDR), (void *)sfp_RigDtor, (void **)&sOrigRigDtor);
+        if (sOrigRigDtor) hooked++;
     }
     if (SFPVerifyWords4(slide + SFP_ANIM_SAMPLE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4018U)) {
         hookFn((void *)(slide + SFP_ANIM_SAMPLE_ADDR), (void *)sfp_AnimSample, (void **)&sOrigAnimSample);

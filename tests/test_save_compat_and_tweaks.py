@@ -1195,7 +1195,7 @@ def test_ios_addons_hook_prologues_match_real_binary() -> None:
             addr = defines[t] if t in defines else int(t.rstrip("UL"), 16)
         checks.append((addr, [int(m.group(i), 16) for i in range(2, 6)]))
     # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
-    assert len(checks) == 13
+    assert len(checks) == 14
     assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
     if _read_5261_words(0x0003A25C, 1) is None:
         pytest.skip("SFP_IPA_5261_PATH not set")
@@ -1374,3 +1374,28 @@ def test_ios_anim_cursor_guard_matches_real_binary() -> None:
     # __TEXT maps file offset 0 at vmaddr 0x4000
     words = struct.unpack_from("<4I", data, 0x00E64EC4 - 0x4000)
     assert words == (0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24D4018)
+
+
+def test_ios_rig_teardown_guard_matches_real_binary() -> None:
+    import os
+    import struct
+    import zipfile
+
+    src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert "#define SFP_RIG_DTOR_ADDR     0x00e62a00UL" in src
+    assert "#define SFP_RIG_ENTRY_VT_SLOT 0x01210640UL" in src
+    # A junk source entry is rebuilt and never copied
+    assert 'if (sfp_rig_sanitize_entry((uint32_t *)entry, "copy", &flagged)) {\n        return;' in src
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    word = lambda va: struct.unpack_from("<I", data, va - 0x4000)[0]
+    assert [word(0x00E62A00 + 4 * i) for i in range(4)] == [0xE92D40F0, 0xE28D700C, 0xE1A04000, 0xE30C0C04]
+    # The entry vtable slot points into __DATA,__const, and vf2 is the entry destructor 0xe57154
+    vt = word(0x01210640) + 8
+    assert 0x0121A480 <= vt < 0x012560BC
+    assert word(vt + 8) == 0x00E57154

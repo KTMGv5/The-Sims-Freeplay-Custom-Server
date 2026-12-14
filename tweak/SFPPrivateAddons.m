@@ -282,6 +282,69 @@ static void sfp_RigEntryCopy(void *inst, void *entry) {
 }
 
 // ============================================================================
+// 2a. Animation cursor guard (park: keyframe table read after it was freed)
+// ============================================================================
+// 0x00e64ec4 is InterleavedAnimationCursor's sample (vf0). For each channel it reads the
+// packet table at cursor+0x18 (0x18-byte entries: t0, t1, int offset at +8, int stride at
+// +0x10) and lerps keys at base(+0x28)+offset and +offset+stride. 2.6.12 report: an offset
+// that was a float bit pattern (~0x3f98....), i.e. the table had been freed and reused while
+// a Sim's cursor still pointed at it, and the lerp read 0x5bfeb010. When the table does not
+// look like offsets, skip this sample (the Sim keeps last frame's pose), log it and attach
+// the cursor to the crash report.
+#define SFP_ANIM_SAMPLE_ADDR 0x00e64ec4UL
+
+typedef void (*SFPAnimSampleFn)(void *cursor);
+static SFPAnimSampleFn sOrigAnimSample = NULL;
+static volatile int32_t sSFPAnimSkips = 0;
+
+static void sfp_AnimSample(void *cursor) {
+    const uint8_t *cur = (const uint8_t *)cursor;
+    const uint8_t *src = cur ? *(const uint8_t * const *)(cur + 4) : NULL;
+    const uint8_t *tbl = cur ? *(const uint8_t * const *)(cur + 0x18) : NULL;
+    const uint8_t *base = cur ? *(const uint8_t * const *)(cur + 0x28) : NULL;
+    if (src) {
+        int32_t span = *(const int32_t *)(src + 0x10) - *(const int32_t *)(src + 0xc);
+        BOOL bad = NO;
+        int32_t badOff = 0, badStride = 0, n = span > 0 ? span / 48 : 0;
+        if (span > 0 && (span > 48 * 4096 || !tbl || !base)) {
+            bad = YES;
+        } else {
+            for (int32_t i = 0; i < n; i++) {
+                int32_t off = *(const int32_t *)(tbl + i * 0x18 + 8);
+                int32_t stride = *(const int32_t *)(tbl + i * 0x18 + 0x10);
+                if (off < 0 || off > 0x4000000 || stride < 0 || stride > 0x100000) {
+                    bad = YES;
+                    badOff = off;
+                    badStride = stride;
+                    break;
+                }
+            }
+        }
+        if (bad) {
+            int32_t k = OSAtomicIncrement32Barrier(&sSFPAnimSkips);
+            if (k <= 3 || (k & 255) == 0) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "skipped bad cursor=%p src=%p tbl=%p n=%d off=%x stride=%x (#%d)",
+                         cursor, (const void *)src, (const void *)tbl, (int)n, (unsigned)badOff,
+                         (unsigned)badStride, (int)k);
+                SFPAddonBreadcrumb("anim_guard", msg);
+            }
+            if (k == 1) {
+                if (!sSFPCrashAttachSnapshot) {
+                    sSFPCrashAttachSnapshot = (SFPCrashAttachFn)dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot");
+                }
+                if (sSFPCrashAttachSnapshot) {
+                    sSFPCrashAttachSnapshot(1, "anim cursor (bad table)", cur, 0x40);
+                    if (tbl) sSFPCrashAttachSnapshot(0, "anim cursor table", tbl, 0x60);
+                }
+            }
+            return;
+        }
+    }
+    sOrigAnimSample(cursor);
+}
+
+// ============================================================================
 // 2b. Skinned mesh teardown guard (use-after-free in m3g::SkinnedMesh dtor)
 // ============================================================================
 // 0x00cacc74 is m3g::SkinnedMesh's destructor (vtable 0x0124bc1c). It drops
@@ -759,6 +822,10 @@ static void SFPInstallGameHooks(void) {
     if (SFPVerifyWords4(slide + SFP_RIG_COPY_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xed2d8b02U)) {
         hookFn((void *)(slide + SFP_RIG_COPY_ADDR), (void *)sfp_RigEntryCopy, (void **)&sOrigRigEntryCopy);
         hooked++;
+    }
+    if (SFPVerifyWords4(slide + SFP_ANIM_SAMPLE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4018U)) {
+        hookFn((void *)(slide + SFP_ANIM_SAMPLE_ADDR), (void *)sfp_AnimSample, (void **)&sOrigAnimSample);
+        if (sOrigAnimSample) hooked++;
     }
 
     // 2b. Skinned mesh teardown guard

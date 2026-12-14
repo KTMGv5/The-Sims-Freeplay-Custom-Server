@@ -1195,7 +1195,7 @@ def test_ios_addons_hook_prologues_match_real_binary() -> None:
             addr = defines[t] if t in defines else int(t.rstrip("UL"), 16)
         checks.append((addr, [int(m.group(i), 16) for i in range(2, 6)]))
     # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
-    assert len(checks) == 12
+    assert len(checks) == 13
     assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
     if _read_5261_words(0x0003A25C, 1) is None:
         pytest.skip("SFP_IPA_5261_PATH not set")
@@ -1351,3 +1351,26 @@ def test_tweak_version_constants_follow_build_sh() -> None:
     core = (tweak / "SFPPrivateCore.m").read_text(encoding="utf-8")
     assert "#define SFP_CORE_BUILD_VERSION SFP_TWEAK_VERSION" in core
     assert '@"2.4.0"' not in core
+
+
+def test_ios_anim_cursor_guard_matches_real_binary() -> None:
+    import os
+    import struct
+    import zipfile
+
+    addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert "#define SFP_ANIM_SAMPLE_ADDR 0x00e64ec4UL" in addons_src
+    assert "SFPVerifyWords4(slide + SFP_ANIM_SAMPLE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4018U)" in addons_src
+    assert "sOrigAnimSample(cursor);" in addons_src
+    # Attachment slots are 0..3 (SFP_ATTACH_SLOTS = 4 in Core)
+    assert "SFPCrashAttachSnapshot(4," not in addons_src
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    # __TEXT maps file offset 0 at vmaddr 0x4000
+    words = struct.unpack_from("<4I", data, 0x00E64EC4 - 0x4000)
+    assert words == (0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24D4018)

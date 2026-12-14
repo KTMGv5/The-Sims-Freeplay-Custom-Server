@@ -1195,7 +1195,7 @@ def test_ios_addons_hook_prologues_match_real_binary() -> None:
             addr = defines[t] if t in defines else int(t.rstrip("UL"), 16)
         checks.append((addr, [int(m.group(i), 16) for i in range(2, 6)]))
     # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
-    assert len(checks) == 14
+    assert len(checks) == 15
     assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
     if _read_5261_words(0x0003A25C, 1) is None:
         pytest.skip("SFP_IPA_5261_PATH not set")
@@ -1399,3 +1399,69 @@ def test_ios_rig_teardown_guard_matches_real_binary() -> None:
     vt = word(0x01210640) + 8
     assert 0x0121A480 <= vt < 0x012560BC
     assert word(vt + 8) == 0x00E57154
+
+
+def test_ios_anim_reset_guard_matches_real_binary() -> None:
+    import os
+    import struct
+    import zipfile
+
+    src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
+    assert "#define SFP_ANIM_RESET_ADDR 0x00e64a84UL" in src
+    assert "uint32_t want98 = data + *(const uint32_t *)(src + 0x8c);" in src
+    assert "sOrigAnimReset(cursor);" in src
+
+    ipa = os.environ.get("SFP_IPA_5261_PATH")
+    if not ipa or not Path(ipa).is_file():
+        pytest.skip("SFP_IPA_5261_PATH not set")
+    with zipfile.ZipFile(ipa) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
+        data = zf.read(name)
+    word = lambda va: struct.unpack_from("<I", data, va - 0x4000)[0]
+    assert [word(0x00E64A84 + 4 * i) for i in range(4)] == [0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24DD008]
+    # vf5 sets +0x98 = *(+0xa0)->+0xc + *(+0x8c): ldr r1,[r5,#0xa0] / ldr r0,[r5,#0x8c] / str r0,[r5,#0x98]
+    assert word(0x00E65B78) == 0xE59510A0
+    assert word(0x00E65B7C) == 0xE595008C
+    assert word(0x00E65B88) == 0xE5850098
+
+
+def test_served_dlc_animations_use_the_5261_clip_layout() -> None:
+    import struct
+
+    from sfp_server.cdn.buy_catalog import read_pack_entries
+    from sfp_server.cdn.pack import parse_asset_list_bytes
+    from sfp_server.cdn.sbin import parse_sbin_chunks
+
+    root = Path(__file__).resolve().parent.parent / "assets" / "fm-0036"
+    lists = sorted(root.glob("datapush_dlc_*.txt"))
+    if not lists:
+        pytest.skip("DLC packs not present")
+    checked = 0
+    for lst in lists:
+        m = parse_asset_list_bytes(lst.read_bytes(), name=lst.name)
+        want = {
+            e.path for e in m.entries
+            if "/animations/" in e.path and e.path.endswith(".sb") and not e.path.endswith(".channelmap.sb")
+        }
+        if not want:
+            continue
+        for path, blob in read_pack_entries(lst, want).items():
+            _v, chunks = parse_sbin_chunks(blob)
+            ch = {c.tag: c.payload for c in chunks}
+            if b"STRU" not in ch:
+                continue
+            strs = [bytes(ch[b"CDAT"][o:o + n]).decode("utf-8", "replace") for o, n in struct.iter_unpack("<II", ch[b"CHDR"])]
+            for i in range(len(ch[b"STRU"]) // 6):
+                ni, fs, fc = struct.unpack_from("<HHH", ch[b"STRU"], i * 6)
+                if strs[ni] != "AnimationClipExtra":
+                    continue
+                fields = {
+                    strs[struct.unpack_from("<HHHH", ch[b"FIEL"], j * 8)[0]]: struct.unpack_from("<HHHH", ch[b"FIEL"], j * 8)[1:3]
+                    for j in range(fs, fs + fc)
+                }
+                # v5.26.1 reads these as int32 at +8/+12/+16; a float here is read as ~0x3f800000
+                assert fields.get("repositionOffsetForward") == (5, 8), (lst.name, path)
+                assert fields.get("repositionOffsetLeft") == (5, 12), (lst.name, path)
+                assert fields.get("repositionOffsetAngle") == (5, 16), (lst.name, path)
+                checked += 1
+    assert checked >= 400

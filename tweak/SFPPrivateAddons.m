@@ -371,6 +371,46 @@ typedef void (*SFPAnimSampleFn)(void *cursor);
 static SFPAnimSampleFn sOrigAnimSample = NULL;
 static volatile int32_t sSFPAnimSkips = 0;
 
+// 0x00e64a84 resets a cursor onto its source (called from InterleavedAnimationSource vf5
+// 0x00e65a68 on attach). It reads the source's snapshot pointer at +0x98, which vf5 set to
+// buffer(+0xa0)->data(+0xc) + offset(+0x8c); +0x9c likewise uses +0x90. 2.6.12 report: +0x98
+// held the right pointer + ~0x3f800000 (1.0f read as an int, added on top) and the reset
+// read it. With a buffer loaded the right values are known, so put them back.
+#define SFP_ANIM_RESET_ADDR 0x00e64a84UL
+
+typedef void (*SFPAnimResetFn)(void *cursor);
+static SFPAnimResetFn sOrigAnimReset = NULL;
+static volatile int32_t sSFPAnimRepairs = 0;
+
+static void sfp_AnimReset(void *cursor) {
+    uint8_t *src = cursor ? *(uint8_t **)((uint8_t *)cursor + 4) : NULL;
+    const uint8_t *buf = src ? *(const uint8_t * const *)(src + 0xa0) : NULL;
+    if (buf) {
+        uint32_t data = *(const uint32_t *)(buf + 0xc);
+        uint32_t want98 = data + *(const uint32_t *)(src + 0x8c);
+        uint32_t want9c = data + *(const uint32_t *)(src + 0x90);
+        uint32_t *p98 = (uint32_t *)(src + 0x98), *p9c = (uint32_t *)(src + 0x9c);
+        if (data && (*p98 != want98 || *p9c != want9c)) {
+            int32_t k = OSAtomicIncrement32Barrier(&sSFPAnimRepairs);
+            if (k <= 3 || (k & 255) == 0) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "repaired src=%p +98 %x->%x +9c %x->%x (#%d)", (void *)src,
+                         (unsigned)*p98, (unsigned)want98, (unsigned)*p9c, (unsigned)want9c, (int)k);
+                SFPAddonBreadcrumb("anim_guard", msg);
+            }
+            if (k == 1) {
+                if (!sSFPCrashAttachSnapshot) {
+                    sSFPCrashAttachSnapshot = (SFPCrashAttachFn)dlsym(RTLD_DEFAULT, "SFPCrashAttachSnapshot");
+                }
+                if (sSFPCrashAttachSnapshot) sSFPCrashAttachSnapshot(0, "anim source +0x70 (bad +98)", src + 0x70, 0x40);
+            }
+            *p98 = want98;
+            *p9c = want9c;
+        }
+    }
+    sOrigAnimReset(cursor);
+}
+
 static void sfp_AnimSample(void *cursor) {
     const uint8_t *cur = (const uint8_t *)cursor;
     const uint8_t *src = cur ? *(const uint8_t * const *)(cur + 4) : NULL;
@@ -900,6 +940,10 @@ static void SFPInstallGameHooks(void) {
     if (SFPVerifyWords4(slide + SFP_RIG_DTOR_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe1a04000U, 0xe30c0c04U)) {
         hookFn((void *)(slide + SFP_RIG_DTOR_ADDR), (void *)sfp_RigDtor, (void **)&sOrigRigDtor);
         if (sOrigRigDtor) hooked++;
+    }
+    if (SFPVerifyWords4(slide + SFP_ANIM_RESET_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd008U)) {
+        hookFn((void *)(slide + SFP_ANIM_RESET_ADDR), (void *)sfp_AnimReset, (void **)&sOrigAnimReset);
+        if (sOrigAnimReset) hooked++;
     }
     if (SFPVerifyWords4(slide + SFP_ANIM_SAMPLE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4018U)) {
         hookFn((void *)(slide + SFP_ANIM_SAMPLE_ADDR), (void *)sfp_AnimSample, (void **)&sOrigAnimSample);

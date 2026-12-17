@@ -226,6 +226,70 @@ static void SFPShowAlert(NSString *title, NSString *message) {
     });
 }
 
+// Cydia updates: the server serves a flat repo at <server>/repo/ (sfp_server/private/cydia_repo.py).
+// saurik's share page offers to add the source if it is missing, then opens the Core package.
+static NSString *SFPCydiaUpdateURLString(NSString *serverURL) {
+    NSString *base = [serverURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
+    if (base.length == 0) base = @"http://fp.idobyte.com";
+    return [NSString stringWithFormat:
+            @"cydia://url/https://cydia.saurik.com/api/share#?source=%@/repo/&package=com.sfp.private.core", base];
+}
+
+static BOOL SFPOpenURLString(NSString *str) {
+    if (![str isKindOfClass:[NSString class]] || str.length == 0) return NO;
+    NSURL *u = [NSURL URLWithString:str];
+    if (!u) {
+        // The share URL carries a raw "#?source=http://..." fragment; escape anything NSURL refuses.
+        u = [NSURL URLWithString:[str stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
+    }
+    return u ? [[UIApplication sharedApplication] openURL:u] : NO;
+}
+
+// Opens Cydia on the SFP repo; without Cydia, falls back to the server's /tweak page in Safari.
+static void SFPOpenUpdateInCydia(NSString *serverURL) {
+    if (SFPOpenURLString(SFPCydiaUpdateURLString(serverURL))) return;
+    NSString *base = serverURL.length ? serverURL : @"http://fp.idobyte.com";
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
+    if (!SFPOpenURLString([base stringByAppendingString:@"/tweak"])) {
+        SFPShowAlert(@"Cydia Not Found", @"Open Cydia, add the source <server>/repo/ and upgrade Sims FreePlay Private Core and Addons.");
+    }
+}
+
+// UIAlertView with a second button that opens a URL (UIAlertController needs iOS 8; keep one path).
+@interface SFPURLAlert : NSObject <UIAlertViewDelegate>
+@property (nonatomic, copy) NSString *url;
+@end
+@implementation SFPURLAlert
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex != alertView.cancelButtonIndex) {
+        if (!SFPOpenURLString(self.url)) {
+            SFPShowAlert(@"Couldn't Open Link", @"Install Cydia, or download the update from your server's /tweak page.");
+        }
+    }
+    alertView.delegate = nil;
+    [self release]; // retained in SFPShowAlertWithURL until the alert is dismissed
+}
+- (void)dealloc {
+    [_url release];
+    [super dealloc];
+}
+@end
+
+static void SFPShowAlertWithURL(NSString *title, NSString *message, NSString *buttonTitle, NSString *url) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SFPURLAlert *handler = [[SFPURLAlert alloc] init]; // released in clickedButtonAtIndex
+        handler.url = url;
+        UIAlertView *av = [[UIAlertView alloc] initWithTitle:title
+                                                     message:message
+                                                    delegate:handler
+                                           cancelButtonTitle:@"Later"
+                                           otherButtonTitles:(buttonTitle.length ? buttonTitle : @"Open"), nil];
+        [av show];
+        [av release];
+    });
+}
+
 // ============================================================================
 // Forward declarations
 // ============================================================================
@@ -2418,6 +2482,15 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
                                                       0)];
     ay += 52.0f;
 
+    [_accountTabView addSubview:SFPMaterialMakeButton(@"Update via Cydia",
+                                                      CGRectMake(pad, ay, innerW, 42.0f),
+                                                      SFPMaterialRolePrimaryTonal,
+                                                      SFP_M3_RADIUS_TILE,
+                                                      self,
+                                                      @selector(onUpdateViaCydia),
+                                                      0)];
+    ay += 52.0f;
+
     // Diagnostics consent (crash + performance reports)
     UIView *diagCard = SFPMaterialMakeCard(CGRectMake(pad, ay, innerW, 74.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
     [diagCard addSubview:SFPMaterialMakeEyebrow(@"DIAGNOSTICS", CGRectMake(14.0f, 9.0f, innerW - 90.0f, 14.0f), SFP_M3_ON_SURFACE_VAR_HEX)];
@@ -2598,6 +2671,9 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
             _rewardStatusLabel.text = msg;
         }
     }];
+}
+- (void)onUpdateViaCydia {
+    SFPOpenUpdateInCydia([[SFPPrivateManager shared] serverURL]);
 }
 - (void)onFixStuckUpdate {
     int cleared = SFPClearStaleDLCStateFiles();
@@ -3253,6 +3329,13 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     NSString *title = [ann objectForKey:@"title"];
     if (![title isKindOfClass:[NSString class]] || title.length == 0) {
         title = @"Server Announcement";
+    }
+    NSString *openURL = [ann objectForKey:@"open_url"];
+    if ([openURL isKindOfClass:[NSString class]] &&
+        ([openURL hasPrefix:@"cydia://"] || [openURL hasPrefix:@"http://"] || [openURL hasPrefix:@"https://"])) {
+        NSString *label = [ann objectForKey:@"open_label"];
+        SFPShowAlertWithURL(title, body, [label isKindOfClass:[NSString class]] ? label : nil, openURL);
+        return;
     }
     SFPShowAlert(title, body);
 }

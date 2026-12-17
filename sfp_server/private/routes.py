@@ -34,6 +34,7 @@ from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.dev_bridge import DevBridge
 from sfp_server.perf_analyzer import save_perf_log
 from sfp_server.private.catalog import resolve_product
+from sfp_server.private.cydia_repo import CydiaRepo, cydia_share_url, repo_url_for_host
 from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
 from sfp_server.scheduler import claim_daily_reward, get_daily_status
@@ -305,6 +306,7 @@ def create_private_router(
     login_failures = SlidingWindowLimiter(max_events=10, window_sec=15 * 60)
     signups = SlidingWindowLimiter(max_events=5, window_sec=60 * 60)
     updates = UpdateNotifier(cfg.tweak_dir / "sfp-private-core.deb")
+    cydia = CydiaRepo(cfg.tweak_dir)
     object_icons = ObjectIcons(cfg.assets_dir)
     buy_catalog = BuyCatalogCache(cfg.assets_dir / "fm-0036", icon_ids=object_icons.object_ids)
     surface_thumbs = SurfaceThumbs(cfg.assets_dir, cfg.data_dir / "buy_thumbs", icons=object_icons)
@@ -319,7 +321,13 @@ def create_private_router(
 
     def _update_announcement(acct: dict[str, Any], request: Request) -> dict[str, Any] | None:
         host = strip_host_port(request.headers.get("host", "")) or PUBLIC_SERVER_HOST
-        return updates.announcement_for(int(acct["account_id"]), setup_url=f"http://{host}/tweak")
+        ann = updates.announcement_for(int(acct["account_id"]), setup_url=f"http://{host}/tweak")
+        if ann is not None:
+            repo = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
+            ann["body"] += " Tap Update to open it in Cydia."
+            ann["open_url"] = cydia_share_url(repo)
+            ann["open_label"] = "Update"
+        return ann
 
     def _keys_for_account(acct: dict[str, Any] | None, *, device_id: str = "", member_id: str = "") -> list[str]:
         keys: list[str] = []
@@ -913,6 +921,13 @@ def create_private_router(
             pass
         host_only = strip_host_port(request.headers.get("host") or "") or "your-server-ip"
         safe_host_html = html.escape(host_only, quote=True)
+        repo_url = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
+        safe_repo_html = html.escape(repo_url, quote=True)
+        cydia_btn = (
+            f'<a class="btn primary" href="{html.escape(cydia_share_url(repo_url), quote=True)}">Add to Cydia (auto updates)</a>'
+            if core_deb_ready
+            else ""
+        )
         core_deb_btn = (
             f'<a class="btn primary" href="/tweak/sfp-private-core.deb">1. Install Core (.deb · {core_deb_kb} KB)</a>'
             if core_deb_ready
@@ -1069,6 +1084,8 @@ def create_private_router(
       <div class="step">
         <h2>1. Install the Tweaks (iOS 8.0+, Jailbroken)</h2>
         <p>Tap each one in Safari &rarr; <b>Open in Filza</b> (or <b>iFile</b>) &rarr; <b>Install</b>, Core first. They connect to the public server <code>{PUBLIC_SERVER_URL}</code> by themselves: no DNS change or certificate needed.</p>
+        {cydia_btn}
+        <p style="font-size:11.5px;color:#94a3b8;margin:0 0 8px">Easiest: add the repo <code>{safe_repo_html}</code> in Cydia and install <b>Sims FreePlay Private Core</b> and <b>Addons</b>. New versions then show up under Cydia's <b>Changes</b> tab, or tap <b>Update via Cydia</b> in the SFP pill. Or install the files by hand:</p>
         {core_deb_btn}
         {addons_deb_btn}
         <p style="font-size:11.5px;color:#94a3b8;margin:0"><b>Core:</b> accounts, cloud saves, neighbors, Playtime Store. <b>Addons:</b> train station &amp; park crash fixes, server weather (also on the town map).</p>
@@ -1269,6 +1286,55 @@ function pickSetupPlat(p) {{
     @router.get("/private/v119/exports")
     async def get_v119_exports() -> dict[str, Any]:
         return load_v119_export_catalog(cfg.assets_dir / "fm-0036")
+
+    # ------------------------------------------------------------------
+    # Cydia repo (/repo/): Core, Addons and Legacy debs from data/tweak
+    # ------------------------------------------------------------------
+    _REPO_NO_CACHE = {"Cache-Control": "no-cache, max-age=0"}
+
+    @router.api_route("/repo", methods=["GET", "HEAD"], response_model=None)
+    async def cydia_repo_index(request: Request) -> Response:
+        repo_url = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
+        share = html.escape(cydia_share_url(repo_url), quote=True)
+        body = (
+            '<!DOCTYPE html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<title>SFP Cydia Repo</title></head>"
+            '<body style="font-family:-apple-system,Helvetica,sans-serif;background:#0f172a;color:#e2e8f0;padding:18px">'
+            "<h2>SFP Custom Server Repo</h2>"
+            f"<p>Add this source in Cydia: <code>{html.escape(repo_url)}</code></p>"
+            f'<p><a style="color:#7dd3fc" href="{share}">Open in Cydia</a></p>'
+            "</body></html>"
+        )
+        return HTMLResponse(body, headers=_REPO_NO_CACHE)
+
+    @router.api_route("/repo/{repo_path:path}", methods=["GET", "HEAD"], response_model=None)
+    async def cydia_repo_file(request: Request, repo_path: str) -> Response:
+        # APT asks for ./Release and ./Packages.bz2 on a flat repo; drop the "." segments.
+        parts = [p for p in repo_path.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise HTTPException(status_code=404, detail="Not found")
+        rel = "/".join(parts)
+        if rel == "":
+            return await cydia_repo_index(request)
+        if rel == "Release":
+            return Response(cydia.release(), media_type="text/plain", headers=_REPO_NO_CACHE)
+        if rel == "Packages":
+            return Response(cydia.packages(), media_type="text/plain", headers=_REPO_NO_CACHE)
+        if rel == "Packages.gz":
+            return Response(cydia.packages_gz(), media_type="application/gzip", headers=_REPO_NO_CACHE)
+        if rel == "Packages.bz2":
+            return Response(cydia.packages_bz2(), media_type="application/x-bzip2", headers=_REPO_NO_CACHE)
+        if len(parts) == 2 and parts[0] == "debs":
+            target = cydia.deb_path(parts[1])
+            if target is not None:
+                return FileResponse(
+                    path=target,
+                    filename=parts[1],
+                    media_type="application/vnd.debian.binary-package",
+                    headers=_REPO_NO_CACHE,
+                )
+        raise HTTPException(status_code=404, detail="Not found")
 
     _PLUGIN_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]+\.(deb|dylib|plist)$")
 

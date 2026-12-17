@@ -26,6 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from tools.build_android_client import MIN_API, build_boot_smali, build_client_dex
 from tools.apk_signer import (
     ensure_signing_keypair,
     sign_apk_v1_v2,
@@ -777,26 +778,60 @@ def _patch_google_play_mtx(stage_dir: Path) -> None:
     gp.write_text(txt, encoding="utf-8")
 
 
-def _inject_private_client_smali(stage_dir: Path, server_url: str) -> Path:
-    tweak_root = _REPO_ROOT / "android-tweak" / "smali"
-    if not tweak_root.is_dir():
-        raise FileNotFoundError(f"Missing Android tweak smali folder: {tweak_root}")
+def _inject_boot_and_client(stage_dir: Path, server_url: str) -> tuple[Path, dict]:
+    """Boot loader into the APK's code; the SFP client as assets/sfp/client.dex.
 
-    target_dex_dir = _next_smali_classes_dir(stage_dir)
+    The client is not compiled into the APK: com.sfp.boot.SFPComponentFactory (the app's
+    AppComponentFactory) loads either this bundled copy or a newer one downloaded from the
+    server, so client updates need no reinstall (tools/build_android_client.py).
+    """
+    boot_dir = _next_smali_classes_dir(stage_dir)
+    build_boot_smali(boot_dir)
+    info = build_client_dex(stage_dir / "assets" / "sfp" / "client.dex", server_url=server_url)
+    _use_sfp_component_factory(stage_dir)
+    _raise_min_sdk(stage_dir, MIN_API)
+    return boot_dir, info
 
-    clean_url = server_url.strip().rstrip("/")
-    if clean_url and not clean_url.startswith(("http://", "https://")):
-        clean_url = "http://" + clean_url
 
-    for smali_file in sorted(tweak_root.rglob("*.smali")):
-        content = smali_file.read_text(encoding="utf-8")
-        if clean_url:
-            content = content.replace("http://127.0.0.1:80", clean_url)
-        rel = smali_file.relative_to(tweak_root)
-        out_path = target_dex_dir / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(content, encoding="utf-8")
-    return target_dex_dir
+_FACTORY_ATTR_RE = re.compile(r'android:appComponentFactory="[^"]*"')
+
+
+def _use_sfp_component_factory(stage_dir: Path) -> None:
+    manifest_path = stage_dir / "AndroidManifest.xml"
+    txt = manifest_path.read_text(encoding="utf-8")
+    m = re.search(r"<application\b[^>]*>", txt, re.S)
+    if m is None:
+        raise RuntimeError("No <application> tag in AndroidManifest.xml")
+    tag = m.group(0)
+    if "androidx.core.app.CoreComponentFactory" not in tag and _FACTORY_ATTR_RE.search(tag):
+        # SFPComponentFactory extends CoreComponentFactory; any other factory would be lost
+        raise RuntimeError(f"Unexpected appComponentFactory in manifest: {_FACTORY_ATTR_RE.search(tag).group(0)}")
+    new_attr = 'android:appComponentFactory="com.sfp.boot.SFPComponentFactory"'
+    new_tag = _FACTORY_ATTR_RE.sub(new_attr, tag) if _FACTORY_ATTR_RE.search(tag) else tag.replace(
+        "<application", f"<application {new_attr}", 1
+    )
+    manifest_path.write_text(txt.replace(tag, new_tag, 1), encoding="utf-8")
+
+
+def _raise_min_sdk(stage_dir: Path, min_api: int) -> None:
+    """AppComponentFactory.instantiateClassLoader needs API 28; refuse to install below it."""
+    def _bump(m: re.Match[str]) -> str:
+        return m.group(1) + str(max(int(m.group(2)), min_api)) + m.group(3)
+
+    yml = stage_dir / "apktool.yml"
+    if yml.is_file():
+        txt = yml.read_text(encoding="utf-8")
+        yml.write_text(re.sub(r"(minSdkVersion:\s*['\"]?)(\d+)(['\"]?)", _bump, txt), encoding="utf-8")
+    js = stage_dir / "apktool.json"
+    if js.is_file():
+        meta = json.loads(js.read_text(encoding="utf-8"))
+        sdk = meta.get("sdkInfo") or {}
+        if "minSdkVersion" in sdk:
+            sdk["minSdkVersion"] = str(max(int(sdk["minSdkVersion"]), min_api))
+            js.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    manifest_path = stage_dir / "AndroidManifest.xml"
+    txt = manifest_path.read_text(encoding="utf-8")
+    manifest_path.write_text(re.sub(r'(android:minSdkVersion=")(\d+)(")', _bump, txt), encoding="utf-8")
 
 
 def _ensure_apktool_yml(stage_dir: Path) -> None:
@@ -908,8 +943,11 @@ def patch_android_source(
         _ensure_apktool_yml(stage_dir)
         _sanitize_apktool_m_artifacts(stage_dir)
 
-        injected_dex = _inject_private_client_smali(stage_dir, server_url)
-        print(f"[1/5] Injected SFPPrivateClient smali into {injected_dex.name} (default server={server_url})")
+        boot_dir, client_info = _inject_boot_and_client(stage_dir, server_url)
+        print(
+            f"[1/5] Boot loader in {boot_dir.name}; client build {client_info['build_label']} "
+            f"bundled as assets/sfp/client.dex (default server={server_url})"
+        )
 
         _patch_network_security(stage_dir)
         print("[2/5] Patched network_security_config.xml + Java TrustManagers")
@@ -945,6 +983,10 @@ def patch_android_source(
 
         key, cert = ensure_signing_keypair(certs_dir)
         sign_apk_v1_v2(unsigned_apk, output_apk, key, cert)
+        # The server hands out the same client build, so a fresh install doesn't download it again
+        served = output_apk.parent / "sfp-client.dex"
+        shutil.copyfile(stage_dir / "assets" / "sfp" / "client.dex", served)
+        served.with_suffix(".json").write_text(json.dumps(client_info, indent=2) + "\n", encoding="utf-8")
         if not verify_apk_v2_signature(output_apk):
             raise RuntimeError("APK v2 signature self-verification failed")
         print(

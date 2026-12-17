@@ -852,6 +852,10 @@
     invoke-static {}, Lcom/sfp/privateclient/SFPPrivateClient;->installTrustAllSsl()V
     invoke-static {p0}, Lcom/sfp/privateclient/SFPPrivateClient;->ensurePrefsLoaded(Landroid/content/Context;)V
 
+    # Client updates from the server + the one-time crash report question
+    invoke-static {p0}, Lcom/sfp/privateclient/SFPUpdater;->onResume(Landroid/app/Activity;)V
+    invoke-static {p0}, Lcom/sfp/privateclient/SFPDiagnostics;->maybeAsk(Landroid/app/Activity;)V
+
     const/4 v0, 0x0
     invoke-static {p0, v0}, Lcom/sfp/privateclient/SFPPrivateClient;->requestLocalNetworkPermission(Landroid/app/Activity;Z)V
 
@@ -2584,6 +2588,8 @@
     invoke-virtual {v4, v5, v6}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
 
     invoke-virtual {v2, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V
+
+    invoke-static {p0, v2}, Lcom/sfp/privateclient/SFPDiagnostics;->addPanelSection(Landroid/content/Context;Landroid/widget/LinearLayout;)V
 
     invoke-virtual {v12, v2}, Landroid/widget/ScrollView;->addView(Landroid/view/View;)V
     invoke-virtual {v1, v12}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V

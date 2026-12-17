@@ -31,6 +31,16 @@
     move-result v0
     if-eqz v0, :cond_ret
 
+    # Opt-in only: without consent the pending report is deleted, never sent
+    iget-object v2, p0, Lcom/sfp/privateclient/SFPCrashReporter$1;->mFilesDir:Ljava/io/File;
+    invoke-static {v2}, Lcom/sfp/privateclient/SFPDiagnostics;->isEnabled(Ljava/io/File;)Z
+    move-result v0
+    if-nez v0, :cond_consented
+    invoke-virtual {v1}, Ljava/io/File;->delete()Z
+    goto :cond_ret
+
+    :cond_consented
+
     invoke-virtual {v1}, Ljava/io/File;->length()J
     move-result-wide v2
     const-wide/16 v4, 0x0
@@ -105,6 +115,10 @@
 
     new-instance v2, Lorg/json/JSONObject;
     invoke-direct {v2}, Lorg/json/JSONObject;-><init>()V
+
+    const-string v8, "consent"
+    const/4 v4, 0x1
+    invoke-virtual {v2, v8, v4}, Lorg/json/JSONObject;->put(Ljava/lang/String;Z)Lorg/json/JSONObject;
 
     const-string v8, "source"
     const-string p0, "android_java"

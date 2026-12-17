@@ -84,8 +84,12 @@
     const-string v3, "username"
     iget-object v4, p0, Lcom/sfp/privateclient/SFPPrivateClient$4;->mA:Ljava/lang/String;
     invoke-virtual {v2, v3, v4}, Lorg/json/JSONObject;->put(Ljava/lang/String;Ljava/lang/Object;)Lorg/json/JSONObject;
-    const-string v3, "password"
-    iget-object v4, p0, Lcom/sfp/privateclient/SFPPrivateClient$4;->mB:Ljava/lang/String;
+    # Never send the password itself: the server accepts the same login hash iOS Core sends
+    const-string v3, "password_prehash"
+    iget-object v4, p0, Lcom/sfp/privateclient/SFPPrivateClient$4;->mA:Ljava/lang/String;
+    iget-object v5, p0, Lcom/sfp/privateclient/SFPPrivateClient$4;->mB:Ljava/lang/String;
+    invoke-static {v4, v5}, Lcom/sfp/privateclient/SFPLoginHash;->prehash(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v4
     invoke-virtual {v2, v3, v4}, Lorg/json/JSONObject;->put(Ljava/lang/String;Ljava/lang/Object;)Lorg/json/JSONObject;
     const/4 v3, 0x2
     if-ne v0, v3, :cond_login_path

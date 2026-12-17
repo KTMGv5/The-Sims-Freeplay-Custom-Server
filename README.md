@@ -69,6 +69,7 @@ Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `sta
 - **Android (`v119.0.286149`):**
   1. Install `sfp-v119-private.apk` from `http://<YOUR_LAN_IP>/tweak`.
   2. Open the game, tap the **SFP** pill, set your server URL to `http://<YOUR_LAN_IP>`, tap **Save & Test**, and sign in. *(Allow 10+ minutes if importing/downloading full update packs.)*
+  3. The SFP client updates itself from the server (`data/android/sfp-client.dex`); restart the game when it says an update was downloaded. A build that keeps failing to start is rolled back automatically. Android 9+ only.
 
 ### Web Portals
 
@@ -107,8 +108,11 @@ bash tweak/legacy/build_legacy.sh
 # Build a standalone modded iOS IPA (add --lite for stripped low-RAM build)
 .venv/bin/python tools/build_modded_ipa.py --ipa /path/to/FreePlay-v5.26.1.ipa
 
-# Patch & sign an Android v119 APK with the SFP client
+# Patch & sign an Android v119 APK with the SFP client (needs an Android SDK with d8: ANDROID_HOME)
 .venv/bin/python tools/patch_android_apk.py --input-apk /path/to/FreePlay-v119.apk --output-apk data/android/sfp-v119-private.apk
+
+# Ship an Android client update without a new APK: installed games download it on next launch
+.venv/bin/python tools/build_android_client.py
 
 # Apply or reset SBIN gameplay tweaks from CLI
 .venv/bin/python tools/apply_game_tweaks.py --help

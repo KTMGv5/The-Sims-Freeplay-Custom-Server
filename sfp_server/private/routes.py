@@ -6,6 +6,7 @@ import asyncio
 import base64
 from datetime import datetime, timezone
 import hashlib
+import json
 import html
 import logging
 import os
@@ -1286,6 +1287,51 @@ function pickSetupPlat(p) {{
     @router.get("/private/v119/exports")
     async def get_v119_exports() -> dict[str, Any]:
         return load_v119_export_catalog(cfg.assets_dir / "fm-0036")
+
+    # ------------------------------------------------------------------
+    # Android client updates: data/android/sfp-client.dex (tools/build_android_client.py)
+    # ------------------------------------------------------------------
+    android_client_dex = cfg.data_dir / "android" / "sfp-client.dex"
+    _android_client_cache: dict[str, Any] = {}
+
+    def _android_client_info() -> dict[str, Any] | None:
+        try:
+            st = android_client_dex.stat()
+            meta = json.loads(android_client_dex.with_suffix(".json").read_text(encoding="utf-8"))
+            build = int(meta.get("build") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        key = (st.st_mtime_ns, st.st_size, build)
+        if _android_client_cache.get("key") != key:
+            sha = hashlib.sha256(android_client_dex.read_bytes()).hexdigest()
+            _android_client_cache.update(
+                key=key,
+                info={
+                    "build": build,
+                    "build_label": str(meta.get("build_label") or ""),
+                    "sha256": sha,
+                    "size": st.st_size,
+                    "url": "/private/android/client.dex",
+                },
+            )
+        return dict(_android_client_cache["info"])
+
+    @router.get("/private/android/client")
+    async def android_client_manifest() -> dict[str, Any]:
+        info = await asyncio.to_thread(_android_client_info)
+        if info is None:
+            return {"ok": False, "error": "No Android client build on this server."}
+        return {"ok": True, **info}
+
+    @router.api_route("/private/android/client.dex", methods=["GET", "HEAD"], response_model=None)
+    async def android_client_dex_download() -> Response:
+        if not android_client_dex.is_file():
+            raise HTTPException(status_code=404, detail="No Android client build on this server.")
+        return FileResponse(
+            path=android_client_dex,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-cache, max-age=0"},
+        )
 
     # ------------------------------------------------------------------
     # Cydia repo (/repo/): Core, Addons and Legacy debs from data/tweak

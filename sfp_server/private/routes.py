@@ -324,7 +324,7 @@ def create_private_router(
         ann = updates.announcement_for(int(acct["account_id"]), setup_url=f"http://{host}/tweak")
         if ann is not None:
             repo = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
-            ann["body"] += " Tap Update to open it in Cydia."
+            ann["body"] += f" Or add {repo} in Cydia once and get updates there."
             ann["open_url"] = cydia_share_url(repo)
             ann["open_label"] = "Update"
         return ann

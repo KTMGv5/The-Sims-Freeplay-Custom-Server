@@ -104,6 +104,7 @@ public final class SFPUpdater {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
+            SFPClientBridge.strictTls(c);
             c.setConnectTimeout(10000);
             c.setReadTimeout(30000);
             if (c.getResponseCode() != 200) return false;

@@ -64,13 +64,27 @@ def test_token_goes_in_the_header_not_the_url() -> None:
     assert '"Authorization"' in http and '"Bearer "' in http
 
 
+def test_client_requests_check_the_public_servers_certificate() -> None:
+    client = (CLIENT / "SFPPrivateClient.smali").read_text()
+    http = client[client.index(".method public static httpJson("):]
+    http = http[: http.index(".end method")]
+    assert http.index("->secureBase") < http.index("->openConnection") < http.index("->strictTls") < http.index('"Authorization"')
+    tls = client[client.index(".method public static installTrustAllSsl("):]
+    assert tls.index("->captureTlsDefaults") < tls.index("->setDefaultHostnameVerifier")
+    for f in ("SFPUpdater.java", "SFPClientBridge.java"):
+        src = (REPO / "android-tweak/java/com/sfp/privateclient" / f).read_text()
+        assert src.count("strictTls(c)") == src.count(".openConnection()")
+
+
 def test_crash_reports_need_consent() -> None:
     up = (CLIENT / "SFPCrashReporter$1.smali").read_text()
     gate = up.index("SFPDiagnostics;->isEnabled")
     assert gate < up.index('"/private/crash-report"')
     assert '"consent"' in up
     client = (CLIENT / "SFPPrivateClient.smali").read_text()
-    assert "SFPDiagnostics;->maybeAsk" in client and "SFPDiagnostics;->addPanelSection" in client
+    assert "SFPDiagnostics;->maybeAsk" in client
+    panel = (REPO / "android-tweak/java/com/sfp/privateclient/SFPPanel.java").read_text()
+    assert "SFPDiagnostics.addPanelSection" in panel and "SFPPanel;->show" in client
     assert "SFPUpdater;->onResume" in client
 
 

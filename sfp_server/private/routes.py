@@ -38,6 +38,7 @@ from sfp_server.private.catalog import resolve_product
 from sfp_server.private.cydia_repo import CydiaRepo, cydia_share_url, repo_url_for_host
 from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
+from sfp_server.private.ingame_admin import create_ingame_admin_router, is_secure_request
 from sfp_server.scheduler import claim_daily_reward, get_daily_status
 from sfp_server.storage import ServerStorage
 from sfp_server.ui_compat import UI_HEAD_BOOTSTRAP_SCRIPT, apply_ui_classes
@@ -147,6 +148,12 @@ class PerfLogRequest(BaseModel):
     stalls: list[dict[str, Any]] = []
     plugins: list[str] = []
     consent: bool = False
+
+
+class ChangePasswordRequest(BaseModel):
+    # Login prehashes (storage.login_prehash), never the typed passwords
+    current_password_prehash: str
+    new_password_prehash: str
 
 
 class DiagnosticsConsentRequest(BaseModel):
@@ -302,6 +309,7 @@ def create_private_router(
     dev_bridge: DevBridge | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["private"])
+    router.include_router(create_ingame_admin_router(cfg, storage, _extract_token))
     bridge = dev_bridge or DevBridge()
     # Public-server protection: failed logins and new accounts per client IP
     login_failures = SlidingWindowLimiter(max_events=10, window_sec=15 * 60)
@@ -411,6 +419,44 @@ def create_private_router(
             "account": acct,
             "points_per_minute": cfg.playtime_points_per_minute,
         }
+
+    @router.post("/private/password", response_model=None)
+    async def private_change_password(
+        body: ChangePasswordRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any] | Response:
+        """Change the signed-in account's password. Signs out its other devices."""
+        if not is_secure_request(request):
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "error": "https_required", "message": "Changing the password needs HTTPS."},
+            )
+        acct = storage.get_private_account_by_token(_extract_token(authorization=authorization))
+        if acct is None:
+            return _unauth_response("Sign in first.")
+        key = f"pw:{acct['account_id']}"
+        retry = login_failures.retry_after(key)
+        if retry:
+            return _rate_limited(retry, "wrong passwords")
+        updated, status = await asyncio.to_thread(
+            storage.change_private_password,
+            int(acct["account_id"]),
+            current_prehash=body.current_password_prehash,
+            new_prehash=body.new_password_prehash,
+        )
+        request.state.capture_note = f"Private PASSWORD user={acct['username']} {status}"
+        if updated is None:
+            if status == "invalid":
+                login_failures.record(key)
+            message = {
+                "invalid": "Current password is wrong.",
+                "needs_password": "This older account needs its password reset by the server admin once.",
+            }.get(status, "The new password was not accepted.")
+            return {"ok": False, "error": status, "message": message}
+        login_failures.clear(key)
+        logger.info("Private password changed: %s", acct["username"])
+        return {"ok": True, "account": updated, "message": "Password changed. Other devices were signed out."}
 
     @router.get("/private/me", response_model=None)
     async def private_me(

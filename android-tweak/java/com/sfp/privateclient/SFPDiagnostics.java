@@ -81,7 +81,7 @@ public final class SFPDiagnostics {
         }
     }
 
-    /** Appended to the SFP panel body by SFPPrivateClient.showControlPanel. */
+    /** Appended to the SFP panel body by SFPPanel's Settings tab. */
     public static void addPanelSection(final Context ctx, LinearLayout body) {
         try {
             Object label = SFPClientBridge.call("makeSectionLabel", new Class<?>[] {Context.class, String.class},

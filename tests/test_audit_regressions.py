@@ -296,7 +296,10 @@ def test_android_smali_and_ios_tweak_hardening_markers() -> None:
     assert 'invoke-static {p0, v0}, Lcom/sfp/privateclient/SFPPrivateClient;->matchesDomain' in client_smali
     assert ".field public static volatile sPendingLoginCallback:J" in client_smali
     assert ".method public static cancelPendingLogins()V" in client_smali
-    assert "Landroid/app/Activity;->isFinishing()Z" in client_smali
+    panel = (
+        repo / "android-tweak" / "java" / "com" / "sfp" / "privateclient" / "SFPPanel.java"
+    ).read_text(encoding="utf-8")
+    assert "a.isFinishing()" in panel
 
     hud_smali = (
         repo / "android-tweak" / "smali" / "com" / "sfp" / "privateclient" / "SFPPrivateClient$3.smali"

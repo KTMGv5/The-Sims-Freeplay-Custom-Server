@@ -45,7 +45,7 @@ def is_login_prehash(value: str) -> bool:
 
 
 _SECRET_JSON_FIELD_RE = re.compile(
-    rb'("(?:password|password_prehash|new_password|current_password|old_password)"\s*:\s*")((?:[^"\\]|\\.)*)("?)',
+    rb'("(?:(?:new_|current_|old_)?password(?:_prehash)?)"\s*:\s*")((?:[^"\\]|\\.)*)("?)',
     re.IGNORECASE,
 )
 
@@ -1630,6 +1630,40 @@ class ServerStorage:
                 (acct_id,),
             ).fetchone()
             return (self._public_account(updated, include_token=True), "ok") if updated else (None, "invalid")
+
+    def change_private_password(
+        self, account_id: int, *, current_prehash: str, new_prehash: str
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Change a password after checking the current one; replaces the session token.
+
+        Returns (account with its new token, "ok") or (None, "invalid" | "needs_password" | "bad_hash").
+        """
+        current = (current_prehash or "").strip().lower()
+        new = (new_prehash or "").strip().lower()
+        if not is_login_prehash(current) or not is_login_prehash(new):
+            return None, "bad_hash"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM private_accounts WHERE account_id = ?", (int(account_id),)
+            ).fetchone()
+        if row is None:
+            return None, "invalid"
+        status = self._check_private_password(row, prehash=current)
+        if status != "ok":
+            return None, status
+        salt = secrets.token_hex(16)
+        pw_hash = self._stored_password_hash(str(row["username"]), prehash=new, salt_hex=salt)
+        with self._lock, self._conn:
+            # Only if nobody changed it in the meantime
+            updated = self._conn.execute(
+                """
+                UPDATE private_accounts SET password_salt = ?, password_hash = ?, auth_token = ?
+                WHERE account_id = ? AND password_hash = ?
+                RETURNING *
+                """,
+                (salt, pw_hash, f"sfpa_{secrets.token_hex(24)}", int(account_id), row["password_hash"]),
+            ).fetchone()
+        return (self._public_account(updated, include_token=True), "ok") if updated else (None, "invalid")
 
     def get_private_account_by_token(self, token: str) -> dict[str, Any] | None:
         clean = (token or "").strip()

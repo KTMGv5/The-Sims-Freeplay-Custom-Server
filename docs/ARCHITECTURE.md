@@ -1,67 +1,171 @@
-# Technical Architecture Overview
+# Architecture
 
-This document explains how requests, assets, saves, weather broadcasts, and client hooks flow across the iOS `v5.26.1` and Android `v119` ecosystems.
+How the server and its clients fit together. Setup and daily use are in the [README](../README.md).
 
----
+## Overview
 
-## 1. Request & Routing Pipeline
+```mermaid
+flowchart LR
+  subgraph Clients
+    old["Jailbroken iOS<br/>game 5.26.1"]
+    droid["Android<br/>game 119"]
+    new["Current iPhone<br/>game 119"]
+  end
+  old & droid & new -->|HTTP or HTTPS| app
+  subgraph Server
+    app["FastAPI app<br/>sfp_server/app.py"]
+    app --> synergy & cloudcell & cdn & private & admin
+    private --> db
+    cloudcell --> db[("SQLite or<br/>PostgreSQL")]
+    cloudcell --> saves["data/saves"]
+    cdn --> assets["assets/"]
+    admin --> assets & db
+  end
+```
 
-1. **Client Name Resolution / Proxy:** Devices route EA, Cloudcell, PopCap, and Firemonkeys domains (`GAME_DOMAINS` in `sfp_server/config.py`) to the server host via WireGuard VPN (`/vpn`), local DNS (`sfp_server/proxy/dns.py`), or on-device tweak/APK URL rewriting.
-2. **HTTP & TLS Termination (`run.py`, `sfp_server/tls/`):** Binds ports `80` (HTTP) and `443` (HTTPS using a local Root CA + SAN certificates stored under `certs/`).
-3. **Host-Aware FastAPI Routing (`sfp_server/app.py`):** Routes incoming requests across specialized routers:
-   - `sfp_server/synergy/`: Synergy device bootstrap, anonymous auth, entitlements, and server clock (`/admin/time` supports time travel / freezing).
-   - `sfp_server/cloudcell/`: SubSync `10508` / `10509` save upload, save download, profile sync, and Party Boat neighbor discovery.
-   - `sfp_server/cdn/`: Serves DataPush manifests (`manifest_400`), `.bin` DLC packs, `.sb` game data tables, and backported `v119` assets.
-   - `sfp_server/private/`: Private Edition accounts (`/private/login`, `/private/register`, `/private/me`), 60s playtime heartbeats, reward redemptions, `/private/world` weather feed, crash uploads (`/private/crash-report`), and client package downloads (`/tweak/*`).
-   - `sfp_server/admin/`: Local-network-restricted Admin Dashboard (`/admin`, strict ES5 JS for legacy iOS Safari compatibility).
+The game was written to talk to several EA services. The server answers for all of them, and adds its own API under `/private` for accounts, points and the panel.
 
----
+| Package | Replaces or provides |
+| --- | --- |
+| `sfp_server/synergy/` | EA Nimble: device ids, service directory, purchases, tracking |
+| `sfp_server/cloudcell/` | Firemonkeys Cloudcell: sync protocol, cloud saves, neighbors, time |
+| `sfp_server/cdn/` | Download servers: manifests, DLC packs, game data, asset conversion |
+| `sfp_server/private/` | Accounts, points, store, panel API, package downloads, Cydia source |
+| `sfp_server/admin/` | Admin page and its API |
+| `sfp_server/vpn/` | L2TP/IPSec setup page for playing away from home |
+| `sfp_server/proxy/`, `tls/` | DNS responder, HTTPS gateway, intercepting proxy, certificate authority |
+| `scheduler.py`, `community.py` | Weather rotation, daily rewards, backups; events, achievements, showcase |
+| `storage.py`, `db_backend.py` | All database access; one code path for SQLite and PostgreSQL |
 
-## 2. DataPush & 12-SBIN Patching Pipeline (`sfp_server/cdn/game_tweaks.py`)
+`run.py` starts the app with the HTTPS gateway, DNS responder and proxy that the options ask for.
 
-Stock `v5.26.1` game rules, pricing, timers, XP curves, and quests live inside 12 binary `.sb` files (checksummed in `assets/fm-0036/manifest_400`).
+## How game traffic reaches the server
 
-- Pristine stock files live in `data/base_sbins/`.
-- Whenever tweaks or presets are applied in Admin or via `tools/apply_game_tweaks.py`, the server:
-  1. Clones clean base SBINs from `data/base_sbins/`.
-  2. Applies rule transforms (`actions_1s`, `free_build_upgrades`, `free_store_starter`, `vip_infinite_town`, `no_energy_drain`, `move_speed_multiplier`, `unlock_lots_quests`, `build_event_booster`).
-  3. Writes updated SBINs into `assets/fm-0036/`, recalculates MD5 hashes + file sizes, and increments `data_push_id` in `manifest_400` so connected clients pull the new gameplay rules cleanly on next launch.
+| Way | Used by | Needs on the device |
+| --- | --- | --- |
+| The client rewrites URLs | All current clients | Nothing but the client |
+| DNS points EA's names at the server | iOS `5.26.1` in DNS mode, unmodified games | The server as DNS, and its Root CA |
+| HTTP proxy | Debugging | Proxy setting and the Root CA |
 
----
+With URL rewriting, a request for an EA host becomes `<server address>` plus the original path and query. The server notices that it was called by its own name and returns links on that name; otherwise it returns EA's names, which DNS mode relies on.
 
-## 3. Cross-Version Party Boat (`sfp_server/cloudcell/save_compat.py`)
+The public server stays reachable over plain HTTP because old iOS versions can't verify its certificate chain. Android and current iPhones upgrade it to verified HTTPS. A home server is used exactly as typed.
 
-Android `v119` (`savegame_version` `119*`) and iOS `v5.26.1` normally fail to visit one another's Party Boat neighbors due to schema & SubSync wrapper differences.
+### Behind a reverse proxy
 
-- `save_compat.py` detects newer save envelopes (`v119`) and normalizes neighbor-visit payloads while preserving raw backups in SQLite (`sfp_server/storage.py`), allowing both platforms to visit each other's towns.
-- The Admin Saves view marks `v119` uploads with the **Party Boat Cross-Play OK** badge.
+The server makes two decisions from the connection, so a proxy must report both correctly:
 
----
+- **Client address.** `/admin` and `/vpn` answer only private addresses. Forward `X-Forwarded-For`; without it every visitor has the proxy's own address, which is private, **and the admin page is open to the internet**. Set `SFP_ADMIN_AUTH_ENABLED=true` as a second barrier.
+- **HTTPS.** Changing a password and the in-game admin controls need it. It is recognised from the connection, from `X-Forwarded-Proto: https`, or from Cloudflare's `CF-Visitor` header. The last one matters when Cloudflare reaches nginx over plain HTTP, because nginx then reports `http` for everyone.
 
-## 4. iOS Native Tweak & Modded IPA (`tweak/SFPPrivate.m`, `tools/build_modded_ipa.py`)
+The HTTPS check keeps apps from sending credentials in the clear. It isn't proof of who is calling: a client could fake those headers, and would gain nothing, because the token and role are still checked.
 
-- **Universal Classic iOS Support (`armv7`, iOS `5.1.1+`):**
-  - Compiled without ARC (`-fno-objc-arc`) and linked with `-target armv7-apple-ios5.1`, `-compatibility_version 1.0.0`, and `-current_version 1.8.3`.
-  - Uses `NSURLConnection` + `@synchronized` + `dlsym()` runtime resolution (no `CFNetwork` eager link, no `libarclite`, no 64-bit integer div/mod helpers that break iOS 5/6 `libSystem`), configures a lean `NSURLCache` lazily on first foreground + `UIApplicationDidReceiveMemoryWarningNotification` purge, and neutralizes dead third-party ad/analytics/crash SDKs (`AdColony`, `Crashlytics`, `Supersonic`, `FBAppEvents`, `GAD*`, `Flurry`).
-- **EAGLContext 30/60 FPS Pacer, Turbo Mode, GL Resolution Scaler & Live Performance Graph (`v1.8.3`, `SFPPerfGraphView`):**
-  - Retail `SIMS3_UNIVERSAL` uses `im::ThreadedRunLoop` rather than `CADisplayLink` and strips debug bitmap font assets.
-  - `SFPPrivate.dylib` hooks `-[EAGLContext presentRenderbuffer:]` (plus `CADisplayLink` fallbacks), swizzles `CAEAGLLayer` (`setDrawableProperties:` -> `RetainedBacking=NO` & `RGB565` in Turbo, `setContentsScale:`) + `UIView setContentScaleFactor:` on iOS 7+ (`!sSFPIsLegacyIOS6`, scoped strictly to `CAEAGLLayer`-backed GL views) to cut fragment fill-rate on Retina GPUs, and enforces a monotonic `CACurrentMediaTime()` + `usleep` 31.0 ms frame pacer when `60 FPS: OFF`.
-  - Deep Firemonkeys engine hooks (`sfp_DebugAddBool`/`Int`/`Float` + Thread-4 `sfp_GameRunLoopTick`) enable `Turbo Mode` (forcing `Enable VBO`/`Enable IBO`, `Disable Fog`, 2-bone skinning cap, higher `Merge Mesh Primitive Limit`, and positive `LOD Bias Offset`).
-  - `SFPPerfGraphView` renders a pass-through CoreGraphics sparkline HUD showing live FPS, average/peak frame time (`ms`), `TURBO` indicator, and resident RAM (`TASK_BASIC_INFO`), with zero timer overhead when `Perf Graph: OFF`.
-- **Animation Channel Slot Bounds Guard (`0x00e61dd0`):**
-  - Stock `v5.26.1` `0x00e64fe8` (`ldrsh r1, [r2], 2`) passes `-1` (`0xFFFFFFFF`) into `0x00e61dd0` when playing backported `v119` animations with unmapped character/prop channels, reading `[slotsBegin - 4]` and overwriting adjacent heap allocations with interpolated quaternions (`0x3f800000`).
-  - `sfp_AnimGetSlotBuffer` hooks `0x00e61dd0` and redirects any negative, zero-capacity, or out-of-bounds slot index to a 64-byte, 16-byte-aligned scratch buffer (`sSFPDummyAnimSlot`), preventing heap corruption completely.
-- **Thread-Safe Engine & Server-Wide Weather Dispatch:**
-  - `SIMS3_UNIVERSAL` registers time-of-day (`Day`, `Night`, `DayNight`) and weather (`Sunny`, `Snow`, `SnowXmas`, `Stormy`) functors into `sSFPWeatherActions[0..6]`.
-  - To avoid thread-affinity crashes in Firemonkeys' C++ scene graph, `SFPPrivate.dylib` never triggers weather functors from UI/Main Thread callbacks. Instead, `_weatherTimer` (30s) + foreground + `/private/heartbeat` update barrier-ordered desire/revision flags, and `sfp_GameRunLoopTick` (hooked at `0x000237f0` on the engine's Thread 4 run loop) executes the C++ weather slot safely—including restoring `DayNight` + `Sunny` once when server weather is turned off. A `WeatherSystem` destructor guard (`sfp_WeatherTeardown` at `0x005d4d68`) clears cached functor slots on scene teardown so stale pointers are never invoked.
-- **Standalone Modded IPA & Stripped Lite IPA (`tools/build_modded_ipa.py`):**
-  - Injects `LC_LOAD_DYLIB` (`compat_version=0.0.0`, `current_version=1.8.3`) for `@executable_path/Frameworks/SFPPrivate.dylib`, patches static `ThumbnailCache` constants `(1, 0, 2, 12)`, strips App Store DRM metadata & `embedded.mobileprovision`, adjusts `__LINKEDIT` shift cleanly, updates `Info.plist` (`SFPPrivateLite=True` in `--lite`), stamps explicit world-readable UNIX modes (`0o100644`/`0o100755`), and pseudo-signs both Mach-O binaries with `ldid` while preserving entitlements.
-  - `--lite` mode additionally drops non-English `published/strings/` + `.lproj` localizations and losslessly strips top PVRTC4 mip-0 levels from `IM3M3G`/`IM4M3G` `textures/*.m3g` and LZMA `ARC0` `textures_cas/*.bar` archives (`128px` textures, `512px` town/house maps) to slash RAM, VRAM, and NAND storage on 256–512 MB devices.
+## Accounts and permissions
 
----
+**Passwords.** Clients don't send the typed password. They send PBKDF2-HMAC-SHA1 of it (salt `sfp-login-v1:` plus the lowercase username, 10,000 rounds, 32 bytes, hex). The server hashes that again with a random salt before storing it. The client hash works as a login secret, so it deserves HTTPS too.
 
-## 5. Android `v119` Client (`android-tweak/smali/`, `tools/patch_android_apk.py`)
+Accounts from before `2.6.4` have an older record that the client hash can't be checked against. The server answers `needs_password`; the iOS Core then sends the password once and the record is upgraded. The Android and current-iPhone clients don't do that, so those accounts need one password reset.
 
-- `tools/patch_android_apk.py` decompiles `classes*.dex`, injects `com.sfp.privateclient.*` into `smali_classes7`, trusts the local server CA, rewrites EA/Cloudcell/Nimble URL routers to the custom server, disables third-party ad SDKs, bridges Google Play / Facebook / Cloudcell callbacks to SFP Private Accounts, zipaligns, and signs with APK Signature Scheme v1 + v2 (`tools/apk_signer.py`).
-- `SFPPrivateClient.smali` provides the floating HUD pill, Private Account login, Party Boat friend sync, expanded Playtime Rewards (`simoleons_250k`, `lp_100`, `sp_100`, `mega_pack`, `simoleons_1m`, `lp_500`, `builder_vault`), `Reset Pill Pos`, and read-only `world_weather` status from `/private/world` and `/private/me`. All static UI/network helpers are declared `public static` so inner runnable/listener classes (`$1`..`$10`) pass strict Android 14–17 ART access verification without `acc$000` synthetic bridges.
-- `SFPCrashReporter.smali` chains `Thread.UncaughtExceptionHandler`, persists unhandled Java tracebacks to `filesDir/sfp_crash_pending.txt`, and uploads them on next startup to `POST /private/crash-report`.
+**Sessions.** Signing in returns a token, which clients send as `Authorization: Bearer`. It isn't put in URLs, where it would end up in logs. Changing the password replaces it, which signs out every other device. Failed sign-ins and sign-ups are rate limited, and passwords are removed from the traffic log.
+
+**Roles** are `player`, `dev` and `admin`, and are set only on the admin page.
+
+| Surface | Reachable from | Protected by | Can do |
+| --- | --- | --- | --- |
+| `/admin` | LAN and VPN | Optional login | Everything |
+| `/private/admin/*` | Internet | `admin` token and HTTPS (LAN/VPN may use HTTP) | Weather, events, announcements, gifts, points |
+| Other `/private/*` | Internet | Account token where needed | The player's own account |
+
+The in-game controls (`private/ingame_admin.py`) are kept small on purpose. They can't change passwords, roles, saves, backups or files, which limits the damage of a stolen admin session. The role is checked on every request; hiding the panel tab is only cosmetic.
+
+## Cloud saves and neighbors
+
+`POST /CC_Sync.php` carries Cloudcell's binary format (`cloudcell/blob.py`), with several requests in one message. `sync.py` handles each one. The important ones are `10509`, which returns an upload address, and `10508`, which returns download addresses.
+
+- Saves are files in `data/saves/<member>/`, with their details in the database. A replaced save is kept as `.bak`.
+- Game versions up to `2000` use slot `ios`, newer ones `v119`. One player can have both without either overwriting the other.
+- The two versions use different save formats. When a `5.26.1` player visits a `v119` town, `save_compat.py` builds a converted copy. **The neighbor's own save is never changed.**
+- `save_editor.py` inspects and edits saves for the admin page and takes a snapshot first.
+
+## Game content
+
+The game downloads content on its own at launch. A manifest lists packs, each named after the MD5 of its file list, and carries a `data_push_id`. A higher id tells devices that something changed.
+
+**Game rules** are binary tables (`.sb`). `cdn/game_tweaks.py` starts from the originals in `data/base_sbins/`, applies the chosen rules, recalculates the checksums, writes the results to `assets/fm-0036/` and raises `data_push_id` in `manifest_400`. Starting from the originals every time means rules don't pile up and can always be reset.
+
+**Newer content on the old game.** `cdn/backport.py`, `converter.py` and `m3g.py` turn `v119` models, textures and text into formats that `5.26.1` can read, and skip items it can't support. `homestore_opt.py` hides repeated color variants from the store without removing them, so saves that use them still load.
+
+**Weather.** The current weather is stored by the server and returned by `/private/world`, `/private/me` and the heartbeat. The admin page, the in-game controls and the scheduler all change the same setting. On `5.26.1` the Addons tweak applies it live. On `v119` the server publishes a small data pack that the game picks up when it next loads or checks in.
+
+## Points and store
+
+A signed-in client sends a heartbeat every minute and earns points for it. The game still believes it is using the App Store or Google Play: the client answers the product list from `/private/store/catalog` with prices in points, and a purchase goes to `/private/store/purchase`. The server sets prices, checks the balance and returns a receipt token. No real store is contacted.
+
+## Clients
+
+### iOS 5.26.1 (`tweak/`)
+
+Cydia Substrate tweaks for `armv7`, without ARC, built by `tweak/build.sh`. Both packages share one version number.
+
+- **Core** (`SFPPrivateCore.m`): redirection, sign-in through Game Center hooks, store, panel, fast buy catalog, full-DLC unlock, crash reporter, and disabling of dead ad and analytics SDKs. It also guards against animations from newer content that use channels this version lacks, which used to corrupt memory.
+- **Addons** (`SFPPrivateAddons.m`): fixes for the train station / town map crash and the park animation crashes, plus server weather in lots and on the town map. After two quick crashes at launch it starts without any game hooks.
+- **Legacy** (`legacy/`): a separate all-in-one build for iOS 5.1.1 – 7.1.2.
+
+Two rules keep the hooks safe. Every address is compared with the original instructions before it is patched, so another game build is left alone. And weather changes run on the game's own engine thread, because the engine crashes if its scene is touched from the UI thread.
+
+`tools/build_modded_ipa.py` puts the tweaks inside the IPA instead. `--lite` also shrinks textures and drops languages for devices with little memory.
+
+Packages in `data/tweak/` are served as a Cydia source at `/repo/`. Its index is rebuilt when a file changes, so copying a new package there releases it.
+
+### Android 119 (`android-tweak/`)
+
+```mermaid
+flowchart LR
+  boot["Boot loader<br/>in the APK"] -->|picks| dex["Client dex"]
+  dex -->|"after 30 s running"| ok["Marked healthy"]
+  dex -->|checks for a newer build| srv["/private/android/client"]
+  srv -->|"download, check SHA-256"| next["next.dex"]
+  next -->|next launch| boot
+```
+
+- `tools/patch_android_apk.py` makes the one-time changes to the APK: URL routing, sign-in and store bridges, network settings, the boot loader and signing.
+- The client itself is a separate dex: `smali/` for the older parts and `java/` for the panel, updater and diagnostics. The APK contains one copy, and the server can deliver newer ones without a reinstall.
+- `boot/` chooses which copy to load. A downloaded build that fails to reach "healthy" in two launches is marked bad, and the copy in the APK is used again.
+
+The download's checksum comes from the same server as the file, so it catches damaged downloads, not a hostile server. Players trust the server they connect to with code as well as data.
+
+### Current iPhones, 119 (`tweak/modern/`)
+
+`SFPModern.m` is an `arm64` library that `tools/build_modern_ipa.py` adds to the app. Without a jailbreak, the game's signed code can't be patched while it runs, so the library only replaces Objective-C methods:
+
+| Area | What is replaced |
+| --- | --- |
+| Network | `NSURLSession` and `NSURLConnection` requests to EA hosts; known ad hosts are blocked |
+| Sign-in | `GKLocalPlayer` answers with the server account |
+| Store | StoreKit 1 product lists, payments and receipts |
+| Panel | Added on top of the game's window |
+
+The IPA tool adds one load command in free header space, so no code moves. It drops the old signature and allows plain HTTP for home servers. It refuses an encrypted app, or one that already has the client. The source app is only read.
+
+> **Status:** it builds and the packaging is tested, but it hasn't run on a real device yet.
+
+## Data and backups
+
+| Path | Contents |
+| --- | --- |
+| `data/sfp_server.db` | SQLite database; unused when `SFP_DATABASE_URL` is set |
+| `data/saves/` | Cloud saves |
+| `data/backups/` | Automatic backups |
+| `data/base_sbins/` | Original game tables |
+| `data/tweak/`, `data/android/` | Packages handed to players |
+| `data/crashes/`, `data/perf_logs/` | Reports from players who agreed |
+| `certs/` | Root CA and host certificates. **Keep `ca.key` private:** devices that trust this CA accept anything it signs |
+| `assets/` | Your game files |
+
+None of these are in git.
+
+## Tests
+
+`.venv/bin/python -m pytest -q` runs against temporary folders and SQLite; `tests/conftest.py` keeps it away from a real database. Tests that need game files are skipped when those are missing.
+
+The tests cover the server, file formats and packaging. They can't show that a client works in the game, so client changes also need a run on a device or emulator. Point it at a separate test server: a client that is signed in to a live server can upload saves to it.

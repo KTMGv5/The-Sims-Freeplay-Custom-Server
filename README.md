@@ -1,127 +1,173 @@
-# Sims FreePlay Custom Server (iOS v5.26.1 & Android v119)
+# The Sims FreePlay Custom Server
 
-A self-hosted custom server, modular iOS `8.0+` tweak suite, and Android `v119` client mod for **The Sims FreePlay**.
+A self-hosted server for **The Sims FreePlay**, with clients for jailbroken iOS (game `v5.26.1`), Android (`v119`) and, as an experiment, current iPhones (`v119`).
 
-> **Note:** No copyrighted EA game files, `.ipa`s, `.apk`s, or assets are included in this repo—you bring your own game copy and local DLC files.
+It replaces the online parts of the game: cloud saves, neighbors, downloads, the store and events. There is no real money in it. You earn **Playtime Points** by playing and spend them in the game's own store.
 
----
+> **No game files are included.** This repo has no EA assets, `.ipa` or `.apk` files. You bring your own copy of the game and its DLC.
 
-## Supported Clients
+**Contents:** [Clients](#clients) · [Join the public server](#join-the-public-server) · [Run your own server](#run-your-own-server) · [Connect a device](#connect-a-device) · [The SFP panel](#the-sfp-panel) · [Configuration](#configuration) · [Building](#building) · [Troubleshooting](#troubleshooting)
 
-| Platform | Game Version | Setup Method | Server Download Path |
+How it all works inside is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Clients
+
+| Device | Game | How it is installed | Status |
 | --- | --- | --- | --- |
-| **iOS 8.0+** (`armv7`) | `5.26.1` | Modular Cydia Tweaks (**Core** + **Addons**) | `/tweak/sfp-private-core.deb` + `/tweak/sfp-private-addons.deb` |
-| **iOS 5.1.1 – 7.1.2 *(Experimental)*** (`armv7`) | `5.26.1` | Legacy All-in-One Cydia Tweak (no Core/Addons split) | `/tweak/sfp-private-ios5-7-legacy.deb` |
-| **iOS 5.1.1 – 9.x** (`armv7`) | `5.26.1` | Standalone Modded IPA (AppSync — no `.deb` needed) | `/tweak/sfp-private-5261.ipa` or `/tweak/sfp-private-5261-lite.ipa` |
-| **Android** (ARM/ARM64) | `119.0.286149` | Patched Signed APK (`sfp-v119-private.apk`) | `/tweak/sfp-v119-private.apk` |
+| iOS 8.0+ jailbroken (`armv7`) | `5.26.1` | **Core** + **Addons** packages from Cydia | Stable (`2.6.14`) |
+| iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package, or the Lite IPA | Experimental |
+| Android 9+ | `119.0.286149` | Patched APK; the SFP client then updates itself | Working |
+| iPhone/iPad on iOS 15+, no jailbreak | `119.0.286149` | IPA you build and sign with your own Apple ID | Experimental, not yet tested on a device |
 
----
+## Join the public server
 
-## Quick Start (4 Steps)
+The iOS tweaks (`2.6.1+`) and the Android client use the community server `fp.idobyte.com` unless you change it. No DNS changes or certificates are needed.
 
-### 1. Install Dependencies
+- **iOS (jailbroken):** in Cydia, add the source `http://fp.idobyte.com/repo/` and install **Sims FreePlay Private Core** and **Sims FreePlay Private Addons**. Updates then show up in Cydia. The packages are also on the [releases page](https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server/releases/latest).
+- **Android:** install the APK from `http://fp.idobyte.com/tweak`.
+
+Open the game, tap the **SFP** button and create an account.
+
+The first launch can take **10 minutes or more** while the game downloads and unpacks its content, longer on old devices. Stay on Wi-Fi and leave the game open.
+
+## Run your own server
+
+You need Linux and Python 3.11 or newer.
 
 ```bash
 git clone https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server.git
 cd The-Sims-Freeplay-Custom-Server
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Start the Server
+**Add your game files.** Put your `5.26.1` DLC (`manifest_400` and the `.bin` packs) in `assets/fm-0036/`. To change game rules from the admin page, also put the original `.sb` files in `data/base_sbins/`. `assets/`, `data/` and `certs/` are ignored by git.
+
+**Start it.** `start.sh` uses ports 80, 443 and 53 (DNS), so it needs root. It finds your LAN address, creates a certificate authority on first run and prints the addresses to open.
 
 ```bash
-sudo ./start.sh
+sudo ./start.sh                 # run in this terminal
+sudo bash install_service.sh    # or install it as a systemd service
 ```
 
-- Uses SQLite (`data/sfp_server.db`) out of the box—no external database required.
-- Optional PostgreSQL support: set `SFP_DATABASE_URL` or migrate an existing SQLite DB with `tools/migrate_sqlite_to_postgres.py`.
-- Custom ports: `SFP_HTTP_PORT=8080 SFP_HTTPS_PORT=8443 sudo -E ./start.sh`. Game clients always connect on `443`, so forward `443` to your HTTPS port if you change it.
-- Want it to run 24/7 on Linux? Install the `systemd` service: `sudo bash install_service.sh`.
+| Page | Address | Who can open it |
+| --- | --- | --- |
+| Setup and downloads | `http://<server>/tweak` | Everyone |
+| Cydia source | `http://<server>/repo/` | Everyone |
+| Admin | `http://<server>/admin` | LAN and VPN only |
+| VPN setup (L2TP/IPSec) | `http://<server>/vpn` | LAN and VPN only |
 
-### 3. Add Your Own Game DLC Files
+> **Before you put it on the internet:** the admin page has **no login by default**; only the LAN/VPN check protects it. Set `SFP_ADMIN_AUTH_ENABLED=true` in `.env`. Behind a reverse proxy, pass the real client address too, or every visitor looks local. See [Behind a reverse proxy](docs/ARCHITECTURE.md#behind-a-reverse-proxy).
 
-Place your `5.26.1` DLC files (`manifest_400` and `.bin` packs) into `assets/fm-0036/`, and keep your base `.sb` files in `data/base_sbins/` if you want to use **Private Edition Studio** tweaks in `/admin`.
+## Connect a device
 
-> **Patience on first launch:** Depending on how many update/DLC packs and custom assets you import, the game can take **10+ minutes** on first launch (or after a large DataPush update) to finish downloading, verifying, and unpacking everything—especially on older iOS hardware. Leave the app open on Wi-Fi until the progress finishes.
+Replace `<server>` with your server's LAN address. The panel's Settings tab holds the server address on Android and current iPhones; on jailbroken iOS it is in the SFP panel.
 
-### Just Want to Play? Join the Public Server
+### iOS, jailbroken
 
-The iOS tweaks (`2.6.1+`) and the Android APK connect to the public community server **`http://fp.idobyte.com`** out of the box, with no DNS changes and no certificate to install:
+1. In Cydia, add `http://<server>/repo/` and install Core and Addons. On iOS 5.1.1 – 7.1.2, install the legacy package instead.
+2. Open the game, tap **SFP**, set the server to `http://<server>` and sign in.
 
-- **iOS (`8.0+`, Jailbroken):** install `sfp-private-core.deb` and `sfp-private-addons.deb` (from the [latest release](https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server/releases/latest) or `http://fp.idobyte.com/tweak`), launch the game, tap the **SFP** pill and create an account.
-- **Android (`v119`):** install `sfp-v119-private.apk` from `http://fp.idobyte.com/tweak`, open the game and sign in from the **SFP** pill.
+Setting the server to `http://cdn.skum.eamobile.com` selects the classic DNS mode. The device must then use your server for DNS and trust the Root CA from `http://<server>/tweak`.
 
-To use your own server instead, open the **SFP** pill and set the server URL to your server's address (e.g. `http://192.168.1.10`). Both clients then send all of the game's EA traffic straight to that address. On iOS, setting the URL to `http://cdn.skum.eamobile.com` switches back to the classic DNS mode (LAN DNS + Root CA, step 4 below); upgrades keep whatever URL was already saved.
+### Android
 
-### 4. Connect Your Phone or Tablet
+1. Install `sfp-v119-private.apk` from `http://<server>/tweak`.
+2. Open the game, tap **SFP**, set the server under **Settings** and sign in under **Account**.
 
-Replace `<YOUR_LAN_IP>` with your computer's local IP address (printed when `start.sh` launches):
+Later client updates come from the server. The game downloads them in the background and uses them after a restart. An update that keeps failing to start is rolled back.
 
-- **iOS (`8.0+`, Jailbroken):**
-  1. Visit `http://<YOUR_LAN_IP>/tweak` in Safari and install + trust the **Root CA Certificate**.
-  2. Install **Core** (`sfp-private-core.deb`) and **Addons** (`sfp-private-addons.deb`), or install a standalone modded `.ipa` via Filza/AppSync.
-  3. Launch the game, tap the floating **SFP** pill, and sign in or create an account. *(Allow 10+ minutes if syncing full DLC/update packs for the first time.)*
-- **iOS (`5.1.1 – 7.1.2`, Experimental):**
-  1. Visit `http://<YOUR_LAN_IP>/tweak` in Safari and install the **Root CA Certificate**.
-  2. Install **`sfp-private-ios5-7-legacy.deb`** (all-in-one legacy build for iPhone 3GS/4/4S & iPad 1/2/3) or use the **Stripped Lite IPA** instead of the iOS `8.0+` Core/Addons packages.
-- **Android (`v119.0.286149`):**
-  1. Install `sfp-v119-private.apk` from `http://<YOUR_LAN_IP>/tweak`.
-  2. Open the game, tap the **SFP** pill, set your server URL to `http://<YOUR_LAN_IP>`, tap **Save & Test**, and sign in. *(Allow 10+ minutes if importing/downloading full update packs.)*
-  3. The SFP client updates itself from the server (`data/android/sfp-client.dex`); restart the game when it says an update was downloaded. A build that keeps failing to start is rolled back automatically. Android 9+ only.
+### iPhone or iPad on current iOS (experimental)
 
-### Web Portals
-
-- **Setup & Downloads:** `http://<YOUR_LAN_IP>/tweak`
-- **Admin Dashboard:** `http://<YOUR_LAN_IP>/admin` *(LAN-only, protected by Admin Master login)*
-- **WireGuard VPN Portal:** `http://<YOUR_LAN_IP>/vpn` *(connect from outside your home network)*
-
----
-
-## Key Features
-
-- **Cloud Saves & Cross-Version Party Boat:** Back up saves per slot and visit neighbor towns seamlessly between iOS `v5.26.1` and Android `v119`.
-- **Private Edition Studio:** Toggle 12-SBIN gameplay rules (1s actions, free build, free store, XP/town multipliers, walk speed, unlocked lots) from `/admin`.
-- **Live Server Weather & Time:** Broadcast Sunny, Snow, Christmas Snow, Storm, Day, or Night to all connected players. On iOS the town map sky follows it too (night, storm and snow skies, built by `tools/build_townmap_sky_pack.py`).
-- **Playtime Rewards & Free Store:** Earn Playtime Points automatically while playing and redeem currency/bundles in the in-game SFP Hub.
-- **Modular iOS Tweaks (`v2.6.14`):**
-  - `SFPPrivateCore.dylib`: Accounts, RBAC, Cloud Saves, Party Boat, Free Store, Mod Catalog, Plugin Loader, Crash Reporter.
-  - `SFPPrivateAddons.dylib`: essential game fixes only: the train station / town map crash fix, the park animation crash guard, server world weather in lots, and weather skies on the town map. It enters safe mode (no game hooks) after two quick launch crashes in a row.
-  - The 2.4 optional plugins (`FreeCam`, `Atmosphere`, `BuildQoL`, `QuickTown`, `SoundPack`) were removed in 2.6.0; the new Addons package conflicts with them, so Cydia removes them on upgrade.
-- **Built-in Diagnostics:** Automatic crash log uploads and frame/GL/CPU lag analyzer in `/admin`.
-
----
-
-## Included Tools & Common Commands
+You need a **decrypted** copy of game `119.0.286149`, unpacked so that the folder contains `Payload/`.
 
 ```bash
-# Run the test suite
-.venv/bin/pytest -q
-
-# Rebuild iOS .dylibs and .debs (requires Theos + iPhoneOS SDK)
-bash tweak/build.sh
-
-# Rebuild only the experimental iOS 5.1.1–7.1.2 legacy .deb
-bash tweak/legacy/build_legacy.sh
-
-# Build a standalone modded iOS IPA (add --lite for stripped low-RAM build)
-.venv/bin/python tools/build_modded_ipa.py --ipa /path/to/FreePlay-v5.26.1.ipa
-
-# Patch & sign an Android v119 APK with the SFP client (needs an Android SDK with d8: ANDROID_HOME)
-.venv/bin/python tools/patch_android_apk.py --input-apk /path/to/FreePlay-v119.apk --output-apk data/android/sfp-v119-private.apk
-
-# Ship an Android client update without a new APK: installed games download it on next launch
-.venv/bin/python tools/build_android_client.py
-
-# Apply or reset SBIN gameplay tweaks from CLI
-.venv/bin/python tools/apply_game_tweaks.py --help
-
-# Inspect/verify local DLC asset packs
-.venv/bin/python tools/import_assets.py --help
-
-# Migrate SQLite data/sfp_server.db -> PostgreSQL
-.venv/bin/python tools/migrate_sqlite_to_postgres.py --help
+tweak/modern/build.sh
+.venv/bin/python tools/build_modern_ipa.py /path/to/unpacked-game data/ios/SFPModern.dylib data/ios/SFP-v119.ipa
 ```
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for server internals and technical details.
+Install the IPA with a sideloading tool that signs it with your Apple ID. Apps signed with a free Apple ID stop opening after 7 days and have to be installed again. `--bundle-id` gives the app its own id, so it can sit beside the App Store game.
+
+Don't share the IPA: it contains EA's game.
+
+## The SFP panel
+
+Tap the floating **SFP** button in the game. You can drag it out of the way.
+
+On Android and current iPhones the panel has these tabs:
+
+| Tab | What it does |
+| --- | --- |
+| Home | Points, neighbors and server weather |
+| Rewards | Currency packs (Android only, `dev` and `admin` accounts) |
+| Account | Sign in, create an account, change password, sign out |
+| Admin | Server controls (`admin` accounts) |
+| Settings | Server address, button position and, on Android, crash reports |
+
+**Admin** can set the weather and time of day for everyone or rotate them, start and end events, send announcements, and send gifts and points. It can't change passwords, roles or saves; those stay on the admin page. An account becomes an admin when its role is set there.
+
+Changing a password signs out the account's other devices.
+
+## What the server does
+
+- **Cloud saves** with separate slots for `v5.26.1` and `v119`, snapshots and automatic backups.
+- **Party Boat** between both game versions, so iOS and Android players can visit each other.
+- **Live weather**, set by hand or rotated on a schedule. On iOS the town map sky follows it.
+- **Game rules** from the admin page: action times, prices, XP, walking speed, locked lots and more.
+- **Events, achievements, daily rewards** and a community page at `/community`.
+- **Crash and performance reports**, only from players who agreed. They are kept for up to 30 days, and turning reports off deletes them.
+
+## Configuration
+
+Settings are environment variables or lines in `.env`. These are the useful ones; `sfp_server/config.py` has them all.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SFP_DATABASE_URL` | empty | PostgreSQL address. Empty uses SQLite in `data/sfp_server.db` |
+| `SFP_ADMIN_AUTH_ENABLED` | `false` | Require a login for the admin page |
+| `SFP_PLAYTIME_POINTS_PER_MINUTE` | `10` | Points earned while playing |
+| `SFP_PLAYTIME_STARTER_POINTS` | `250` | Points a new account starts with |
+| `SFP_ROLLING_BACKUP_INTERVAL_HOURS` | `6` | Time between automatic backups |
+| `SFP_ROLLING_BACKUP_KEEP` | `10` | Backups to keep |
+| `SFP_ROLLING_BACKUP_MIRROR_DIR` | empty | Second copy of each backup, ideally on another disk |
+| `SFP_DIAGNOSTICS_RETENTION_DAYS` | `30` | How long reports are kept |
+| `SFP_TLS_PROFILE` | `legacy` | `legacy` allows TLS 1.0 for old iOS, `modern` needs 1.2 |
+
+`start.sh` also reads `SFP_HTTP_PORT`, `SFP_HTTPS_PORT` and `SFP_DNS_IP`. In DNS mode game clients always use port 443, so forward it if you change the HTTPS port.
+
+To move from SQLite to PostgreSQL, see `tools/migrate_sqlite_to_postgres.py --help`.
+
+## Building
+
+```bash
+.venv/bin/python -m pytest -q                  # tests
+
+bash tweak/build.sh                            # iOS Core, Addons and legacy packages
+.venv/bin/python tools/build_modded_ipa.py --ipa FreePlay-5.26.1.ipa       # 5.26.1 IPA (--lite for old devices)
+
+.venv/bin/python tools/patch_android_apk.py --input-apk FreePlay-v119.apk --output-apk data/android/sfp-v119-private.apk
+.venv/bin/python tools/build_android_client.py # client update only, no new APK
+
+tweak/modern/build.sh                          # client for current iPhones
+```
+
+- The iOS builds need [Theos](https://theos.dev) in `~/theos`: the `iPhoneOS9.3` SDK for the tweaks, `iPhoneOS10.3` for the current-iPhone client.
+- The Android builds need `javac`, `smali`, `baksmali` and an Android SDK (`ANDROID_HOME`). Patching an APK also needs `apktool`.
+
+> Both Android commands write to `data/android/`, which is what a running server hands out. Building there **publishes the client to players**. Use another output path to try something first.
+
+Other tools: `apply_game_tweaks.py` (game rules), `import_assets.py` (check DLC packs) and `build_townmap_sky_pack.py` (weather skies). Each has `--help`.
+
+## Troubleshooting
+
+| Problem | Try this |
+| --- | --- |
+| Stuck on the first download | Wait on Wi-Fi with the game open; it can take more than 10 minutes |
+| "Admin controls need an HTTPS connection" | Use the server's `https://` address, or connect from the LAN or VPN. Behind a proxy, see [this section](docs/ARCHITECTURE.md#behind-a-reverse-proxy) |
+| No Admin tab | Set the account's role to `admin` on the admin page, then reopen the game |
+| An old account can't sign in on Android or a current iPhone | Reset its password once on the admin page. Accounts from before `2.6.4` use an older password format |
+| Signed out after a password change | Expected on every other device; sign in with the new password |
+
+## License
+
+See [LICENSE](LICENSE). The Sims FreePlay belongs to Electronic Arts. This project isn't affiliated with or endorsed by EA.

@@ -52,6 +52,18 @@ def test_login_sends_only_the_hash() -> None:
     assert 'const-string v3, "password"\n' not in smali
 
 
+def test_token_goes_in_the_header_not_the_url() -> None:
+    # URLs end up in the server's access log
+    for f in (REPO / "android-tweak").rglob("*"):
+        if f.suffix in (".smali", ".java"):
+            txt = f.read_text(encoding="utf-8")
+            assert "?token=" not in txt and "&token=" not in txt, f.name
+    client = (CLIENT / "SFPPrivateClient.smali").read_text()
+    http = client[client.index(".method public static httpJson("):]
+    http = http[: http.index(".end method")]
+    assert '"Authorization"' in http and '"Bearer "' in http
+
+
 def test_crash_reports_need_consent() -> None:
     up = (CLIENT / "SFPCrashReporter$1.smali").read_text()
     gate = up.index("SFPDiagnostics;->isEnabled")

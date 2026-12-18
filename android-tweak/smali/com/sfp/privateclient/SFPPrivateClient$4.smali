@@ -154,13 +154,7 @@
     invoke-static {}, Lcom/sfp/privateclient/SFPPrivateClient;->isLoggedIn()Z
     move-result v2
     if-eqz v2, :cond_public_friends
-    new-instance v2, Ljava/lang/StringBuilder;
-    const-string v3, "/private/me?token="
-    invoke-direct {v2, v3}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-    sget-object v3, Lcom/sfp/privateclient/SFPPrivateClient;->sAuthToken:Ljava/lang/String;
-    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-    move-result-object v2
+    const-string v2, "/private/me"
     const-string v3, "GET"
     invoke-static {v2, v3, v1}, Lcom/sfp/privateclient/SFPPrivateClient;->httpJson(Ljava/lang/String;Ljava/lang/String;Lorg/json/JSONObject;)Lorg/json/JSONObject;
     move-result-object v1
@@ -213,13 +207,7 @@
     if-ne v0, v2, :cond_post
 
     :cond_fetch_friends
-    new-instance v2, Ljava/lang/StringBuilder;
-    const-string v3, "/private/friends?token="
-    invoke-direct {v2, v3}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-    sget-object v3, Lcom/sfp/privateclient/SFPPrivateClient;->sAuthToken:Ljava/lang/String;
-    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-    move-result-object v2
+    const-string v2, "/private/friends"
     const-string v3, "GET"
     invoke-static {v2, v3, v1}, Lcom/sfp/privateclient/SFPPrivateClient;->httpJson(Ljava/lang/String;Ljava/lang/String;Lorg/json/JSONObject;)Lorg/json/JSONObject;
     move-result-object v1

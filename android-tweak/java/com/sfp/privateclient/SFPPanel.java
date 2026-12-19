@@ -30,7 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The SFP panel: Home, Rewards (dev/admin), Account, Admin (admin) and Settings tabs.
+ * The SFP panel: Home, Towns, Rewards (dev/admin), Account, Admin (admin) and Settings tabs.
  *
  * Opened by SFPPrivateClient.showControlPanel. Which tabs show is only cosmetic: the server checks
  * the account's role on every request. All of it runs on the main thread except run().
@@ -53,7 +53,7 @@ public final class SFPPanel {
     private final ScrollView scroll;
     private final LinearLayout body;
     private String builtFor = "";
-    private JSONObject admin;
+    private JSONObject admin, towns;
     private boolean busy;
 
     /** Every account response passes through here (SFPPrivateClient.applyAccountJson). */
@@ -165,6 +165,7 @@ public final class SFPPanel {
         builtFor = stateKey();
         List<String> names = new ArrayList<>();
         names.add("Home");
+        if (loggedIn()) names.add("Towns");
         if (isDev()) names.add("Rewards");
         names.add("Account");
         if (isAdmin()) names.add("Admin");
@@ -175,6 +176,7 @@ public final class SFPPanel {
             TextView b = button(n, n.equals(sTab) ? ACCENT : CARD, new Runnable() {
                 @Override public void run() {
                     sTab = n;
+                    towns = null; // the game may have uploaded since
                     render();
                 }
             });
@@ -187,6 +189,7 @@ public final class SFPPanel {
         scroll.scrollTo(0, 0);
         saySummary();
         switch (sTab) {
+            case "Towns": towns(); break;
             case "Rewards": rewards(); break;
             case "Account": account(); break;
             case "Admin": admin(); break;
@@ -213,6 +216,91 @@ public final class SFPPanel {
         String w = SFPClientBridge.staticString("sServerWeatherLabel");
         stat("Weather", w.isEmpty() ? "your local day and night" : pretty(w));
         body.addView(buttons(action("Refresh", ACCENT, ACT_REFRESH, null)), gap(10));
+    }
+
+    private void towns() {
+        if (towns == null) {
+            note("Loading\u2026");
+            run("/private/towns", null, new Done() {
+                @Override public void ok(JSONObject res) { }
+            });
+            return;
+        }
+        JSONObject mine = null, old = null;
+        JSONArray cur = towns.optJSONArray("current");
+        for (int i = 0; cur != null && i < cur.length(); i++) {
+            JSONObject c = cur.optJSONObject(i);
+            if (c != null && "v119".equals(c.optString("slot"))) mine = c;
+            else if (c != null) old = c;
+        }
+        section("IN THE CLOUD FOR THIS GAME");
+        if (mine == null) {
+            note("No town yet. In the game, open Settings, then The Cloud, to upload it.");
+        } else {
+            body.addView(text(about(mine), 13.5f, TEXT), gap(4));
+            if (mine.optBoolean("waiting")) {
+                note("Ready to load: in the game, open Settings, then The Cloud, choose Resume Saved Game, and pick Cloud Save.");
+            }
+            final EditText name = input("Name for a copy", "", false);
+            body.addView(name, gap(8));
+            body.addView(buttons(button("Keep a copy of this town", GOOD, new Runnable() {
+                @Override public void run() {
+                    post("/private/towns/keep", json("slot", "v119", "name", name.getText().toString()));
+                }
+            })), gap(8));
+        }
+        if (old != null) {
+            section("YOUR TOWN IN THE OLD GAME (5.26.1)");
+            body.addView(text(about(old), 13.5f, TEXT), gap(4));
+            body.addView(buttons(button("Use this town here", ACCENT, new Runnable() {
+                @Override public void run() { useTown("your old-game town", json("slot", "v119", "from_slot", "ios")); }
+            })), gap(8));
+        }
+        JSONArray list = towns.optJSONArray("towns");
+        section("SAVED TOWNS");
+        if (list == null || list.length() == 0) note("Copies you keep show up here. Playing never changes them.");
+        for (int i = 0; list != null && i < list.length(); i++) {
+            final JSONObject t = list.optJSONObject(i);
+            if (t == null) continue;
+            final String name = t.optString("name");
+            LinearLayout r = row(), words = col();
+            TextView title = text(name + (t.optBoolean("auto") ? "  (automatic copy)" : ""), 13.5f, TEXT);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            words.addView(title);
+            words.addView(text(about(t), 12, DIM));
+            r.addView(words, weight());
+            r.addView(button("Use", ACCENT, new Runnable() {
+                @Override public void run() { useTown(name, json("slot", "v119", "town_id", t.optInt("id"))); }
+            }), small());
+            r.addView(button("Delete", LINE, new Runnable() {
+                @Override public void run() {
+                    confirm("Delete " + name + "?", "This copy can't be brought back.", "Delete", new Runnable() {
+                        @Override public void run() { post("/private/towns/delete", json("town_id", t.optInt("id"))); }
+                    });
+                }
+            }), small());
+            body.addView(r, gap(10));
+        }
+    }
+
+    private void useTown(String name, final JSONObject payload) {
+        confirm("Switch to " + name + "?", "The town now in the Cloud is kept as a saved town. If you played since your last upload, "
+                + "upload first (Settings, then The Cloud), or that progress is lost when you load the other town.",
+                "Switch", new Runnable() {
+                    @Override public void run() { post("/private/towns/load", payload); }
+                });
+    }
+
+    private static String about(JSONObject t) {
+        StringBuilder s = new StringBuilder();
+        if (t.has("level")) {
+            s.append("Level ").append(t.optInt("level")).append("  \u00b7  ").append(t.optInt("sim_count")).append(" Sims  \u00b7  \u00a7")
+                    .append(String.format(java.util.Locale.US, "%,d", t.optLong("simoleons"))).append("  \u00b7  ");
+        }
+        long now = System.currentTimeMillis(), at = (long) (t.optDouble("created_at", t.optDouble("updated_at", 0)) * 1000);
+        return s.append("ios".equals(t.optString("game")) ? "from the old game" : "from the current game").append("  \u00b7  ")
+                // The phone's clock can be behind the server's
+                .append(now - at < 60000 ? "just now" : android.text.format.DateUtils.getRelativeTimeSpanString(at)).toString();
     }
 
     private void rewards() {
@@ -500,6 +588,14 @@ public final class SFPPanel {
                         if (res.has("event_templates")) {
                             admin = res;
                             if ("Admin".equals(sTab)) {
+                                int y = scroll.getScrollY();
+                                render();
+                                scrollBack(y);
+                            }
+                        }
+                        if (res.has("towns")) {
+                            towns = res;
+                            if ("Towns".equals(sTab)) {
                                 int y = scroll.getScrollY();
                                 render();
                                 scrollBack(y);

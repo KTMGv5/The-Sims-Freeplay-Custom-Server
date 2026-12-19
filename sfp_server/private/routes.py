@@ -39,6 +39,7 @@ from sfp_server.private.cydia_repo import CydiaRepo, cydia_share_url, repo_url_f
 from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
 from sfp_server.private.ingame_admin import create_ingame_admin_router, is_secure_request
+from sfp_server.private.towns import create_towns_router
 from sfp_server.scheduler import claim_daily_reward, get_daily_status
 from sfp_server.storage import ServerStorage
 from sfp_server.ui_compat import UI_HEAD_BOOTSTRAP_SCRIPT, apply_ui_classes
@@ -310,6 +311,7 @@ def create_private_router(
 ) -> APIRouter:
     router = APIRouter(tags=["private"])
     router.include_router(create_ingame_admin_router(cfg, storage, _extract_token))
+    router.include_router(create_towns_router(cfg, storage, _extract_token))
     bridge = dev_bridge or DevBridge()
     # Public-server protection: failed logins and new accounts per client IP
     login_failures = SlidingWindowLimiter(max_events=10, window_sec=15 * 60)

@@ -99,6 +99,7 @@ On Android and current iPhones the panel has these tabs:
 | Tab | What it does |
 | --- | --- |
 | Home | Points, neighbors and server weather |
+| Towns | Keep copies of your town and switch between them, including your town from the old game |
 | Rewards | Currency packs (Android only, `dev` and `admin` accounts) |
 | Account | Sign in, create an account, change password, sign out |
 | Admin | Server controls (`admin` accounts) |
@@ -106,11 +107,19 @@ On Android and current iPhones the panel has these tabs:
 
 **Admin** can set the weather and time of day for everyone or rotate them, start and end events, send announcements, and send gifts and points. It can't change passwords, roles or saves; those stay on the admin page. An account becomes an admin when its role is set there.
 
+**Towns** keeps up to 10 named copies. To switch:
+
+1. If you played since your last upload, upload first: the game's Settings, then The Cloud.
+2. In the Towns tab, tap **Use** next to a town. The one it replaces is kept.
+3. In the game, open Settings, then The Cloud, choose **Resume Saved Game** and pick **Cloud Save**.
+
+A town from `v5.26.1` works in `v119`, which upgrades it. The admin page can also clone a town to another player, whichever version they use. Moving a `v119` town to `v5.26.1` is only possible there and is untested.
+
 Changing a password signs out the account's other devices.
 
 ## What the server does
 
-- **Cloud saves** with separate slots for `v5.26.1` and `v119`, snapshots and automatic backups.
+- **Cloud saves** with separate slots for `v5.26.1` and `v119`, saved towns to switch between, snapshots and automatic backups.
 - **Party Boat** between both game versions, so iOS and Android players can visit each other.
 - **Live weather**, set by hand or rotated on a schedule. On iOS the town map sky follows it.
 - **Game rules** from the admin page: action times, prices, XP, walking speed, locked lots and more.

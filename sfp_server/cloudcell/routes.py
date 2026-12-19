@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import shutil
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,25 +18,13 @@ from fastapi import APIRouter, Request, Response
 
 from sfp_server.cloudcell.blob import BinaryBlobError
 from sfp_server.cloudcell.save_compat import read_or_build_ios_compat_save
-from sfp_server.cloudcell.sync import CloudcellSyncHandler
+from sfp_server.cloudcell.sync import VISIT_SUFFIX, CloudcellSyncHandler
+from sfp_server.cloudcell.towns import TownLibrary, slot_lock
 from sfp_server.config import strip_host_port
 
 logger = logging.getLogger("sfp.cloudcell.routes")
 _SAFE_SLOT_RE = re.compile(r"[^a-zA-Z0-9._-]")
 _MAX_SAVE_BYTES = 32 * 1024 * 1024
-_SAVE_SLOT_LOCKS_GUARD = threading.Lock()
-_SAVE_SLOT_LOCKS: dict[tuple[int, str], threading.Lock] = {}
-
-
-def _slot_lock(member_id: int, slot_key: str) -> threading.Lock:
-    key = (member_id, slot_key)
-    with _SAVE_SLOT_LOCKS_GUARD:
-        lock = _SAVE_SLOT_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _SAVE_SLOT_LOCKS[key] = lock
-        return lock
-
 
 _LEGACY_EA_HOST_SUFFIXES = (
     "cloudcell.com",
@@ -77,6 +64,7 @@ TRANSPARENT_GIF_1X1 = (
 
 def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
     router = APIRouter(tags=["cloudcell"])
+    towns = TownLibrary(sync_handler.storage, sync_handler.settings.data_dir)
 
     @router.post("/CC_Sync.php")
     async def cc_sync(request: Request) -> Response:
@@ -216,7 +204,12 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
                 pass
 
         def _atomic_write_and_upsert() -> None:
-            with _slot_lock(member_id, safe_slot):
+            with slot_lock(member_id, safe_slot):
+                if towns.held(member_id, safe_slot):
+                    # The player just picked another town and this device hasn't fetched it yet
+                    towns.keep(member_id, body, "Uploaded while switching", auto=True, device_name=device_name, meta=extra_meta)
+                    logger.info("CloudSave PUT member=%d slot=%s kept as a saved town: switch pending", member_id, safe_slot)
+                    return
                 save_dir.mkdir(parents=True, exist_ok=True)
                 if save_path.is_file():
                     try:
@@ -276,6 +269,8 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
         if member_id <= 0 or member_id >= 0x7FFFFFFF:
             return Response(status_code=400, content=b"" if request.method == "HEAD" else b"invalid member_id")
         safe_slot = _SAFE_SLOT_RE.sub("_", slot_key.strip())[:64] or "ios"
+        visit = safe_slot.endswith(VISIT_SUFFIX)
+        safe_slot = safe_slot.removesuffix(VISIT_SUFFIX)
         saves_root = (sync_handler.settings.data_dir / "saves").resolve()
 
         if safe_slot == "ios_compat":
@@ -347,6 +342,8 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
             body_out = b""
         else:
             raw = await asyncio.to_thread(save_path.read_bytes)
+            if not visit:
+                await asyncio.to_thread(towns.release, member_id, safe_slot)
             file_len = len(raw)
             digest = hashlib.md5(raw)
             md5_hex = digest.hexdigest()

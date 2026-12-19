@@ -226,6 +226,22 @@ class ServerStorage:
                     UNIQUE(member_id, slot_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS saved_towns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    member_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    game TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    md5_hex TEXT NOT NULL,
+                    auto INTEGER NOT NULL DEFAULT 0,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_saved_towns_member ON saved_towns(member_id);
+
                 CREATE TABLE IF NOT EXISTS private_accounts (
                     account_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL,
@@ -512,6 +528,7 @@ class ServerStorage:
                         ("adhoc_gifts", "id"),
                         ("in_game_messages", "id"),
                         ("cloud_saves", "id"),
+                        ("saved_towns", "id"),
                         ("private_accounts", "account_id"),
                         ("store_purchases", "id"),
                         ("traffic_log", "id"),
@@ -988,6 +1005,7 @@ class ServerStorage:
             self._conn.execute("DELETE FROM in_game_message_deliveries WHERE member_id = ?", (member_id,))
             self._conn.execute("DELETE FROM member_client_keys WHERE member_id = ?", (member_id,))
             self._conn.execute("DELETE FROM cloud_saves WHERE member_id = ?", (member_id,))
+            self._conn.execute("DELETE FROM saved_towns WHERE member_id = ?", (member_id,))
             self._conn.execute("DELETE FROM leaderboard_stats WHERE member_id = ?", (member_id,))
             self._conn.execute(
                 "UPDATE private_accounts SET member_id = NULL WHERE member_id = ?", (member_id,)
@@ -1397,6 +1415,54 @@ class ServerStorage:
             if row is None:
                 return None
             self._conn.execute("DELETE FROM cloud_saves WHERE id = ?", (save_id,))
+            return dict(row)
+
+    # Saved towns (cloudcell/towns.py). Every lookup needs the owner's member id.
+    def add_saved_town(
+        self, *, member_id: int, name: str, game: str, file_name: str, size_bytes: int, md5_hex: str,
+        auto: bool, device_name: str, summary: dict[str, Any], meta: dict[str, str],
+    ) -> dict[str, Any]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO saved_towns (member_id, name, game, file_name, size_bytes, md5_hex, auto,
+                                         device_name, summary_json, meta_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (member_id, name, game, file_name, size_bytes, md5_hex, int(auto), device_name,
+                 json.dumps(summary), json.dumps(meta), time.time()),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM saved_towns WHERE member_id = ? AND file_name = ?", (member_id, file_name)
+            ).fetchone()
+            return dict(row)
+
+    def list_saved_towns(self, member_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM saved_towns WHERE member_id = ? ORDER BY created_at DESC, id DESC", (member_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_saved_town(self, member_id: int, town_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saved_towns WHERE id = ? AND member_id = ?", (town_id, member_id)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def update_saved_town(self, town_id: int, *, name: str, auto: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE saved_towns SET name = ?, auto = ? WHERE id = ?", (name, int(auto), town_id))
+
+    def delete_saved_town(self, member_id: int, town_id: int) -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM saved_towns WHERE id = ? AND member_id = ?", (town_id, member_id)
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM saved_towns WHERE id = ?", (town_id,))
             return dict(row)
 
     # ------------------------------------------------------------------

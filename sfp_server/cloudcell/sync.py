@@ -47,6 +47,7 @@ SUBSYNC_ACK_ADHOC_GIFTS = 10481  # 0x28f1 (GiftManager::AckAdHocGifts)
 SUBSYNC_BULK_REQUEST = 10499  # 0x2903 (im::app::cloudcell::BulkRequest — Party Boat leaderboards & friends)
 SUBSYNC_GET_TIME = 10503  # 0x2907 (im::app::cloudcell::SubSyncGetTime)
 SUBSYNC_GET_DOWNLOAD_URLS = 10508  # 0x290c (im::app::cloudcell::SubSyncGetDownloadUrls)
+VISIT_SUFFIX = "_visit"  # slot name in the address a neighbor downloads from
 SUBSYNC_GET_UPLOAD_URL = 10509  # 0x290d (im::app::cloudcell::SubSyncGetUploadUrl)
 SUBSYNC_GAME_CONFIG = 10631  # 0x2987 (CC_GameConfigManager_Class)
 SUBSYNC_CLOUDCELL_ID = 10641  # 0x2991 (Cloudcell member token -> u32 map, verified at 0xc21f30)
@@ -561,6 +562,9 @@ class CloudcellSyncHandler:
                         if ios_saves:
                             active_slot = "ios"
                             saves = ios_saves
+            # A visit must not look like the owner fetching the town they just switched to
+            if target_member_id != member_id and active_slot in ("ios", "v119"):
+                active_slot += VISIT_SUFFIX
             if request_base_url:
                 base = request_base_url.rstrip("/")
             elif self.settings.routing_mode == "single_host":

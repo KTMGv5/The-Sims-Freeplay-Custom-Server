@@ -87,6 +87,12 @@ The in-game controls (`private/ingame_admin.py`) are kept small on purpose. They
 - The two versions use different save formats. When a `5.26.1` player visits a `v119` town, `save_compat.py` builds a converted copy. **The neighbor's own save is never changed.**
 - `save_editor.py` inspects and edits saves for the admin page and takes a snapshot first.
 
+**Saved towns** (`cloudcell/towns.py`, `/private/towns/*`) are extra copies in `data/saves/<member>/towns/` that the game never writes to: up to 10 named, plus the last 5 made automatically. Loading one puts it into the slot and keeps the town that was there. The admin page's clone works the same way.
+
+- `v119` opens a `5.26.1` file as it is and upgrades the town itself. The other direction goes through `save_compat.py`. It works for neighbor visits but is untested for playing, so the panels don't offer it.
+- The game reads the `x-amz-meta-db` header before it downloads a save. It contains the file's MD5, so `build_meta_db_b64` writes a new one whenever the file changed.
+- The game also uploads on its own. For an hour, or until the player's device downloads the loaded town, such uploads are kept as automatic copies instead of replacing it. Neighbors download from `<slot>_visit`, which doesn't end that wait.
+
 ## Game content
 
 The game downloads content on its own at launch. A manifest lists packs, each named after the MD5 of its file list, and carries a `data_push_id`. A higher id tells devices that something changed.

@@ -128,76 +128,47 @@ def _read_ot1_fields(
     return out
 
 
-def build_ios_meta_db_sbin_b64(
+def build_meta_db_b64(
     content_md5_b64: str,
     device_name: str = "Android",
     uploaded_ts: int | None = None,
-    version: int = 400,
+    *,
+    game: str = "ios",
+    version: int | None = None,
+    platform: int = 0,
 ) -> str:
-    """Construct a clean `SBIN v3` `x-amz-meta-db` base64 blob matching iOS v5.26.1."""
-    clean_dev = (device_name or "Android").strip()[:48] or "Android"
-    ts_val = int(uploaded_ts if uploaded_ts is not None else time.time())
-    strs = [
-        "",
-        "content-md5",
-        content_md5_b64,
-        "device-name",
-        clean_dev,
-        "uploaded",
-        "version",
-        "platform",
-        "tiny-build",
-    ]
-    cdat = bytearray()
-    chdr = bytearray()
+    """Build the `x-amz-meta-db` header as `game` ("ios": 5.26.1, "v119") writes it itself.
+
+    `platform` is 0 for iOS and 1 for Android.
+    """
+    modern = game == "v119"
+    strs = ["", "content-md5", content_md5_b64, "device-name",
+            (device_name or "Android").encode("utf-8", "replace")[:48].decode("utf-8", "ignore").strip() or "Android",
+            "uploaded", "version", "platform", "tiny-build"]
+    cdat, chdr = bytearray(), bytearray()
     for s in strs:
-        raw = s.encode("utf-8") + b"\x00"
-        chdr.extend(struct.pack("<II", len(cdat), len(raw) - 1))
-        cdat.extend(raw)
-
-    # Match iOS x-amz-meta-db layout cleanly (obj[0] at DATA+4, fc=6)
-    # Field offsets relative to obj[0] (DATA+4):
-    #   +4:  content-md5 (ft=0x17? No, 0x0d/0x17 u16/u32 str idx -> use 0x0d u16 for full v3 compatibility)
-    # Using exact SBIN v3 standard ot==1 layout (voff aligned to 2, stride cleanly packed):
-    obj_body = bytearray()
-    obj_body.extend(struct.pack("<HH", 6, 68))
-    # 6 fields @ pos 4, 14, 24, 34, 46, 58:
-    #Wait: keep offsets identical to iOS (`pos` follows `(voff + sz + 1) & ~1`):
-    # Wait: use exact standard ot==1 packing with 2-byte str indices (`0x000d` / `0x0003`) & i32 (`0x0005`) / u8 (`0x0009`):
+        raw = s.encode("utf-8")
+        chdr += struct.pack("<II", len(cdat), len(raw))
+        cdat += raw + b"\x00"
+    ts = int(uploaded_ts if uploaded_ts is not None else time.time())
     fields: list[tuple[int, int, bytes]] = [
-        (1, 0x0017, struct.pack("<H", 2)),               # content-md5 (str idx 2, matches iOS ft=23)
-        (3, 0x000D, struct.pack("<H", 4)),               # device-name (str idx 4)
-        (5, 0x0005, struct.pack("<i", ts_val & 0x7FFFFFFF)),  # uploaded
-        (6, 0x0005, struct.pack("<i", int(version))),    # version (400)
-        (7, 0x0005, struct.pack("<i", 0)),               # platform (0 = iOS)
-        (8, 0x0009, struct.pack("<B", 0)),               # tiny-build (0)
+        (1, 0x17, struct.pack("<H", 2)),
+        (3, 0x17 if modern else 0x0D, struct.pack("<H", 4)),
+        (5, 0x05, struct.pack("<i", ts & 0x7FFFFFFF)),
+        (6, 0x05, struct.pack("<i", version or (1190 if modern else 400))),
+        (7, 0x05, struct.pack("<i", platform)),
+        (8, 0x09, b"\x00"),
     ]
-    pos = 4
     tbl = bytearray()
-    for k_idx, ft, val_bytes in fields:
-        voff = pos + 8
-        tbl.extend(struct.pack("<HHHH", k_idx, ft, voff, 0))
-        tbl.extend(val_bytes)
-        if (len(val_bytes) % 2) != 0:
-            tbl.append(0)
-        pos = len(tbl) + 4
-    body = struct.pack("<HH", len(fields), pos) + bytes(tbl)
-    data_buf = bytearray(b"\x00\x00\x04\x00") + body
-    while (len(data_buf) % 4) != 0:
-        data_buf.append(0)
-
-    ohdr_buf = struct.pack("<I", (4 << 3) | 1)
-    chunks: list[tuple[bytes, bytes]] = [
-        (b"STRU", b""),
-        (b"FIEL", b""),
-        (b"ENUM", b""),
-        (b"OHDR", ohdr_buf),
-        (b"DATA", bytes(data_buf)),
-        (b"CHDR", bytes(chdr)),
-        (b"CDAT", bytes(cdat)),
-    ]
-    meta_sbin = serialize_sbin(3, chunks)
-    return base64.b64encode(meta_sbin).decode("ascii")
+    for key, ftype, val in fields:
+        tbl += struct.pack("<HHHH", key, ftype, len(tbl) + 12, 0) + val
+    data = b"\x00\x00\x04\x00" + struct.pack("<HH", len(fields), len(tbl) + 4) + bytes(tbl)
+    data += b"\x00" * (-len(data) % 8)
+    out = serialize_sbin(4 if modern else 3, [
+        (b"STRU", b""), (b"FIEL", b""), (b"ENUM", b""), (b"OHDR", struct.pack("<I", (4 << 3) | 1)),
+        (b"DATA", data), (b"CHDR", bytes(chdr)), (b"CDAT", bytes(cdat)),
+    ])
+    return base64.b64encode(out + b"\x00" * (-len(out) % 4)).decode("ascii")
 
 
 def _extract_device_info_from_meta(orig_meta_db_b64: str | None) -> tuple[str, int | None]:
@@ -277,7 +248,7 @@ def convert_v119_save_to_v5261(
 
     dev_from_meta, ts_from_meta = _extract_device_info_from_meta(orig_meta_db_b64)
     final_dev = (device_name_hint or dev_from_meta or "Android").strip()
-    meta_db_b64 = build_ios_meta_db_sbin_b64(
+    meta_db_b64 = build_meta_db_b64(
         content_md5_b64=md5_b64,
         device_name=final_dev,
         uploaded_ts=uploaded_ts_hint or ts_from_meta,

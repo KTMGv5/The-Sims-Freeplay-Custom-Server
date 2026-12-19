@@ -8,7 +8,7 @@
  *               Nimble, all create NSURLSession tasks or NSURLConnections.
  *   2. Sign-in  GKLocalPlayer answers with the private account ("G:sfp_<id>"), as on 5.26.1.
  *   3. Store    StoreKit 1 purchases are paid with Playtime Points.
- *   4. Panel    the SFP button: Home, Account, Admin (admins) and Settings.
+ *   4. Panel    the SFP button: Home, Towns, Account, Admin (admins) and Settings.
  *
  * The session token is sent in a header, and over HTTPS to the public server. The server checks the
  * account's role on every admin request; hiding the tab is only cosmetic.
@@ -199,6 +199,12 @@ static void SFPInstallNetwork(void) {
     SFPHookClass(conn, @selector(sendSynchronousRequest:returningResponse:error:), ^id(id s, NSURLRequest *r, void *resp, void *err) {
         return ((id (*)(id, SEL, id, void *, void *))o4)(s, @selector(sendSynchronousRequest:returningResponse:error:), SFPRewriteRequest(r), resp, err);
     }, &o4);
+    // The game's downloader finds its own entry again by the finished task's originalRequest URL. If
+    // only the task is rewritten, the entry never matches and the download screen waits forever.
+    static IMP o5;
+    SFPHook(NSClassFromString(@"DownloadServiceImpl"), NSSelectorFromString(@"taskForRequest:"), ^id(id s, NSURLRequest *r) {
+        return ((SFPMsg1)o5)(s, NSSelectorFromString(@"taskForRequest:"), SFPRewriteRequest(r));
+    }, &o5);
 }
 
 // ---- account -----------------------------------------------------------------------------------
@@ -690,7 +696,7 @@ static NSString *sTab = @"Home";
     UILabel *_status;
     NSLayoutConstraint *_bottom;
     NSString *_builtFor;
-    NSDictionary *_admin;
+    NSDictionary *_admin, *_towns;
     BOOL _busy;
 }
 
@@ -914,7 +920,8 @@ static NSString *sTab = @"Home";
     SFPClient *c = [SFPClient shared];
     _builtFor = [self stateKey];
     NSMutableArray *names = [NSMutableArray arrayWithObjects:@"Home", @"Account", @"Settings", nil];
-    if ([c signedIn] && [c.role isEqualToString:@"admin"]) [names insertObject:@"Admin" atIndex:2];
+    if ([c signedIn]) [names insertObject:@"Towns" atIndex:1];
+    if ([c signedIn] && [c.role isEqualToString:@"admin"]) [names insertObject:@"Admin" atIndex:names.count - 1];
     if (![names containsObject:sTab]) sTab = @"Home";
     for (UIView *v in _tabs.arrangedSubviews) [v removeFromSuperview];
     for (UIView *v in _body.arrangedSubviews) [v removeFromSuperview];
@@ -923,12 +930,14 @@ static NSString *sTab = @"Home";
         [_tabs addArrangedSubview:[SFPButton label:n color:[n isEqualToString:sTab] ? kAccent : kCard action:^{
             [me endEditing:YES];
             sTab = n;
+            [me forgetTowns];
             [me render];
         }]];
     }
     _scroll.contentOffset = CGPointZero;
     [self summary];
     if ([sTab isEqualToString:@"Account"]) [self account];
+    else if ([sTab isEqualToString:@"Towns"]) [self towns];
     else if ([sTab isEqualToString:@"Admin"]) [self admin];
     else if ([sTab isEqualToString:@"Settings"]) [self settings];
     else [self home];
@@ -955,6 +964,87 @@ static NSString *sTab = @"Home";
             if (!SFPBool(j, @"ok")) [me say:SFPStr(j, @"message") ok:NO];
         }];
     }]]];
+}
+
+// The game may have uploaded since the list was fetched
+- (void)forgetTowns { _towns = nil; }
+
+- (NSString *)about:(NSDictionary *)t {
+    NSMutableArray *s = [NSMutableArray array];
+    if (t[@"level"]) {
+        [s addObject:[@"Level " stringByAppendingString:SFPStr(t, @"level")]];
+        [s addObject:[SFPStr(t, @"sim_count") stringByAppendingString:@" Sims"]];
+        [s addObject:[@"§" stringByAppendingString:[NSNumberFormatter localizedStringFromNumber:@(SFPInt(t, @"simoleons")) numberStyle:NSNumberFormatterDecimalStyle]]];
+    }
+    [s addObject:[SFPStr(t, @"game") isEqualToString:@"ios"] ? @"from the old game" : @"from the current game"];
+    double at = [SFPStr(t, t[@"created_at"] ? @"created_at" : @"updated_at") doubleValue];
+    [s addObject:[NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:at]
+                                                dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]];
+    return [s componentsJoinedByString:@"  ·  "];
+}
+
+- (void)useTown:(NSString *)name body:(NSDictionary *)body {
+    __weak SFPPanel *me = self;
+    [self confirm:[NSString stringWithFormat:@"Switch to %@?", name]
+          message:@"The town now in the Cloud is kept as a saved town. If you played since your last upload, upload first "
+                  @"(Settings, then The Cloud), or that progress is lost when you load the other town."
+              yes:@"Switch" action:^{ [me post:@"/private/towns/load" body:body done:nil]; }];
+}
+
+- (void)towns {
+    __weak SFPPanel *me = self;
+    if (!_towns) {
+        [self note:@"Loading…"];
+        [self request:@"GET" path:@"/private/towns" body:nil done:nil];
+        return;
+    }
+    NSDictionary *mine = nil, *old = nil;
+    for (NSDictionary *c in SFPArr(_towns, @"current")) {
+        if ([SFPStr(c, @"slot") isEqualToString:@"v119"]) mine = c; else old = c;
+    }
+    [self section:@"IN THE CLOUD FOR THIS GAME"];
+    if (!mine) {
+        [self note:@"No town yet. In the game, open Settings, then The Cloud, to upload it."];
+    } else {
+        [_body addArrangedSubview:[self text:[self about:mine] size:13.5 color:kText]];
+        if (SFPBool(mine, @"waiting"))
+            [self note:@"Ready to load: in the game, open Settings, then The Cloud, choose Resume Saved Game, and pick Cloud Save."];
+        UITextField *name = [self field:@"Name for a copy" value:@"" secret:NO];
+        [self row:@[[SFPButton label:@"Keep a copy of this town" color:kGood action:^{
+            [me endEditing:YES];
+            [me post:@"/private/towns/keep" body:@{@"slot": @"v119", @"name": name.text ?: @""} done:nil];
+        }]]];
+    }
+    if (old) {
+        [self section:@"YOUR TOWN IN THE OLD GAME (5.26.1)"];
+        [_body addArrangedSubview:[self text:[self about:old] size:13.5 color:kText]];
+        [self row:@[[SFPButton label:@"Use this town here" color:kAccent action:^{
+            [me useTown:@"your old-game town" body:@{@"slot": @"v119", @"from_slot": @"ios"}];
+        }]]];
+    }
+    [self section:@"SAVED TOWNS"];
+    NSArray *list = SFPArr(_towns, @"towns");
+    if (!list.count) [self note:@"Copies you keep show up here. Playing never changes them."];
+    for (NSDictionary *t in list) {
+        NSString *name = SFPStr(t, @"name");
+        NSNumber *tid = @(SFPInt(t, @"id"));
+        UIStackView *words = [self stack:UILayoutConstraintAxisVertical], *r = [self stack:UILayoutConstraintAxisHorizontal];
+        words.spacing = 2;
+        UILabel *title = [self text:SFPBool(t, @"auto") ? [name stringByAppendingString:@"  (automatic copy)"] : name size:13.5 color:kText];
+        title.font = [UIFont boldSystemFontOfSize:13.5];
+        [words addArrangedSubview:title];
+        [words addArrangedSubview:[self text:[self about:t] size:12 color:kDim]];
+        [words setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisHorizontal];
+        r.alignment = UIStackViewAlignmentCenter;
+        [r addArrangedSubview:words];
+        [r addArrangedSubview:[SFPButton label:@"Use" color:kAccent action:^{ [me useTown:name body:@{@"slot": @"v119", @"town_id": tid}]; }]];
+        [r addArrangedSubview:[SFPButton label:@"Delete" color:kLine action:^{
+            [me confirm:[NSString stringWithFormat:@"Delete %@?", name] message:@"This copy can't be brought back." yes:@"Delete" action:^{
+                [me post:@"/private/towns/delete" body:@{@"town_id": tid} done:nil];
+            }];
+        }]];
+        [_body addArrangedSubview:r];
+    }
 }
 
 - (void)account {
@@ -1140,6 +1230,15 @@ static NSString *sTab = @"Home";
         if (j[@"event_templates"]) {
             self->_admin = j;
             if ([sTab isEqualToString:@"Admin"]) {
+                CGPoint at = self->_scroll.contentOffset;
+                [self render];
+                [self->_scroll layoutIfNeeded];
+                self->_scroll.contentOffset = at;
+            }
+        }
+        if (j[@"towns"]) {
+            self->_towns = j;
+            if ([sTab isEqualToString:@"Towns"]) {
                 CGPoint at = self->_scroll.contentOffset;
                 [self render];
                 [self->_scroll layoutIfNeeded];

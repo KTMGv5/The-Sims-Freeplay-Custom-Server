@@ -322,7 +322,7 @@ def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path
         vr2 = BinaryReader(visit_ios_blob)
         assert vr2.read_u32() == 4
         vpairs2 = [(vr2.read_string(), vr2.read_string()) for _ in range(4)]
-        assert vpairs2[2][0] == f"http://cdn.skum.eamobile.com/cloudsave/download/{mid_ios_nbr}/ios"
+        assert vpairs2[2][0] == f"http://cdn.skum.eamobile.com/cloudsave/download/{mid_ios_nbr}/ios_visit"
 
 
 def test_normalize_tweaks_and_reward_packs_and_admin_api(tmp_path: Path) -> None:

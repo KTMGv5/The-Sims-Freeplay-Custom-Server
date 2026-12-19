@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import math
 import os
 import re
 import secrets
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -52,6 +50,7 @@ from sfp_server.cloudcell.save_editor import (
     load_save_snapshot,
     patch_cloud_save,
 )
+from sfp_server.cloudcell.towns import GAMES, TownError, TownLibrary, clean_name, game_of
 from sfp_server.dev_bridge import VALID_DEV_COMMAND_TYPES, DevBridge
 from sfp_server.private.catalog import SKU_TIERS, resolve_product
 from sfp_server.scheduler import (
@@ -71,7 +70,6 @@ from sfp_server.ui_compat import apply_ui_classes
 from sfp_server.vpn.routes import require_local_access
 
 _UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
-_SAFE_SLOT_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _SAFE_CRASH_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}\.txt$")
 _SAFE_PERF_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{4,128}$")
 
@@ -640,6 +638,8 @@ def create_admin_router(
     # ------------------------------------------------------------------
     # Cloud Saves inspection, Town Editor, Snapshots, download, cloning, delete
     # ------------------------------------------------------------------
+    towns = TownLibrary(storage, cfg.data_dir)
+
     def _resolve_save_file(save_id: int) -> tuple[dict[str, Any], Path, Path]:
         save = storage.get_cloud_save_by_id(save_id)
         if save is None:
@@ -706,35 +706,17 @@ def create_admin_router(
         mid = int(save["member_id"])
         slot = str(save["slot_key"])
 
-        def _apply_edit() -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        def _apply_edit() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
             raw = path.read_bytes()
             snap = create_save_snapshot(saves_root, mid, slot, raw, label="pre_edit")
             patched, info = patch_cloud_save(raw, updates)
-            tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            tmp.write_bytes(patched)
-            os.replace(tmp, path)
-            if slot == "v119":
-                compat = path.parent / "ios_compat.sav"
-                if compat.is_file():
-                    compat.unlink(missing_ok=True)
-            return patched, info, snap
+            return towns.install(mid, slot, patched, device_name=str(save.get("device_name") or "")), info, snap
 
         try:
-            patched_bytes, info, snap_meta = await asyncio.to_thread(_apply_edit)
+            updated_row, info, snap_meta = await asyncio.to_thread(_apply_edit)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        md5_hex = hashlib.md5(patched_bytes).hexdigest()
-        updated_row = storage.upsert_cloud_save(
-            member_id=mid,
-            slot_key=slot,
-            file_path=str(path),
-            size_bytes=len(patched_bytes),
-            md5_hex=md5_hex,
-            device_name=str(save.get("device_name") or ""),
-            uploaded_header=str(save.get("uploaded_header") or ""),
-            savegame_version=str(save.get("savegame_version") or ""),
-        )
         snaps = list_save_snapshots(saves_root, mid, slot_key=slot)
         return {
             "ok": True,
@@ -789,29 +771,11 @@ def create_admin_router(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        def _do_restore() -> dict[str, Any]:
+        def _do_restore() -> tuple[dict[str, Any], dict[str, Any]]:
             pre = create_save_snapshot(saves_root, mid, slot, path.read_bytes(), label="pre_restore")
-            tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            tmp.write_bytes(snap_bytes)
-            os.replace(tmp, path)
-            if slot == "v119":
-                compat = path.parent / "ios_compat.sav"
-                if compat.is_file():
-                    compat.unlink(missing_ok=True)
-            return pre
+            return pre, towns.install(mid, slot, snap_bytes, device_name=str(save.get("device_name") or ""))
 
-        pre_snap = await asyncio.to_thread(_do_restore)
-        md5_hex = hashlib.md5(snap_bytes).hexdigest()
-        updated_row = storage.upsert_cloud_save(
-            member_id=mid,
-            slot_key=slot,
-            file_path=str(path),
-            size_bytes=len(snap_bytes),
-            md5_hex=md5_hex,
-            device_name=str(save.get("device_name") or ""),
-            uploaded_header=str(save.get("uploaded_header") or ""),
-            savegame_version=str(save.get("savegame_version") or ""),
-        )
+        pre_snap, updated_row = await asyncio.to_thread(_do_restore)
         decoded = inspect_cloud_save(snap_bytes)
         return {
             "ok": True,
@@ -846,55 +810,41 @@ def create_admin_router(
 
     @router.post("/admin/saves/{save_id}/clone")
     async def clone_save(save_id: int, body: CloneSaveRequest) -> dict[str, Any]:
-        src = storage.get_cloud_save_by_id(save_id)
-        if src is None:
-            raise HTTPException(status_code=404, detail=f"Save {save_id} not found")
-        if storage.get_member(body.target_member_id) is None:
-            raise HTTPException(status_code=404, detail=f"Target member {body.target_member_id} not found")
-        saves_root = (cfg.data_dir / "saves").resolve()
-        try:
-            src_path = Path(src["file_path"]).resolve()
-        except (ValueError, OSError) as exc:
-            raise HTTPException(status_code=404, detail="Invalid source save path") from exc
-        if not src_path.is_relative_to(saves_root) or not src_path.is_file():
-            raise HTTPException(status_code=404, detail="Source save file missing on disk")
-
-        target_slot = (body.target_slot_key or src["slot_key"]).strip() or "ios"
-        if target_slot in (".", "..") or not _SAFE_SLOT_KEY_RE.match(target_slot):
+        """Copy a town to another player, converted for the game they use. Their own town is kept."""
+        src, _root, src_path = _resolve_save_file(save_id)
+        target = body.target_member_id
+        if storage.get_member(target) is None:
+            raise HTTPException(status_code=404, detail=f"Target member {target} not found")
+        if body.target_slot_key and body.target_slot_key not in GAMES:
             raise HTTPException(status_code=400, detail="Invalid target_slot_key")
-        dest_dir = (saves_root / str(body.target_member_id)).resolve()
-        dest_path = (dest_dir / f"{target_slot}.sav").resolve()
-        if not dest_path.is_relative_to(saves_root):
-            raise HTTPException(status_code=400, detail="Invalid target save path")
-        if src_path == dest_path:
-            raise HTTPException(status_code=400, detail="Source and destination save slot are identical")
 
-        def _atomic_clone() -> int:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = dest_dir / f".{target_slot}.sav.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            shutil.copyfile(src_path, tmp_path)
-            os.replace(tmp_path, dest_path)
-            return dest_path.stat().st_size
+        def _clone() -> list[dict[str, Any]]:
+            raw = src_path.read_bytes()
+            if body.target_slot_key:
+                slots = [body.target_slot_key]
+            else:
+                used = [s["slot_key"] for s in storage.list_cloud_saves(member_id=target) if s["slot_key"] in GAMES]
+                # No town yet, so the player's game is unknown: serve every version that can open this file
+                slots = used[:1] or (["ios", "v119"] if game_of(raw) == "ios" else ["v119"])
+            if target == int(src["member_id"]) and src["slot_key"] in slots:
+                raise TownError("This is already that player's town for that game.")
+            meta = {k: v for k, v in json.loads(src.get("meta_json") or "{}").items() if isinstance(v, str)}
+            name = str(src["device_name"] or f"Town of #{src['member_id']}")
+            cloned = [towns.switch(target, slot, raw, device_name=name, meta=meta) for slot in slots]
+            if target != int(src["member_id"]):
+                # Also in their saved towns: a later upload can replace the one in the slot
+                label = clean_name(f"From {(storage.get_member(int(src['member_id'])) or {}).get('display_name') or name}")
+                try:
+                    towns.keep(target, raw, label, device_name=name, meta=meta)
+                except TownError:  # their list is full
+                    towns.keep(target, raw, label, auto=True, device_name=name, meta=meta)
+            return cloned
 
-        dest_size = await asyncio.to_thread(_atomic_clone)
         try:
-            extra_meta = json.loads(src.get("meta_json") or "{}")
-            if not isinstance(extra_meta, dict):
-                extra_meta = {}
-        except ValueError:
-            extra_meta = {}
-        cloned = storage.upsert_cloud_save(
-            member_id=body.target_member_id,
-            slot_key=target_slot,
-            file_path=str(dest_path),
-            size_bytes=dest_size,
-            md5_hex=src["md5_hex"],
-            device_name=src["device_name"] or f"Cloned from #{src['member_id']}",
-            uploaded_header=src["uploaded_header"],
-            savegame_version=src["savegame_version"],
-            extra_meta=extra_meta,
-        )
-        return {"save": cloned}
+            cloned = await asyncio.to_thread(_clone)
+        except TownError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"save": cloned[0], "slots": [c["slot_key"] for c in cloned]}
 
     @router.delete("/admin/saves/{save_id}")
     async def delete_save(save_id: int) -> dict[str, Any]:

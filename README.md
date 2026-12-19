@@ -1,6 +1,6 @@
 # The Sims FreePlay Custom Server
 
-A self-hosted server for **The Sims FreePlay**, with clients for jailbroken iOS (game `v5.26.1`), Android (`v119`) and, as an experiment, current iPhones (`v119`).
+A self-hosted server for **The Sims FreePlay**, with clients for jailbroken iOS (game `v5.26.1`), Android (`v119`) and current iPhones (`v119`).
 
 It replaces the online parts of the game: cloud saves, neighbors, downloads, the store and events. There is no real money in it. You earn **Playtime Points** by playing and spend them in the game's own store.
 
@@ -17,7 +17,7 @@ How it all works inside is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | iOS 8.0+ jailbroken (`armv7`) | `5.26.1` | **Core** + **Addons** packages from Cydia | Stable (`2.6.14`) |
 | iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package, or the Lite IPA | Experimental |
 | Android 9+ | `119.0.286149` | Patched APK; the SFP client then updates itself | Working |
-| iPhone/iPad on iOS 15+, no jailbreak | `119.0.286149` | IPA you build and sign with your own Apple ID | Experimental, not yet tested on a device |
+| iPhone/iPad on iOS 15+, no jailbreak | `119.0.286149` | IPA you build and sign with your own Apple ID | Working; tested on one iPhone so far |
 
 ## Join the public server
 
@@ -77,7 +77,7 @@ Setting the server to `http://cdn.skum.eamobile.com` selects the classic DNS mod
 
 Later client updates come from the server. The game downloads them in the background and uses them after a restart. An update that keeps failing to start is rolled back.
 
-### iPhone or iPad on current iOS (experimental)
+### iPhone or iPad on current iOS
 
 You need a **decrypted** copy of game `119.0.286149`, unpacked so that the folder contains `Payload/`.
 

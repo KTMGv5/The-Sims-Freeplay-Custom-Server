@@ -99,6 +99,10 @@ The game downloads content on its own at launch. A manifest lists packs, each na
 
 **Game rules** are binary tables (`.sb`). `cdn/game_tweaks.py` starts from the originals in `data/base_sbins/`, applies the chosen rules, recalculates the checksums, writes the results to `assets/fm-0036/` and raises `data_push_id` in `manifest_400`. Starting from the originals every time means rules don't pile up and can always be reset.
 
+**`v119` content packs.** `v119` also downloads `/sfp/live/<md5>.bin` packs as a town needs them. The name is the MD5 of one of the game's own `dist/assets/asset_list_*.txt` files. They belong in `assets/sfp-live/`. If one is missing, the game keeps asking for it and never finishes loading.
+
+Large folders in `assets/` and `data/ios` can be symlinks to another disk. Restart the server after changing one.
+
 **Newer content on the old game.** `cdn/backport.py`, `converter.py` and `m3g.py` turn `v119` models, textures and text into formats that `5.26.1` can read, and skip items it can't support. `homestore_opt.py` hides repeated color variants from the store without removing them, so saves that use them still load.
 
 **Weather.** The current weather is stored by the server and returned by `/private/world`, `/private/me` and the heartbeat. The admin page, the in-game controls and the scheduler all change the same setting. On `5.26.1` the Addons tweak applies it live. On `v119` the server publishes a small data pack that the game picks up when it next loads or checks in.

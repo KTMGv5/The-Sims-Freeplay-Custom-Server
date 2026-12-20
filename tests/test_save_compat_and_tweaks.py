@@ -927,6 +927,8 @@ def test_legacy_ios5_tweak_build_and_download_route(tmp_path: Path) -> None:
     assert "-target armv7-apple-ios5.1" in build_legacy
     assert "sfp-private-ios5-7-legacy.deb" in build_legacy
     assert "firmware (>= 5.1.1)" in build_legacy
+    # iOS 5 has NSObject in CoreFoundation; bound to libobjc the tweak does not load there.
+    assert "from CoreFoundation" in build_legacy and "-framework CoreFoundation" in build_legacy
 
     tweak_dir = tmp_path / "tweak"
     tweak_dir.mkdir(parents=True, exist_ok=True)

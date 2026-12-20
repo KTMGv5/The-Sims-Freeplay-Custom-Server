@@ -32,6 +32,15 @@ LEGACY_DYLIB="$OUT_DIR/SFPPrivateLegacy.dylib"
 LEGACY_PLIST="$OUT_DIR/SFPPrivateLegacy.plist"
 LEGACY_DEB="$OUT_DIR/sfp-private-ios5-7-legacy.deb"
 
+# iOS 5 exports NSObject from CoreFoundation, iOS 6+ from libobjc (CoreFoundation still re-exports
+# it). The 9.3 SDK only lists libobjc, and a library linked that way does not load on iOS 5 at all.
+# Link against a CoreFoundation stub that lists NSObject, placed first, like the game binary does.
+CF_STUB="$BUILD_TMP/stub/CoreFoundation.framework"
+mkdir -p "$CF_STUB"
+ln -s "$SDK/System/Library/Frameworks/CoreFoundation.framework/Headers" "$CF_STUB/Headers"
+sed -E '0,/objc-classes: *\[ /s//&_NSObject, /' \
+  "$SDK/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd" > "$CF_STUB/CoreFoundation.tbd"
+
 echo "[Legacy] Compiling SFPPrivateLegacy.m -> armv7 iOS 5.1+ dylib ($LEGACY_VER)..."
 "$TOOLCHAIN/bin/clang" \
   -target armv7-apple-ios5.1 \
@@ -46,6 +55,8 @@ echo "[Legacy] Compiling SFPPrivateLegacy.m -> armv7 iOS 5.1+ dylib ($LEGACY_VER
   -install_name /Library/MobileSubstrate/DynamicLibraries/SFPPrivateLegacy.dylib \
   -compatibility_version 1.0.0 \
   -current_version "$LEGACY_VER" \
+  -F "$BUILD_TMP/stub" \
+  -framework CoreFoundation \
   -framework Foundation \
   -framework UIKit \
   -framework CoreGraphics \
@@ -55,6 +66,11 @@ echo "[Legacy] Compiling SFPPrivateLegacy.m -> armv7 iOS 5.1+ dylib ($LEGACY_VER
   -framework OpenGLES \
   -o "$LEGACY_DYLIB" \
   "$SCRIPT_DIR/SFPPrivateLegacy.m"
+
+if [ "$("$TOOLCHAIN/bin/nm" -um "$LEGACY_DYLIB" | grep -cE 'CLASS_\$_NSObject \(from CoreFoundation\)')" != 2 ]; then
+  echo "ERROR: NSObject is not bound to CoreFoundation; the tweak would not load on iOS 5" >&2
+  exit 1
+fi
 
 "$LDID" -S "$LEGACY_DYLIB"
 cp "$SCRIPT_DIR/SFPPrivateLegacy.plist" "$LEGACY_PLIST"

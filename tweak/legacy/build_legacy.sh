@@ -52,6 +52,7 @@ echo "[Legacy] Compiling SFPPrivateLegacy.m -> armv7 iOS 5.1+ dylib ($LEGACY_VER
   -framework QuartzCore \
   -framework StoreKit \
   -framework GameKit \
+  -framework OpenGLES \
   -o "$LEGACY_DYLIB" \
   "$SCRIPT_DIR/SFPPrivateLegacy.m"
 
@@ -70,7 +71,7 @@ Package: com.sfp.private.legacy
 Name: Sims FreePlay Private Server (Legacy iOS 5.1.1-7.x Experimental)
 Version: $LEGACY_VER
 Architecture: iphoneos-arm
-Description: Experimental all-in-one legacy tweak for iOS 5.1.1-7.1.2 (iPhone 3GS/4/4S, iPad 1/2/3): Private Login, Playtime Store, Party Boat, DataPush DLC unlock, Server Weather, 30/60 FPS pacer, Live Perf Graph, VRAM Saver, Turbo, GL Scale, and Crash Reporter.
+Description: Lightweight all-in-one tweak for iOS 5.1.1-7.1.2 (iPhone 3GS/4/4S, iPad 1/2/3): Private Login, Playtime Store, Party Boat, DataPush DLC unlock, Server Weather, fast buy-mode catalog, 30/60 FPS pacer, VRAM Saver, Turbo, GL Scale, and Crash Reporter.
 Maintainer: SFP Private Server
 Author: SFP Private Server
 Section: Tweaks

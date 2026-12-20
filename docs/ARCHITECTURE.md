@@ -119,7 +119,7 @@ Cydia Substrate tweaks for `armv7`, without ARC, built by `tweak/build.sh`. Both
 
 - **Core** (`SFPPrivateCore.m`): redirection, sign-in through Game Center hooks, store, panel, fast buy catalog, full-DLC unlock, crash reporter, and disabling of dead ad and analytics SDKs. It also guards against animations from newer content that use channels this version lacks, which used to corrupt memory.
 - **Addons** (`SFPPrivateAddons.m`): fixes for the train station / town map crash and the park animation crashes, plus server weather in lots and on the town map. After two quick crashes at launch it starts without any game hooks.
-- **Legacy** (`legacy/`): a separate all-in-one build for iOS 5.1.1 – 7.1.2.
+- **Legacy** (`legacy/`): a separate all-in-one build for iOS 5.1.1 – 7.1.2. Plain stock UI. The fast buy catalog shares its game side (`SFPBuyCatalogGame.h`) with Addons; `legacy/SFPBuyCatalogLite.h` is its simple list.
 
 Two rules keep the hooks safe. Every address is compared with the original instructions before it is patched, so another game build is left alone. And weather changes run on the game's own engine thread, because the engine crashes if its scene is touched from the UI thread.
 

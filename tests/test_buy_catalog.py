@@ -91,13 +91,13 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
     import struct
     import zipfile
 
-    src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPBuyCatalog.h").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPBuyCatalogGame.h").read_text(encoding="utf-8")
     defines = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"#define (SFP_(?:BUY|THUMB)_\w+_ADDR)\s+0x([0-9a-fA-F]+)UL", src)}
     checks = [
         (defines[m.group(1)], [int(m.group(i), 16) for i in range(2, 6)])
         for m in re.finditer(r"SFPVerifyWords4\(slide \+ (SFP_(?:BUY|THUMB)_\w+_ADDR),\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U,\s*0x(\w+)U\)", src)
     ]
-    assert len(checks) == 27   # 21 catalog + 6 thumbnail
+    assert len(checks) == 29   # 21 catalog + 2 iPhone refresh + 6 thumbnail
     assert defines["SFP_THUMB_RTT_END_ADDR"] == 0x286F00
     # The buy populate (not the inventory one at 0x4ac368) is hooked, and the stock populate
     # always runs; the enumerator hook only empties the card vector it returns.
@@ -108,6 +108,19 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert '#import "SFPBuyCatalog.h"' in addons_src
     assert "SFPBuyCatalogTick();\n    if (sOrigGameTick) sOrigGameTick(appEngine);" in addons_src
+
+    # iPhone: the stock refresh would throw the player out of the category after each placement.
+    assert defines["SFP_BUY_PHONE_REFRESH_ADDR"] == 0x494480
+    # iOS 5-7 uses the same game side with its own plain list, and has no perf graph or Dev Lab.
+    legacy = Path(__file__).resolve().parent.parent / "tweak" / "legacy"
+    legacy_src = (legacy / "SFPPrivateLegacy.m").read_text(encoding="utf-8")
+    lite_src = (legacy / "SFPBuyCatalogLite.h").read_text(encoding="utf-8")
+    assert '#import "SFPBuyCatalogLite.h"' in legacy_src
+    assert "SFPInstallBuyCatalogHooks(slide, hookFn)" in legacy_src
+    assert "SFPBuyCatalogTick();\n    if (sOrigGameTick) {" in legacy_src
+    assert '#import "../SFPBuyCatalogGame.h"' in lite_src
+    for gone in ("UICollectionViewCell", "CAGradientLayer", "SFPPerfGraphView", "SFPDevLabViewController"):
+        assert gone not in legacy_src and gone not in lite_src
 
     ipa = os.environ.get("SFP_IPA_5261_PATH")
     if not ipa or not Path(ipa).is_file():

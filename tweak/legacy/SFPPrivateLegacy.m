@@ -10,7 +10,8 @@
  *      - Displays every in-game Store bundle priced in Playtime Points ("250 PT", "FREE")
  *      - Earns Playtime Points automatically via /private/heartbeat while playing in foreground
  *      - Purchases deduct PT on server and verify via Cloudcell SubSync 89 (STORE_RECEIPT)
- *   3. Draggable In-Game "SFP" HUD Pill & Account/Playtime Control Panel
+ *   3. Small draggable "SFP" button that opens a plain settings table
+ *   4. Fast buy-mode catalog (SFPBuyCatalogLite.h), iPhone and iPad
  *
  * Build: MRC (-fno-objc-arc) for universal iOS 5.1.1 + iOS 6.1.6 + iOS 8.4.1 armv7 compatibility,
  *        pure <objc/runtime.h> swizzling (works via Cydia Substrate .deb OR LC_LOAD_DYLIB IPA injection).
@@ -59,15 +60,10 @@ static NSString *const kSFPPrefPillNormX    = @"sfp_pill_norm_x";
 static NSString *const kSFPPrefPillNormY    = @"sfp_pill_norm_y";
 static NSString *const kSFPPref60FPS        = @"sfp_pref_60fps";
 static NSString *const kSFPPrefVRAMSaver    = @"sfp_pref_vram_saver";
-static NSString *const kSFPPrefPerfGraph    = @"sfp_pref_perf_graph";
 static NSString *const kSFPPrefTurboMode    = @"sfp_pref_turbo_mode";
 static NSString *const kSFPPrefRenderScale  = @"sfp_pref_render_scale";
 
 // Engine registry & weather forward declarations (implemented near engine hooks)
-static BOOL SFPEngineHooksActive(void);
-static BOOL SFPIsPerfGraphEnabled(void);
-static void SFPSetPerfGraphEnabled(BOOL enabled);
-static void SFPNotifyPerfGraphSettingsChanged(void);
 static int  SFPVramSaverMode(void);
 static BOOL SFPComputeEffectiveDiscardMips(void);
 static void SFPSetVramSaverMode(int mode);
@@ -80,38 +76,6 @@ static void SFPSetRenderScaleMode(int mode);
 static NSString *SFPServerWeatherDisplayText(void);
 static void SFPApplyServerWorldWeather(BOOL enabled, NSString *weather, NSString *tod, NSInteger rev);
 
-// Live I/O ring & Universal Engine Manipulator forward declarations
-#define SFP_IO_RING_CAP 64
-#define SFP_MAX_ENG_VARS 256
-#define SFP_MAX_ENG_ACTS 128
-#define SFP_CMD_Q_CAP 32
-
-typedef enum {
-    SFP_VAR_BOOL = 0,
-    SFP_VAR_INT = 1,
-    SFP_VAR_FLOAT = 2
-} SFPEngVarType;
-
-typedef enum {
-    SFP_CMD_SET_VAR = 1,
-    SFP_CMD_RESET_VAR = 2,
-    SFP_CMD_RESET_ALL = 3,
-    SFP_CMD_TRIGGER_ACTION = 4
-} SFPEngCmdType;
-
-static void SFPRecordIOEvent(const char *dir, const char *method, const char *url,
-                             int status, int bytes, const uint8_t *body, size_t bodyLen);
-static void SFPClearIORing(void);
-static NSArray *SFPCopyIORingArray(NSUInteger limit);
-static NSArray *SFPCopyEngineVarsArray(void);
-static NSArray *SFPCopyEngineActionsArray(void);
-static NSDictionary *SFPBuildWeatherDiagDict(void);
-static BOOL SFPEnqueueSetVar(NSString *name, double value);
-static BOOL SFPEnqueueResetVar(NSString *name);
-static void SFPEnqueueResetAllVars(void);
-static BOOL SFPEnqueueTriggerAction(NSString *name);
-static float SFPCurrentFPS(void);
-
 static BOOL SFPCStringEqual(const char *a, const char *b) {
     if (!a || !b) return NO;
     while (*a && (*a == *b)) {
@@ -119,36 +83,6 @@ static BOOL SFPCStringEqual(const char *a, const char *b) {
         b++;
     }
     return (*a == *b);
-}
-
-static BOOL SFPStartsWith(const char *s, const char *prefix) {
-    if (!s || !prefix) return NO;
-    while (*prefix) {
-        if (*s++ != *prefix++) return NO;
-    }
-    return YES;
-}
-
-static void SFPZeroMem(void *ptr, size_t n) {
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    for (size_t i = 0; i < n; i++) p[i] = 0;
-}
-
-static void SFPCopyMem(void *dst, const void *src, size_t n) {
-    volatile uint8_t *d = (volatile uint8_t *)dst;
-    const volatile uint8_t *s = (const volatile uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
-}
-
-static void SFPSafeStrCopy(char *dst, const char *src, size_t cap) {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t i = 0;
-    while (i + 1 < cap && src[i] != '\0') {
-        dst[i] = src[i];
-        i++;
-    }
-    dst[i] = '\0';
 }
 
 static NSString *SFPJsonStr(NSDictionary *d, NSString *k, NSString *defVal) {
@@ -181,7 +115,6 @@ static NSBundle *sSFPMainBundle = nil;
 static CFAbsoluteTime sSFPLaunchTime = 0.0;
 static BOOL sSFPIsLegacyIOS6 = NO;
 static CADisplayLink *sSFPTrackedDisplayLink = nil;
-static CADisplayLink *sSFPPerfFallbackLink = nil;
 static volatile BOOL sSFP60FPSEnabled = NO;
 static volatile int32_t sSFPCachedVramMode = -1;
 static volatile int32_t sSFPCachedTurboMode = -1;
@@ -249,7 +182,6 @@ static void SFPSet60FPSEnabled(BOOL enabled) {
         }
         [dl release];
     }
-    SFPNotifyPerfGraphSettingsChanged();
 }
 
 @implementation CADisplayLink (SFP60FPS)
@@ -269,10 +201,6 @@ static void SFPSet60FPSEnabled(BOOL enabled) {
     return dl;
 }
 - (void)sfp_setFrameInterval:(NSInteger)interval {
-    if (self == sSFPPerfFallbackLink) {
-        [self sfp_setFrameInterval:interval];
-        return;
-    }
     if (interval == 1 || interval == 2) {
         pthread_mutex_lock(&sSFPDisplayLinkLock);
         if (sSFPTrackedDisplayLink == nil) {
@@ -300,9 +228,6 @@ static void SFPSet60FPSEnabled(BOOL enabled) {
         sSFPTrackedDisplayLink = nil;
     }
     pthread_mutex_unlock(&sSFPDisplayLinkLock);
-    if (self == sSFPPerfFallbackLink) {
-        sSFPPerfFallbackLink = nil;
-    }
     [self sfp_invalidate];
 }
 @end
@@ -722,68 +647,10 @@ static BOOL SFPIsPlaytimeLocale(NSLocale *loc) {
 @end
 
 // ============================================================================
-// Native Live Frame-Time & FPS Performance Graph Overlay (iOS 5.1.1+ compatible)
+// 30 FPS pacing at buffer present
 // ============================================================================
-#define SFP_PERF_HISTORY_LEN 64
-
 static BOOL sSFPRunLoopHooked = NO;
-static volatile BOOL sSFPPerfGraphActive = NO;
-static volatile BOOL sSFPPerfHasGLSwap = NO;
-static volatile int32_t sSFPPerfSource = 0; // 1 = OpenGL Swap, 2 = 3D RunLoop, 3 = VSync
-static volatile float sSFPPerfSamplesMs[SFP_PERF_HISTORY_LEN];
-static volatile int32_t sSFPPerfWriteIdx = 0;
-static double sSFPPerfLastSampleTime = 0.0;
-static double sSFPPerfLastUpdateMediaTime = 0.0;
-static pthread_mutex_t sSFPPerfLock = PTHREAD_MUTEX_INITIALIZER;
-
-static void SFPResetPerfSamples(void) {
-    pthread_mutex_lock(&sSFPPerfLock);
-    sSFPPerfLastSampleTime = 0.0;
-    sSFPPerfLastUpdateMediaTime = 0.0;
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        sSFPPerfSamplesMs[i] = 0.0f;
-    }
-    sSFPPerfWriteIdx = 0;
-    OSMemoryBarrier();
-    pthread_mutex_unlock(&sSFPPerfLock);
-}
-
-static void SFPRecordPerfSampleFromSource(int32_t source) {
-    double now = CACurrentMediaTime();
-    if (pthread_mutex_trylock(&sSFPPerfLock) != 0) {
-        return;
-    }
-    if (sSFPPerfSource != source) {
-        sSFPPerfSource = source;
-        sSFPPerfLastSampleTime = now;
-        sSFPPerfLastUpdateMediaTime = now;
-        pthread_mutex_unlock(&sSFPPerfLock);
-        return;
-    }
-    double prev = sSFPPerfLastSampleTime;
-    if (prev <= 0.0 || now < prev) {
-        sSFPPerfLastSampleTime = now;
-        sSFPPerfLastUpdateMediaTime = now;
-        pthread_mutex_unlock(&sSFPPerfLock);
-        return;
-    }
-    double dtMs = (now - prev) * 1000.0;
-    if (dtMs < 2.0) {
-        pthread_mutex_unlock(&sSFPPerfLock);
-        return;
-    }
-    sSFPPerfLastSampleTime = now;
-    sSFPPerfLastUpdateMediaTime = now;
-    if (dtMs <= 500.0) {
-        int32_t w = sSFPPerfWriteIdx;
-        uint32_t slot = ((uint32_t)w) & (uint32_t)(SFP_PERF_HISTORY_LEN - 1);
-        sSFPPerfSamplesMs[slot] = (float)dtMs;
-        OSMemoryBarrier();
-        sSFPPerfWriteIdx = w + 1;
-    }
-    pthread_mutex_unlock(&sSFPPerfLock);
-}
-
+static int sSFPBuyHookCount = 0;   // 0 = stock store (other game build)
 typedef BOOL (*SFPPresentRenderbufferFn)(id self, SEL _cmd, NSUInteger target);
 static SFPPresentRenderbufferFn sOrigPresentRenderbuffer = NULL;
 
@@ -802,302 +669,8 @@ static BOOL sfp_presentRenderbuffer(id self, SEL _cmd, NSUInteger target) {
     }
     BOOL ok = sOrigPresentRenderbuffer ? sOrigPresentRenderbuffer(self, _cmd, target) : NO;
     sSFPFramePaceLastPresent = CACurrentMediaTime();
-    if (sSFPPerfGraphActive) {
-        sSFPPerfHasGLSwap = YES;
-        SFPRecordPerfSampleFromSource(1);
-    }
     return ok;
 }
-
-static uint32_t SFPResidentMemoryMB(void) {
-    struct task_basic_info info;
-    mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
-    kern_return_t kr = task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&info, &count);
-    if (kr != KERN_SUCCESS) {
-        return 0U;
-    }
-    return ((uint32_t)info.resident_size) >> 20;
-}
-
-static float SFPCurrentFPS(void) {
-    float sumMs = 0.0f;
-    int count = 0;
-    double lastUpd = 0.0;
-    pthread_mutex_lock(&sSFPPerfLock);
-    int32_t wIdx = sSFPPerfWriteIdx;
-    lastUpd = sSFPPerfLastUpdateMediaTime;
-    OSMemoryBarrier();
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        uint32_t slot = ((uint32_t)(wIdx - SFP_PERF_HISTORY_LEN + i)) & (uint32_t)(SFP_PERF_HISTORY_LEN - 1);
-        float v = sSFPPerfSamplesMs[slot];
-        if (v > 0.1f) {
-            sumMs += v;
-            count++;
-        }
-    }
-    pthread_mutex_unlock(&sSFPPerfLock);
-    if (count == 0 || (lastUpd > 0.0 && (CACurrentMediaTime() - lastUpd) > 2.0)) {
-        return 0.0f;
-    }
-    float avgMs = sumMs / (float)count;
-    return (avgMs > 0.1f) ? (1000.0f / avgMs) : 0.0f;
-}
-
-@interface SFPPerfGraphView : UIView {
-@private
-    UILabel *_primaryLabel;
-    UILabel *_secondaryLabel;
-    float _plotMs[SFP_PERF_HISTORY_LEN];
-    int _validSamples;
-    BOOL _target60Hz;
-}
-- (void)refreshMetrics;
-@end
-
-@implementation SFPPerfGraphView
-- (id)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.opaque = NO;
-        self.userInteractionEnabled = NO;
-        self.clipsToBounds = YES;
-        if ([self respondsToSelector:@selector(setContentScaleFactor:)]) {
-            self.contentScaleFactor = [[UIScreen mainScreen] scale];
-        }
-        self.layer.cornerRadius = 9.0f;
-        self.layer.borderWidth = 1.0f;
-        self.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.62f].CGColor;
-
-        _primaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(7.0f, 4.0f, frame.size.width - 14.0f, 14.0f)];
-        _primaryLabel.backgroundColor = [UIColor clearColor];
-        _primaryLabel.textColor = [UIColor colorWithRed:0.29f green:0.89f blue:0.50f alpha:1.0f];
-        _primaryLabel.font = [UIFont boldSystemFontOfSize:10.8f];
-        _primaryLabel.adjustsFontSizeToFitWidth = YES;
-        _primaryLabel.userInteractionEnabled = NO;
-        _primaryLabel.text = @"-- FPS · -- ms · -- MB";
-        [self addSubview:_primaryLabel];
-
-        _secondaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(7.0f, 18.0f, frame.size.width - 14.0f, 12.0f)];
-        _secondaryLabel.backgroundColor = [UIColor clearColor];
-        _secondaryLabel.textColor = [UIColor colorWithRed:0.64f green:0.78f blue:0.92f alpha:0.95f];
-        _secondaryLabel.font = [UIFont systemFontOfSize:9.0f];
-        _secondaryLabel.adjustsFontSizeToFitWidth = YES;
-        _secondaryLabel.userInteractionEnabled = NO;
-        _secondaryLabel.text = @"Sampling OpenGL frames...";
-        [self addSubview:_secondaryLabel];
-    }
-    return self;
-}
-
-- (void)dealloc {
-    [_primaryLabel release];
-    [_secondaryLabel release];
-    [super dealloc];
-}
-
-- (void)refreshMetrics {
-    float sumMs = 0.0f;
-    float peakMs = 0.0f;
-    int count = 0;
-    double lastUpd = 0.0;
-    int32_t src = 0;
-
-    pthread_mutex_lock(&sSFPPerfLock);
-    int32_t wIdx = sSFPPerfWriteIdx;
-    lastUpd = sSFPPerfLastUpdateMediaTime;
-    src = sSFPPerfSource;
-    OSMemoryBarrier();
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        uint32_t slot = ((uint32_t)(wIdx - SFP_PERF_HISTORY_LEN + i)) & (uint32_t)(SFP_PERF_HISTORY_LEN - 1);
-        float v = sSFPPerfSamplesMs[slot];
-        _plotMs[i] = v;
-        if (v > 0.1f) {
-            sumMs += v;
-            if (v > peakMs) peakMs = v;
-            count++;
-        }
-    }
-    pthread_mutex_unlock(&sSFPPerfLock);
-
-    _validSamples = count;
-    BOOL fps60 = sSFP60FPSEnabled;
-    _target60Hz = fps60;
-    uint32_t ramMB = SFPResidentMemoryMB();
-    int32_t vMode = sSFPCachedVramMode;
-    BOOL mipSaver = (vMode == 1) ? YES : ((vMode == 0) ? NO : (sSFPEngineNCPU <= 1 || (sSFPEnginePhysMem > 0 && sSFPEnginePhysMem < 402653184ULL)));
-    BOOL turboOn = SFPComputeEffectiveTurboMode();
-    NSString *turboTag = turboOn ? @" · TURBO" : @"";
-    NSString *srcTag = (src == 1) ? @"GL" : ((src == 2) ? @"3D" : @"VSync");
-    BOOL stalled = (lastUpd > 0.0 && (CACurrentMediaTime() - lastUpd) > 1.5);
-
-    if (stalled) {
-        _primaryLabel.text = (ramMB > 0U)
-            ? [NSString stringWithFormat:@"0 FPS · stalled · %u MB", (unsigned int)ramMB]
-            : @"0 FPS · stalled";
-        _primaryLabel.textColor = [UIColor colorWithRed:0.97f green:0.38f blue:0.38f alpha:1.0f];
-        _secondaryLabel.text = [NSString stringWithFormat:@"%@ · %@%@ · paused",
-                                (fps60 ? @"60Hz" : @"30Hz"),
-                                (mipSaver ? @"Mip-1" : @"Full"),
-                                turboTag];
-    } else if (count > 0) {
-        float avgMs = sumMs / (float)count;
-        float fps = (avgMs > 0.1f) ? (1000.0f / avgMs) : 0.0f;
-        if (fps > 120.0f) fps = 120.0f;
-
-        if (ramMB > 0U) {
-            _primaryLabel.text = [NSString stringWithFormat:@"%.0f FPS · %.1f ms · %u MB",
-                                  (double)fps, (double)avgMs, (unsigned int)ramMB];
-        } else {
-            _primaryLabel.text = [NSString stringWithFormat:@"%.0f FPS · %.1f ms",
-                                  (double)fps, (double)avgMs];
-        }
-
-        float goodFloor = fps60 ? 50.0f : 26.5f;
-        float warnFloor = fps60 ? 32.0f : 19.0f;
-        if (fps >= goodFloor) {
-            _primaryLabel.textColor = [UIColor colorWithRed:0.29f green:0.89f blue:0.50f alpha:1.0f];
-        } else if (fps >= warnFloor) {
-            _primaryLabel.textColor = [UIColor colorWithRed:0.98f green:0.76f blue:0.22f alpha:1.0f];
-        } else {
-            _primaryLabel.textColor = [UIColor colorWithRed:0.97f green:0.38f blue:0.38f alpha:1.0f];
-        }
-
-        _secondaryLabel.text = [NSString stringWithFormat:@"peak %.1f ms · %@ · %@%@ · %@",
-                                (double)peakMs,
-                                (fps60 ? @"60Hz" : @"30Hz"),
-                                (mipSaver ? @"Mip-1" : @"Full"),
-                                turboTag,
-                                srcTag];
-    } else {
-        _primaryLabel.text = (ramMB > 0U)
-            ? [NSString stringWithFormat:@"-- FPS · -- ms · %u MB", (unsigned int)ramMB]
-            : @"-- FPS · -- ms";
-        _primaryLabel.textColor = [UIColor colorWithRed:0.49f green:0.83f blue:0.99f alpha:1.0f];
-        _secondaryLabel.text = [NSString stringWithFormat:@"%@ · %@%@ · warming up...",
-                                (fps60 ? @"60Hz" : @"30Hz"),
-                                (mipSaver ? @"Mip-1" : @"Full"),
-                                turboTag];
-    }
-    [self setNeedsDisplay];
-}
-
-- (void)drawRect:(CGRect)rect {
-    (void)rect;
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) return;
-
-    CGRect b = self.bounds;
-    CGContextSetRGBFillColor(ctx, 0.04f, 0.08f, 0.15f, 0.86f);
-    CGContextFillRect(ctx, b);
-
-    CGFloat gx = 7.0f;
-    CGFloat gy = 33.0f;
-    CGFloat gw = b.size.width - 14.0f;
-    CGFloat gh = b.size.height - 38.0f;
-    if (gw <= 4.0f || gh <= 4.0f) return;
-
-    CGRect graphRect = CGRectMake(gx, gy, gw, gh);
-    CGContextSetRGBFillColor(ctx, 0.02f, 0.04f, 0.09f, 0.82f);
-    CGContextFillRect(ctx, graphRect);
-
-    const CGFloat maxScaleMs = 50.0f;
-    CGFloat y60 = gy + gh * (1.0f - (16.67f / maxScaleMs));
-    CGFloat y30 = gy + gh * (1.0f - (33.33f / maxScaleMs));
-    CGFloat dashLengths[2] = { 3.0f, 2.0f };
-    CGContextSaveGState(ctx);
-    CGContextSetLineWidth(ctx, 0.75f);
-    CGContextSetLineDash(ctx, 0.0f, dashLengths, 2);
-
-    CGContextSetRGBStrokeColor(ctx, 0.20f, 0.85f, 0.48f, _target60Hz ? 0.48f : 0.24f);
-    CGContextMoveToPoint(ctx, gx, y60);
-    CGContextAddLineToPoint(ctx, gx + gw, y60);
-    CGContextStrokePath(ctx);
-
-    CGContextSetRGBStrokeColor(ctx, 0.98f, 0.75f, 0.18f, _target60Hz ? 0.28f : 0.48f);
-    CGContextMoveToPoint(ctx, gx, y30);
-    CGContextAddLineToPoint(ctx, gx + gw, y30);
-    CGContextStrokePath(ctx);
-    CGContextRestoreGState(ctx);
-
-    if (_validSamples <= 0) {
-        CGContextSetRGBStrokeColor(ctx, 0.18f, 0.33f, 0.48f, 0.75f);
-        CGContextSetLineWidth(ctx, 0.75f);
-        CGContextStrokeRect(ctx, graphRect);
-        return;
-    }
-
-    CGFloat stepX = gw / (CGFloat)(SFP_PERF_HISTORY_LEN - 1);
-    CGFloat baseY = gy + gh;
-
-    CGContextSaveGState(ctx);
-    CGContextClipToRect(ctx, graphRect);
-    BOOL started = NO;
-    CGFloat firstX = gx;
-    CGFloat lastX = gx;
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        float ms = _plotMs[i];
-        if (ms <= 0.1f) continue;
-        if (ms > maxScaleMs) ms = maxScaleMs;
-        CGFloat px = gx + (CGFloat)i * stepX;
-        CGFloat py = baseY - (ms / maxScaleMs) * gh;
-        if (!started) {
-            CGContextMoveToPoint(ctx, px, baseY);
-            CGContextAddLineToPoint(ctx, px, py);
-            firstX = px;
-            started = YES;
-        } else {
-            CGContextAddLineToPoint(ctx, px, py);
-        }
-        lastX = px;
-    }
-    if (started) {
-        CGContextAddLineToPoint(ctx, lastX, baseY);
-        CGContextAddLineToPoint(ctx, firstX, baseY);
-        CGContextClosePath(ctx);
-        CGContextSetRGBFillColor(ctx, 0.14f, 0.72f, 0.96f, 0.24f);
-        CGContextFillPath(ctx);
-    }
-
-    started = NO;
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        float ms = _plotMs[i];
-        if (ms <= 0.1f) continue;
-        if (ms > maxScaleMs) ms = maxScaleMs;
-        CGFloat px = gx + (CGFloat)i * stepX;
-        CGFloat py = baseY - (ms / maxScaleMs) * gh;
-        if (!started) {
-            CGContextMoveToPoint(ctx, px, py);
-            started = YES;
-        } else {
-            CGContextAddLineToPoint(ctx, px, py);
-        }
-    }
-    if (started) {
-        CGContextSetLineWidth(ctx, 1.35f);
-        CGContextSetLineJoin(ctx, kCGLineJoinRound);
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextSetRGBStrokeColor(ctx, 0.28f, 0.84f, 0.99f, 0.96f);
-        CGContextStrokePath(ctx);
-    }
-
-    CGContextSetRGBFillColor(ctx, 0.98f, 0.36f, 0.36f, 0.92f);
-    for (int i = 0; i < SFP_PERF_HISTORY_LEN; i++) {
-        float ms = _plotMs[i];
-        if (ms > 36.0f) {
-            float clamped = (ms > maxScaleMs) ? maxScaleMs : ms;
-            CGFloat px = gx + (CGFloat)i * stepX;
-            CGFloat py = baseY - (clamped / maxScaleMs) * gh;
-            CGContextFillRect(ctx, CGRectMake(px - 0.9f, py - 0.9f, 1.8f, 1.8f));
-        }
-    }
-    CGContextRestoreGState(ctx);
-
-    CGContextSetRGBStrokeColor(ctx, 0.18f, 0.33f, 0.48f, 0.75f);
-    CGContextSetLineWidth(ctx, 0.75f);
-    CGContextStrokeRect(ctx, graphRect);
-}
-@end
 
 // ============================================================================
 // Async-Signal-Safe Crash Capture, Exception Logger & Auto-Upload Helpers
@@ -1574,25 +1147,15 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     NSMutableSet *_shownAnnouncementIds;
     NSOperationQueue *_netQueue;
     NSTimer *_heartbeatTimer;
-    NSTimer *_weatherTimer;
     NSURL *_lastReceiptFileURL;
 
     SFPHUDOverlayView *_hudOverlay;
-    SFPPerfGraphView *_perfGraphView;
-    NSTimer *_perfRefreshTimer;
-    CADisplayLink *_perfFallbackLink;
     UIButton *_hudPill;
-    CAGradientLayer *_hudPillGradient;
-    UIView *_hudStatusDot;
-    NSString *_hudStatusText;
-    CFAbsoluteTime _hudStatusExpiry;
-    BOOL _hudStatusIsError;
-    NSUInteger _hudStatusSeq;
-    NSUInteger _hudDimSeq;
     BOOL _hasSavedPillPos;
     double _pillNormX;
     double _pillNormY;
     BOOL _pillHidden;
+    BOOL _pillCovered;
     BOOL _isDraggingPill;
     BOOL _panelVisible;
     void (^_storedGCAuthHandler)(UIViewController *, NSError *);
@@ -1608,7 +1171,6 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (NSString *)username;
 - (NSString *)displayName;
 - (NSInteger)playtimePoints;
-- (BOOL)isDevUser;
 - (NSInteger)playtimeSeconds;
 - (NSInteger)pointsPerMinute;
 - (NSArray *)cachedFriendIDs;
@@ -1628,7 +1190,6 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (void)sendHeartbeat;
 - (void)fetchWorldWeather;
 - (void)handleWorldWeatherFromJSON:(NSDictionary *)json;
-- (void)redeemRewardKey:(NSString *)key completion:(void (^)(BOOL ok, NSString *msg))completion;
 
 - (void)addStoreObserver:(id<SKPaymentTransactionObserver>)obs;
 - (void)removeStoreObserver:(id<SKPaymentTransactionObserver>)obs;
@@ -1644,58 +1205,15 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (void)presentLoginFrom:(UIViewController *)presenter completion:(SFPLoginDoneBlock)done;
 - (void)presentControlPanel;
 - (void)ensureHUDPill;
-- (void)syncPerfGraphState;
 - (void)updateHUDPill;
-- (void)setHUDStatus:(NSString *)text duration:(NSTimeInterval)duration isError:(BOOL)isError;
+- (UIView *)hudOverlayInFront;          // landscape pass-through view over the game, nil without a window
+- (void)setPillCovered:(BOOL)covered;   // hide the pill while the buy list is open
 - (void)hideHUDPill;
 - (void)savePillNormalizedPosition;
 - (void)resetHUDPillPosition;
 - (void)uploadPendingCrashReports;
 - (NSString *)devDeviceIdentifier;
-- (void)executeDevCommands:(NSArray *)cmds;
-- (void)pushDevTelemetrySnapshot;
 @end
-
-static void SFPStyleTextFieldPlaceholder(UITextField *tf, NSString *placeholder) {
-    tf.placeholder = placeholder;
-    if ([tf respondsToSelector:@selector(setAttributedPlaceholder:)]) {
-        Class attrCls = NSClassFromString(@"NSAttributedString");
-        NSString **fgKeyPtr = (NSString **)dlsym(RTLD_DEFAULT, "NSForegroundColorAttributeName");
-        if (attrCls && fgKeyPtr && *fgKeyPtr && placeholder) {
-            NSDictionary *attrs = [NSDictionary dictionaryWithObject:[UIColor colorWithRed:0.55f green:0.63f blue:0.75f alpha:1.0f]
-                                                            forKey:*fgKeyPtr];
-            NSAttributedString *as = [[attrCls alloc] initWithString:placeholder attributes:attrs];
-            [(id)tf setAttributedPlaceholder:as];
-            [as release];
-        }
-    }
-}
-
-static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height) {
-    UIView *banner = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, width, height)];
-    banner.backgroundColor = [UIColor colorWithRed:0.06f green:0.17f blue:0.29f alpha:1.0f];
-    banner.clipsToBounds = YES;
-    banner.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-
-    CAGradientLayer *grad = [CAGradientLayer layer];
-    grad.frame = banner.bounds;
-    grad.colors = [NSArray arrayWithObjects:
-        (id)[UIColor colorWithRed:0.05f green:0.25f blue:0.40f alpha:1.0f].CGColor,
-        (id)[UIColor colorWithRed:0.08f green:0.13f blue:0.22f alpha:1.0f].CGColor,
-        nil];
-    grad.startPoint = CGPointMake(0.0f, 0.0f);
-    grad.endPoint = CGPointMake(1.0f, 1.0f);
-    [banner.layer insertSublayer:grad atIndex:0];
-
-    UIView *accentLine = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, width, 3.0f)];
-    accentLine.backgroundColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:1.0f];
-    accentLine.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [banner addSubview:accentLine];
-    [accentLine release];
-
-    [card insertSubview:banner atIndex:0];
-    [banner release];
-}
 
 // ============================================================================
 // Native iOS 6 / iOS 8 Login View Controller
@@ -1763,40 +1281,24 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 
 - (UITextField *)makeField:(NSString *)placeholder frame:(CGRect)f secure:(BOOL)sec text:(NSString *)val {
     UITextField *tf = [[UITextField alloc] initWithFrame:f];
+    tf.placeholder = placeholder;
     tf.text = val;
     tf.secureTextEntry = sec;
     tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    tf.borderStyle = UITextBorderStyleNone;
-    tf.backgroundColor = [UIColor colorWithRed:0.07f green:0.11f blue:0.19f alpha:1.0f];
-    tf.textColor = [UIColor whiteColor];
+    tf.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    tf.borderStyle = UITextBorderStyleRoundedRect;
     tf.font = [UIFont systemFontOfSize:14.0f];
-    tf.layer.cornerRadius = 8.0f;
-    tf.layer.borderWidth = 1.0f;
-    tf.layer.borderColor = [UIColor colorWithRed:0.22f green:0.30f blue:0.43f alpha:1.0f].CGColor;
-    UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 10.0f, f.size.height)];
-    pad.backgroundColor = [UIColor clearColor];
-    tf.leftView = pad;
-    tf.leftViewMode = UITextFieldViewModeAlways;
-    [pad release];
-    SFPStyleTextFieldPlaceholder(tf, placeholder);
     tf.delegate = self;
     tf.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     return [tf autorelease];
 }
 
-- (UIButton *)makeButton:(NSString *)title frame:(CGRect)f bg:(UIColor *)bg action:(SEL)sel {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+- (UIButton *)makeButton:(NSString *)title frame:(CGRect)f action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeRoundedRect];
     b.frame = f;
-    b.backgroundColor = bg;
-    b.layer.cornerRadius = 9.0f;
-    b.layer.borderWidth = 1.0f;
-    b.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.14f].CGColor;
     [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:14.0f];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
-    b.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     return b;
 }
 
@@ -1824,7 +1326,7 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self releaseViews];
-    self.view.backgroundColor = [UIColor colorWithRed:0.03f green:0.06f blue:0.12f alpha:0.95f];
+    self.view.backgroundColor = [UIColor whiteColor];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onKeyboardWillShow:)
                                                  name:UIKeyboardWillShowNotification
@@ -1841,93 +1343,45 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     CGFloat landscapeW = MAX(self.view.bounds.size.width, self.view.bounds.size.height);
     CGFloat w = MIN(landscapeW - 36.0f, 384.0f);
     CGFloat x = MAX(12.0f, (self.view.bounds.size.width - w) * 0.5f);
-    _cardView = [[UIView alloc] initWithFrame:CGRectMake(x, 18.0f, w, 358.0f)];
-    _cardView.backgroundColor = [UIColor colorWithRed:0.05f green:0.08f blue:0.15f alpha:1.0f];
-    _cardView.layer.cornerRadius = 14.0f;
-    _cardView.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.50f].CGColor;
-    _cardView.layer.borderWidth = 1.0f;
-    _cardView.clipsToBounds = YES;
-    _cardView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    _cardView = [[UIView alloc] initWithFrame:CGRectMake(x, 8.0f, w, 296.0f)];
+    _cardView.backgroundColor = [UIColor whiteColor];
     [_scrollView addSubview:_cardView];
     UIView *card = _cardView;
 
-    SFPAddTopGradientBanner(card, w, 68.0f);
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 13, w - 32, 24)];
-    title.backgroundColor = [UIColor clearColor];
-    title.textColor = [UIColor whiteColor];
-    title.font = [UIFont boldSystemFontOfSize:18.0f];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 4, w, 24)];
+    title.font = [UIFont boldSystemFontOfSize:17.0f];
     title.textAlignment = NSTextAlignmentCenter;
-    title.text = @"Sims FreePlay Private Login";
+    title.text = @"Private Server Login";
     [card addSubview:title];
     [title release];
 
-    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(16, 38, w - 32, 18)];
-    sub.backgroundColor = [UIColor clearColor];
-    sub.textColor = [UIColor colorWithRed:0.49f green:0.83f blue:0.99f alpha:1.0f];
-    sub.font = [UIFont systemFontOfSize:12.0f];
-    sub.textAlignment = NSTextAlignmentCenter;
-    sub.text = @"Cloud Saves · Playtime Store · Neighbor Towns";
-    [card addSubview:sub];
-    [sub release];
-
-    _userField = [[self makeField:@"Username (2-32 chars)"
-                            frame:CGRectMake(16, 80, w - 32, 38)
-                           secure:NO
+    _userField = [[self makeField:@"Username (2-32 chars)" frame:CGRectMake(0, 34, w, 34) secure:NO
                              text:[[SFPPrivateManager shared] username] ?: @""] retain];
     [card addSubview:_userField];
-
-    _passField = [[self makeField:@"Password (4+ chars)"
-                            frame:CGRectMake(16, 126, w - 32, 38)
-                           secure:YES
-                             text:@""] retain];
+    _passField = [[self makeField:@"Password (4+ chars)" frame:CGRectMake(0, 74, w, 34) secure:YES text:@""] retain];
     [card addSubview:_passField];
-
-    _serverField = [[self makeField:@"Server URL"
-                              frame:CGRectMake(16, 172, w - 32, 34)
-                             secure:NO
+    _serverField = [[self makeField:@"Server URL" frame:CGRectMake(0, 114, w, 34) secure:NO
                                text:[[SFPPrivateManager shared] serverURL]] retain];
-    _serverField.font = [UIFont systemFontOfSize:12.0f];
+    _serverField.keyboardType = UIKeyboardTypeURL;
     [card addSubview:_serverField];
 
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 212, w - 32, 32)];
-    _statusLabel.backgroundColor = [UIColor clearColor];
-    _statusLabel.textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.15f alpha:1.0f];
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 150, w, 32)];
+    _statusLabel.textColor = [UIColor darkGrayColor];
     _statusLabel.font = [UIFont systemFontOfSize:12.0f];
     _statusLabel.numberOfLines = 2;
     _statusLabel.textAlignment = NSTextAlignmentCenter;
     _statusLabel.text = @"Sign in or create a free private server account.";
     [card addSubview:_statusLabel];
 
-    CGFloat halfW = (w - 42.0f) * 0.5f;
-    _loginBtn = [[self makeButton:@"Log In"
-                            frame:CGRectMake(16, 250, halfW, 40)
-                               bg:[UIColor colorWithRed:0.01f green:0.52f blue:0.78f alpha:1.0f]
-                           action:@selector(onLogin)] retain];
+    CGFloat halfW = floorf((w - 10.0f) * 0.5f);
+    _loginBtn = [[self makeButton:@"Log In" frame:CGRectMake(0, 186, halfW, 38) action:@selector(onLogin)] retain];
     [card addSubview:_loginBtn];
-
-    _regBtn = [[self makeButton:@"Create Account"
-                          frame:CGRectMake(26 + halfW, 250, halfW, 40)
-                             bg:[UIColor colorWithRed:0.08f green:0.50f blue:0.24f alpha:1.0f]
+    _regBtn = [[self makeButton:@"Create Account" frame:CGRectMake(halfW + 10.0f, 186, halfW, 38)
                          action:@selector(onRegister)] retain];
     [card addSubview:_regBtn];
+    [card addSubview:[self makeButton:@"Cancel" frame:CGRectMake(0, 230, w, 34) action:@selector(onCancel)]];
 
-    UIButton *cancelBtn = [self makeButton:@"Cancel"
-                                     frame:CGRectMake(16, 298, w - 32, 34)
-                                        bg:[UIColor colorWithRed:0.16f green:0.22f blue:0.31f alpha:1.0f]
-                                    action:@selector(onCancel)];
-    [card addSubview:cancelBtn];
-
-    UILabel *foot = [[UILabel alloc] initWithFrame:CGRectMake(16, 336, w - 32, 16)];
-    foot.backgroundColor = [UIColor clearColor];
-    foot.textColor = [UIColor colorWithRed:0.45f green:0.53f blue:0.65f alpha:1.0f];
-    foot.font = [UIFont systemFontOfSize:10.5f];
-    foot.textAlignment = NSTextAlignmentCenter;
-    foot.text = [NSString stringWithFormat:@"SFPPrivate v%s", SFP_TWEAK_VERSION];
-    [card addSubview:foot];
-    [foot release];
-
-    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, 396.0f);
+    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, 320.0f);
 }
 
 - (void)viewDidLayoutSubviews {
@@ -2028,44 +1482,27 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 // ============================================================================
 // Native In-Game Control Panel (Opened by tapping floating SFP Pill)
 // ============================================================================
-@interface SFPControlPanelViewController : UIViewController {
-    UIScrollView *_scrollView;
-    UIView *_cardView;
-    UILabel *_avatarLabel;
-    UILabel *_infoLabel;
-    UILabel *_balanceValueLabel;
-    UILabel *_rateValueLabel;
-    UILabel *_serverValueLabel;
-    UILabel *_rewardStatusLabel;
-    UIButton *_fpsButton;
-    UIButton *_graphButton;
-    UIButton *_vramButton;
-    UIButton *_turboButton;
-    UIButton *_scaleButton;
-    UILabel *_weatherStatusLabel;
-    UILabel *_verFootLabel;
-    BOOL _redeeming;
+// A stock table: nothing to lay out, only visible rows exist, and it looks the same on iOS 5-7.
+typedef enum {
+    SFPRowAccount, SFPRowPoints, SFPRowSignIn, SFPRowSync, SFPRowLogOut,
+    SFPRowFPS, SFPRowTurbo, SFPRowVRAM, SFPRowScale,
+    SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill,
+    SFPRowServer, SFPRowWeather, SFPRowDLC, SFPRowCatalog, SFPRowVersion
+} SFPPanelRow;
+
+@interface SFPControlPanelViewController : UIViewController <UITableViewDataSource, UITableViewDelegate> {
+    UITableView *_table;
+    NSArray *_sections;     // of NSArray of SFPPanelRow numbers
+    NSString *_note;        // result of the last action, shown under the first section
 }
 @end
 
 @implementation SFPControlPanelViewController
 - (void)releaseViews {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [_scrollView release]; _scrollView = nil;
-    [_cardView release]; _cardView = nil;
-    [_avatarLabel release]; _avatarLabel = nil;
-    [_infoLabel release]; _infoLabel = nil;
-    [_balanceValueLabel release]; _balanceValueLabel = nil;
-    [_rateValueLabel release]; _rateValueLabel = nil;
-    [_serverValueLabel release]; _serverValueLabel = nil;
-    [_rewardStatusLabel release]; _rewardStatusLabel = nil;
-    [_fpsButton release]; _fpsButton = nil;
-    [_graphButton release]; _graphButton = nil;
-    [_vramButton release]; _vramButton = nil;
-    [_turboButton release]; _turboButton = nil;
-    [_scaleButton release]; _scaleButton = nil;
-    [_weatherStatusLabel release]; _weatherStatusLabel = nil;
-    [_verFootLabel release]; _verFootLabel = nil;
+    _table.dataSource = nil;
+    _table.delegate = nil;
+    [_table release]; _table = nil;
 }
 - (void)viewDidUnload {
     [self releaseViews];
@@ -2073,6 +1510,8 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 }
 - (void)dealloc {
     [self releaseViews];
+    [_sections release];
+    [_note release];
     [super dealloc];
 }
 - (BOOL)shouldAutorotate { return YES; }
@@ -2085,371 +1524,58 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     return UIInterfaceOrientationIsLandscape(cur) ? cur : UIInterfaceOrientationLandscapeRight;
 }
 
-- (UIButton *)btn:(NSString *)title frame:(CGRect)f bg:(UIColor *)bg action:(SEL)sel {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = f;
-    b.backgroundColor = bg;
-    b.layer.cornerRadius = 9.0f;
-    b.layer.borderWidth = 1.0f;
-    b.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.14f].CGColor;
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:12.5f];
-    b.titleLabel.adjustsFontSizeToFitWidth = YES;
-    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
-    return b;
+static NSArray *SFPRows(int n, const SFPPanelRow *rows) {
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+    for (int i = 0; i < n; i++) [a addObject:[NSNumber numberWithInt:(int)rows[i]]];
+    return a;
 }
 
-- (void)updateInfoText {
-    SFPPrivateManager *m = [SFPPrivateManager shared];
-    if ([m isLoggedIn]) {
-        NSString *dn = [m displayName] ?: @"Player";
-        NSString *initial = (dn.length > 0) ? [[dn substringToIndex:1] uppercaseString] : @"P";
-        _avatarLabel.text = initial;
-        _avatarLabel.backgroundColor = [UIColor colorWithRed:0.02f green:0.52f blue:0.78f alpha:1.0f];
-        _infoLabel.text = [NSString stringWithFormat:@"%@\n@%@ · %@", dn, [m username] ?: @"-", [m gcPlayerID] ?: @"-"];
-
-        NSInteger mins = [m playtimeSeconds] / 60;
-        NSInteger hrs = mins / 60;
-        NSInteger rem = mins % 60;
-        NSString *tStr = hrs > 0
-            ? [NSString stringWithFormat:@"%ldh %ldm", (long)hrs, (long)rem]
-            : [NSString stringWithFormat:@"%ldm", (long)mins];
-        _balanceValueLabel.text = [NSString stringWithFormat:@"%ld PT", (long)[m playtimePoints]];
-        _rateValueLabel.text = [NSString stringWithFormat:@"%@ (+%ld/m)", tStr, (long)[m pointsPerMinute]];
-    } else {
-        _avatarLabel.text = @"?";
-        _avatarLabel.backgroundColor = [UIColor colorWithRed:0.24f green:0.30f blue:0.40f alpha:1.0f];
-        _infoLabel.text = @"Not Signed In\nTap Log In below to sync Cloud & Store";
-        _balanceValueLabel.text = @"-- PT";
-        _rateValueLabel.text = @"Sign in required";
-    }
-    _serverValueLabel.text = [NSString stringWithFormat:@"Server: %@", [m serverURL]];
+- (void)reload {
+    BOOL in = [[SFPPrivateManager shared] isLoggedIn];
+    const SFPPanelRow acctIn[] = { SFPRowAccount, SFPRowPoints, SFPRowSync, SFPRowSignIn, SFPRowLogOut };
+    const SFPPanelRow acctOut[] = { SFPRowAccount, SFPRowSignIn };
+    const SFPPanelRow perf[] = { SFPRowFPS, SFPRowTurbo, SFPRowVRAM, SFPRowScale };
+    const SFPPanelRow tools[] = { SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill };
+    const SFPPanelRow about[] = { SFPRowServer, SFPRowWeather, SFPRowDLC, SFPRowCatalog, SFPRowVersion };
+    BOOL retina = SFPGetNativeScreenScale() > 1.25f;
+    [_sections release];
+    _sections = [[NSArray alloc] initWithObjects:(in ? SFPRows(5, acctIn) : SFPRows(2, acctOut)),
+                 SFPRows(retina ? 4 : 3, perf), SFPRows(3, tools), SFPRows(5, about), nil];
+    [_table reloadData];
 }
 
-- (void)updateFPSButton {
-    BOOL fpsOn = SFPIs60FPSEnabled();
-    if (_fpsButton) {
-        [_fpsButton setTitle:(fpsOn ? @"60 FPS: ON" : @"60 FPS: OFF") forState:UIControlStateNormal];
-        _fpsButton.backgroundColor = fpsOn
-            ? [UIColor colorWithRed:0.08f green:0.50f blue:0.24f alpha:1.0f]
-            : [UIColor colorWithRed:0.22f green:0.28f blue:0.38f alpha:1.0f];
-    }
-    BOOL graphOn = SFPIsPerfGraphEnabled();
-    if (_graphButton) {
-        [_graphButton setTitle:(graphOn ? @"Perf Graph: ON" : @"Perf Graph: OFF") forState:UIControlStateNormal];
-        _graphButton.backgroundColor = graphOn
-            ? [UIColor colorWithRed:0.05f green:0.45f blue:0.65f alpha:1.0f]
-            : [UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f];
-    }
-    int vramMode = SFPVramSaverMode();
-    if (_vramButton) {
-        NSString *vTitle = (vramMode == 1) ? @"VRAM Saver: ON" : ((vramMode == 0) ? @"VRAM Saver: OFF" : @"VRAM: AUTO");
-        [_vramButton setTitle:vTitle forState:UIControlStateNormal];
-        _vramButton.backgroundColor = SFPComputeEffectiveDiscardMips()
-            ? [UIColor colorWithRed:0.46f green:0.21f blue:0.69f alpha:1.0f]
-            : [UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f];
-    }
-    int turboMode = SFPTurboMode();
-    BOOL turboEff = SFPComputeEffectiveTurboMode();
-    if (_turboButton) {
-        NSString *tTitle = (turboMode == 1) ? @"Turbo: ON" : ((turboMode == 0) ? @"Turbo: OFF" : (turboEff ? @"Turbo: AUTO (ON)" : @"Turbo: AUTO"));
-        [_turboButton setTitle:tTitle forState:UIControlStateNormal];
-        _turboButton.backgroundColor = turboEff
-            ? [UIColor colorWithRed:0.06f green:0.52f blue:0.46f alpha:1.0f]
-            : [UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f];
-    }
-    int scaleMode = SFPRenderScaleMode();
-    if (_scaleButton) {
-        NSString *sTitle = (scaleMode == 2) ? @"Scale: 1.0x" :
-                           ((scaleMode == 1) ? @"Scale: 1.5x" :
-                           ((scaleMode == 0) ? @"Scale: Native" : @"Scale: AUTO"));
-        [_scaleButton setTitle:sTitle forState:UIControlStateNormal];
-        _scaleButton.backgroundColor = (SFPEffectiveContentScaleFloat() + 0.05f < SFPGetNativeScreenScale())
-            ? [UIColor colorWithRed:0.12f green:0.44f blue:0.65f alpha:1.0f]
-            : [UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f];
-    }
-    if (_weatherStatusLabel) {
-        _weatherStatusLabel.text = SFPServerWeatherDisplayText();
-    }
-    if (_verFootLabel) {
-        _verFootLabel.text = [NSString stringWithFormat:@"SFPPrivate v%s · iOS %@ · DLC: %@ · %@ · %@",
-                              SFP_TWEAK_VERSION,
-                              [[UIDevice currentDevice] systemVersion] ?: @"",
-                              (SFPHasDownloadedDataPushDLC() ? @"Ready" : @"Pending"),
-                              (fpsOn ? @"60FPS" : @"30FPS"),
-                              (turboEff ? @"Turbo" : (SFPEngineHooksActive() ? @"Bridge" : @"SDKs Off"))];
-    }
-}
-
-- (void)onWorldWeatherChanged {
-    if (_weatherStatusLabel) {
-        _weatherStatusLabel.text = SFPServerWeatherDisplayText();
-    }
+- (void)note:(NSString *)text {
+    [_note release];
+    _note = [text copy];
+    [self reload];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self releaseViews];
-    self.view.backgroundColor = [UIColor colorWithRed:0.03f green:0.06f blue:0.12f alpha:0.95f];
+    CGRect b = self.view.bounds;
+    UINavigationBar *bar = [[UINavigationBar alloc] initWithFrame:CGRectMake(0.0f, 0.0f, b.size.width, 44.0f)];
+    bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    UINavigationItem *item = [[UINavigationItem alloc] initWithTitle:@"SFP Private Server"];
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                         target:self action:@selector(onClose)];
+    item.rightBarButtonItem = done;
+    [bar setItems:[NSArray arrayWithObject:item] animated:NO];
+    [self.view addSubview:bar];
+    [done release];
+    [item release];
+    [bar release];
 
-    _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
-    _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:_scrollView];
-
-    CGFloat landscapeW = MAX(self.view.bounds.size.width, self.view.bounds.size.height);
-    CGFloat w = MIN(landscapeW - 30.0f, 404.0f);
-    CGFloat x = MAX(12.0f, (self.view.bounds.size.width - w) * 0.5f);
-    CGFloat halfW = (w - 40.0f) * 0.5f;
-
-    _cardView = [[UIView alloc] initWithFrame:CGRectMake(x, 14.0f, w, 686.0f)];
-    _cardView.backgroundColor = [UIColor colorWithRed:0.05f green:0.08f blue:0.15f alpha:1.0f];
-    _cardView.layer.cornerRadius = 14.0f;
-    _cardView.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.55f].CGColor;
-    _cardView.layer.borderWidth = 1.0f;
-    _cardView.clipsToBounds = YES;
-    _cardView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [_scrollView addSubview:_cardView];
-    UIView *card = _cardView;
-
-    SFPAddTopGradientBanner(card, w, 92.0f);
-
-    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, w - 32, 20)];
-    hdr.backgroundColor = [UIColor clearColor];
-    hdr.textColor = [UIColor colorWithRed:0.49f green:0.83f blue:0.99f alpha:1.0f];
-    hdr.font = [UIFont boldSystemFontOfSize:13.0f];
-    hdr.text = @"SIMS FREEPLAY · PRIVATE EDITION";
-    [card addSubview:hdr];
-    [hdr release];
-
-    _avatarLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 36, 42, 42)];
-    _avatarLabel.layer.cornerRadius = 21.0f;
-    _avatarLabel.layer.borderWidth = 1.5f;
-    _avatarLabel.layer.borderColor = [UIColor colorWithRed:0.49f green:0.83f blue:0.99f alpha:0.8f].CGColor;
-    _avatarLabel.clipsToBounds = YES;
-    _avatarLabel.textColor = [UIColor whiteColor];
-    _avatarLabel.font = [UIFont boldSystemFontOfSize:18.0f];
-    _avatarLabel.textAlignment = NSTextAlignmentCenter;
-    [card addSubview:_avatarLabel];
-
-    _infoLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 36, w - 84, 44)];
-    _infoLabel.backgroundColor = [UIColor clearColor];
-    _infoLabel.textColor = [UIColor whiteColor];
-    _infoLabel.font = [UIFont boldSystemFontOfSize:12.5f];
-    _infoLabel.numberOfLines = 2;
-    [card addSubview:_infoLabel];
-
-    // Stat tiles row
-    UIView *balTile = [[UIView alloc] initWithFrame:CGRectMake(16, 100, halfW, 54)];
-    balTile.backgroundColor = [UIColor colorWithRed:0.07f green:0.11f blue:0.19f alpha:1.0f];
-    balTile.layer.cornerRadius = 10.0f;
-    balTile.layer.borderWidth = 1.0f;
-    balTile.layer.borderColor = [UIColor colorWithRed:0.15f green:0.21f blue:0.32f alpha:1.0f].CGColor;
-    UILabel *balLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, halfW - 20, 14)];
-    balLbl.backgroundColor = [UIColor clearColor];
-    balLbl.textColor = [UIColor colorWithRed:0.58f green:0.64f blue:0.72f alpha:1.0f];
-    balLbl.font = [UIFont boldSystemFontOfSize:10.0f];
-    balLbl.text = @"PLAYTIME BALANCE";
-    [balTile addSubview:balLbl];
-    [balLbl release];
-    _balanceValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 22, halfW - 20, 24)];
-    _balanceValueLabel.backgroundColor = [UIColor clearColor];
-    _balanceValueLabel.textColor = [UIColor colorWithRed:0.29f green:0.87f blue:0.50f alpha:1.0f];
-    _balanceValueLabel.font = [UIFont boldSystemFontOfSize:18.0f];
-    [balTile addSubview:_balanceValueLabel];
-    [card addSubview:balTile];
-    [balTile release];
-
-    UIView *rateTile = [[UIView alloc] initWithFrame:CGRectMake(24 + halfW, 100, halfW, 54)];
-    rateTile.backgroundColor = [UIColor colorWithRed:0.07f green:0.11f blue:0.19f alpha:1.0f];
-    rateTile.layer.cornerRadius = 10.0f;
-    rateTile.layer.borderWidth = 1.0f;
-    rateTile.layer.borderColor = [UIColor colorWithRed:0.15f green:0.21f blue:0.32f alpha:1.0f].CGColor;
-    UILabel *rateLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, halfW - 20, 14)];
-    rateLbl.backgroundColor = [UIColor clearColor];
-    rateLbl.textColor = [UIColor colorWithRed:0.58f green:0.64f blue:0.72f alpha:1.0f];
-    rateLbl.font = [UIFont boldSystemFontOfSize:10.0f];
-    rateLbl.text = @"PLAYTIME & RATE";
-    [rateTile addSubview:rateLbl];
-    [rateLbl release];
-    _rateValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 22, halfW - 20, 24)];
-    _rateValueLabel.backgroundColor = [UIColor clearColor];
-    _rateValueLabel.textColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:1.0f];
-    _rateValueLabel.font = [UIFont boldSystemFontOfSize:14.0f];
-    _rateValueLabel.adjustsFontSizeToFitWidth = YES;
-    [rateTile addSubview:_rateValueLabel];
-    [card addSubview:rateTile];
-    [rateTile release];
-
-    _serverValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 159, w - 32, 16)];
-    _serverValueLabel.backgroundColor = [UIColor clearColor];
-    _serverValueLabel.textColor = [UIColor colorWithRed:0.55f green:0.62f blue:0.72f alpha:1.0f];
-    _serverValueLabel.font = [UIFont systemFontOfSize:10.5f];
-    _serverValueLabel.textAlignment = NSTextAlignmentCenter;
-    [card addSubview:_serverValueLabel];
-    [self updateInfoText];
-
-    // Gift packs are a dev/admin tool; players never see the section
-    BOOL showPacks = [[SFPPrivateManager shared] isDevUser];
-    if (showPacks) {
-        UILabel *rwHdr = [[UILabel alloc] initWithFrame:CGRectMake(16, 182, w - 32, 18)];
-        rwHdr.backgroundColor = [UIColor clearColor];
-        rwHdr.textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.15f alpha:1.0f];
-        rwHdr.font = [UIFont boldSystemFontOfSize:11.5f];
-        rwHdr.textAlignment = NSTextAlignmentCenter;
-        rwHdr.text = @"REDEEM PLAYTIME POINTS (INSTANT GIFT)";
-        [card addSubview:rwHdr];
-        [rwHdr release];
-
-        [card addSubview:[self btn:@"+250K § (50 PT)"
-                             frame:CGRectMake(16, 204, halfW, 36)
-                                bg:[UIColor colorWithRed:0.09f green:0.50f blue:0.25f alpha:1.0f]
-                            action:@selector(onRedeemSimoleons)]];
-        [card addSubview:[self btn:@"+100 LP (50 PT)"
-                             frame:CGRectMake(24 + halfW, 204, halfW, 36)
-                                bg:[UIColor colorWithRed:0.70f green:0.44f blue:0.04f alpha:1.0f]
-                            action:@selector(onRedeemLP)]];
-        [card addSubview:[self btn:@"+100 SP (50 PT)"
-                             frame:CGRectMake(16, 246, halfW, 36)
-                                bg:[UIColor colorWithRed:0.46f green:0.21f blue:0.69f alpha:1.0f]
-                            action:@selector(onRedeemSP)]];
-        [card addSubview:[self btn:@"Mega Pack (150 PT)"
-                             frame:CGRectMake(24 + halfW, 246, halfW, 36)
-                                bg:[UIColor colorWithRed:0.05f green:0.45f blue:0.65f alpha:1.0f]
-                            action:@selector(onRedeemMega)]];
-
-        CGFloat triW = (w - 48.0f) / 3.0f;
-        [card addSubview:[self btn:@"+1M § (120)"
-                             frame:CGRectMake(16, 288, triW, 32)
-                                bg:[UIColor colorWithRed:0.07f green:0.42f blue:0.22f alpha:1.0f]
-                            action:@selector(onRedeemSimoleons1M)]];
-        [card addSubview:[self btn:@"+500 LP (150)"
-                             frame:CGRectMake(24 + triW, 288, triW, 32)
-                                bg:[UIColor colorWithRed:0.60f green:0.36f blue:0.04f alpha:1.0f]
-                            action:@selector(onRedeemLP500)]];
-        [card addSubview:[self btn:@"Vault (250)"
-                             frame:CGRectMake(32 + triW * 2.0f, 288, triW, 32)
-                                bg:[UIColor colorWithRed:0.14f green:0.34f blue:0.62f alpha:1.0f]
-                            action:@selector(onRedeemVault)]];
-    }
-
-    _rewardStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 324, w - 32, 28)];
-    _rewardStatusLabel.backgroundColor = [UIColor clearColor];
-    _rewardStatusLabel.textColor = [UIColor colorWithRed:0.68f green:0.86f blue:0.98f alpha:1.0f];
-    _rewardStatusLabel.font = [UIFont systemFontOfSize:11.0f];
-    _rewardStatusLabel.numberOfLines = 2;
-    _rewardStatusLabel.textAlignment = NSTextAlignmentCenter;
-    _rewardStatusLabel.text = showPacks ? @"Drag pill anywhere to save spot · tap packs above!"
-                                        : @"Drag pill anywhere to save spot";
-    [card addSubview:_rewardStatusLabel];
-
-    [card addSubview:[self btn:@"Log In / Switch Account"
-                         frame:CGRectMake(16, 356, halfW, 36)
-                            bg:[UIColor colorWithRed:0.01f green:0.52f blue:0.78f alpha:1.0f]
-                        action:@selector(onSwitchAccount)]];
-    [card addSubview:[self btn:@"Sync Now"
-                         frame:CGRectMake(24 + halfW, 356, halfW, 36)
-                            bg:[UIColor colorWithRed:0.08f green:0.50f blue:0.24f alpha:1.0f]
-                        action:@selector(onSyncNow)]];
-
-    // Server-synced World Weather status strip (controlled from Admin Dashboard)
-    _weatherStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 400, w - 32, 32)];
-    _weatherStatusLabel.backgroundColor = [UIColor colorWithRed:0.08f green:0.15f blue:0.25f alpha:1.0f];
-    _weatherStatusLabel.layer.cornerRadius = 8.0f;
-    _weatherStatusLabel.layer.borderWidth = 1.0f;
-    _weatherStatusLabel.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.28f].CGColor;
-    _weatherStatusLabel.clipsToBounds = YES;
-    _weatherStatusLabel.textColor = [UIColor colorWithRed:0.73f green:0.90f blue:0.99f alpha:1.0f];
-    _weatherStatusLabel.font = [UIFont boldSystemFontOfSize:11.5f];
-    _weatherStatusLabel.textAlignment = NSTextAlignmentCenter;
-    _weatherStatusLabel.adjustsFontSizeToFitWidth = YES;
-    _weatherStatusLabel.text = SFPServerWeatherDisplayText();
-    [card addSubview:_weatherStatusLabel];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(onWorldWeatherChanged)
-                                                 name:@"SFPWorldWeatherChanged"
-                                               object:nil];
-
-    [card addSubview:[self btn:@"Reset Pill Pos"
-                         frame:CGRectMake(16, 440, halfW, 36)
-                            bg:[UIColor colorWithRed:0.17f green:0.24f blue:0.34f alpha:1.0f]
-                        action:@selector(onResetPillPos)]];
-    [card addSubview:[self btn:@"Hide Pill"
-                         frame:CGRectMake(24 + halfW, 440, halfW, 36)
-                            bg:[UIColor colorWithRed:0.17f green:0.24f blue:0.34f alpha:1.0f]
-                        action:@selector(onHidePill)]];
-
-    [card addSubview:[self btn:@"Fix Stuck Update"
-                         frame:CGRectMake(16, 482, halfW, 36)
-                            bg:[UIColor colorWithRed:0.65f green:0.35f blue:0.06f alpha:1.0f]
-                        action:@selector(onFixStuckUpdate)]];
-
-    _fpsButton = [[self btn:@"60 FPS: OFF"
-                      frame:CGRectMake(24 + halfW, 482, halfW, 36)
-                         bg:[UIColor colorWithRed:0.22f green:0.28f blue:0.38f alpha:1.0f]
-                     action:@selector(onToggle60FPS)] retain];
-    [card addSubview:_fpsButton];
-
-    _graphButton = [[self btn:@"Perf Graph: OFF"
-                        frame:CGRectMake(16, 524, halfW, 36)
-                           bg:[UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f]
-                       action:@selector(onTogglePerfGraph)] retain];
-    [card addSubview:_graphButton];
-
-    _vramButton = [[self btn:@"VRAM: AUTO"
-                       frame:CGRectMake(24 + halfW, 524, halfW, 36)
-                          bg:[UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f]
-                      action:@selector(onCycleVRAMSaver)] retain];
-    [card addSubview:_vramButton];
-
-    _turboButton = [[self btn:@"Turbo: AUTO"
-                        frame:CGRectMake(16, 566, halfW, 36)
-                           bg:[UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f]
-                       action:@selector(onToggleTurbo)] retain];
-    [card addSubview:_turboButton];
-
-    _scaleButton = [[self btn:@"Scale: AUTO"
-                        frame:CGRectMake(24 + halfW, 566, halfW, 36)
-                           bg:[UIColor colorWithRed:0.19f green:0.24f blue:0.34f alpha:1.0f]
-                       action:@selector(onCycleRenderScale)] retain];
-    [card addSubview:_scaleButton];
-
-    [card addSubview:[self btn:@"Dev Lab (I/O & Engine Mods)"
-                         frame:CGRectMake(16, 610, w - 32, 36)
-                            bg:[UIColor colorWithRed:0.36f green:0.18f blue:0.62f alpha:1.0f]
-                        action:@selector(onOpenDevLab)]];
-
-    [card addSubview:[self btn:@"Log Out"
-                         frame:CGRectMake(16, 654, halfW, 36)
-                            bg:[UIColor colorWithRed:0.58f green:0.11f blue:0.11f alpha:1.0f]
-                        action:@selector(onLogout)]];
-    [card addSubview:[self btn:@"Close"
-                         frame:CGRectMake(24 + halfW, 654, halfW, 36)
-                            bg:[UIColor colorWithRed:0.25f green:0.32f blue:0.41f alpha:1.0f]
-                        action:@selector(onClose)]];
-
-    _verFootLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 698, w - 32, 20)];
-    _verFootLabel.backgroundColor = [UIColor clearColor];
-    _verFootLabel.textColor = [UIColor colorWithRed:0.46f green:0.54f blue:0.65f alpha:1.0f];
-    _verFootLabel.font = [UIFont systemFontOfSize:10.5f];
-    _verFootLabel.textAlignment = NSTextAlignmentCenter;
-    [card addSubview:_verFootLabel];
-    [self updateFPSButton];
-
-    CGRect cf = card.frame;
-    cf.size.height = 732.0f;
-    if (!showPacks) {
-        // Close the gap the gift packs (y 182-320) leave
-        for (UIView *v in card.subviews) {
-            CGRect vf = v.frame;
-            if (vf.origin.y < 320.0f) continue;
-            vf.origin.y -= 142.0f;
-            v.frame = vf;
-        }
-        cf.size.height -= 142.0f;
-    }
-    card.frame = cf;
-    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, cf.size.height + 30.0f);
+    _table = [[UITableView alloc] initWithFrame:CGRectMake(0.0f, 44.0f, b.size.width, b.size.height - 44.0f)
+                                          style:UITableViewStylePlain];
+    _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _table.rowHeight = 38.0f;
+    _table.dataSource = self;
+    _table.delegate = self;
+    [self.view addSubview:_table];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reload)
+                                                 name:@"SFPWorldWeatherChanged" object:nil];
+    [self reload];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -2457,136 +1583,139 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     [[SFPPrivateManager shared] setValue:[NSNumber numberWithBool:NO] forKey:@"_panelVisible"];
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (_scrollView && _cardView) {
-        CGFloat bw = self.view.bounds.size.width;
-        _scrollView.frame = self.view.bounds;
-        CGRect f = _cardView.frame;
-        f.origin.x = MAX(12.0f, (bw - f.size.width) * 0.5f);
-        _cardView.frame = f;
-        _scrollView.contentSize = CGSizeMake(bw, f.origin.y + f.size.height + 24.0f);
-    }
+- (SFPPanelRow)rowAt:(NSIndexPath *)ip {
+    return (SFPPanelRow)[[[_sections objectAtIndex:(NSUInteger)ip.section] objectAtIndex:(NSUInteger)ip.row] intValue];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return (NSInteger)[_sections count]; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[[_sections objectAtIndex:(NSUInteger)section] count];
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return _note ?: @"Account";
+    return section == 1 ? @"Speed" : (section == 2 ? @"Tools" : @"Status");
 }
 
-- (void)redeemPack:(NSString *)key {
-    if (![[SFPPrivateManager shared] isLoggedIn]) {
-        _rewardStatusLabel.text = @"Sign in first to redeem Playtime Points!";
-        return;
-    }
-    if (_redeeming) {
-        return;
-    }
-    _redeeming = YES;
-    _rewardStatusLabel.text = @"Redeeming Playtime reward...";
-    [[SFPPrivateManager shared] redeemRewardKey:key completion:^(BOOL ok, NSString *msg) {
-        _redeeming = NO;
-        [self updateInfoText];
-        _rewardStatusLabel.text = msg ?: (ok ? @"Gift queued! Reopen game to collect." : @"Redemption failed.");
-    }];
+static NSString *SFPModeText(int mode, BOOL effective) {
+    return mode == 1 ? @"On" : (mode == 0 ? @"Off" : (effective ? @"Auto (on)" : @"Auto (off)"));
 }
-- (void)onRedeemSimoleons { [self redeemPack:@"simoleons_250k"]; }
-- (void)onRedeemLP { [self redeemPack:@"lp_100"]; }
-- (void)onRedeemSP { [self redeemPack:@"sp_100"]; }
-- (void)onRedeemMega { [self redeemPack:@"mega_pack"]; }
-- (void)onRedeemSimoleons1M { [self redeemPack:@"simoleons_1m"]; }
-- (void)onRedeemLP500 { [self redeemPack:@"lp_500"]; }
-- (void)onRedeemVault { [self redeemPack:@"builder_vault"]; }
 
-- (void)onSwitchAccount {
-    [self dismissViewControllerAnimated:YES completion:^{
-        [[SFPPrivateManager shared] presentLoginFrom:SFPTopViewController() completion:nil];
-    }];
-}
-- (void)onSyncNow {
-    [[SFPPrivateManager shared] refreshProfileWithCompletion:^(BOOL ok) {
-        [self updateInfoText];
-        if (ok) {
-            [[SFPPrivateManager shared] sendHeartbeat];
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"r"];
+    if (!c) {
+        c = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"r"] autorelease];
+        c.textLabel.font = [UIFont systemFontOfSize:15.0f];
+        c.detailTextLabel.font = [UIFont systemFontOfSize:13.0f];
+        c.detailTextLabel.adjustsFontSizeToFitWidth = YES;
+    }
+    SFPPrivateManager *m = [SFPPrivateManager shared];
+    NSString *t = @"", *d = nil;
+    BOOL tap = YES;
+    switch ([self rowAt:ip]) {
+        case SFPRowAccount:
+            tap = NO;
+            t = [m isLoggedIn] ? ([m displayName] ?: @"Player") : @"Not signed in";
+            d = [m isLoggedIn] ? [NSString stringWithFormat:@"@%@", [m username] ?: @"-"] : nil;
+            break;
+        case SFPRowPoints: {
+            long mins = (long)[m playtimeSeconds] / 60;
+            tap = NO;
+            t = @"Playtime Points";
+            d = [NSString stringWithFormat:@"%ld PT (%ldh %ldm played)", (long)[m playtimePoints], mins / 60, mins % 60];
+            break;
         }
-    }];
+        case SFPRowSignIn:    t = [m isLoggedIn] ? @"Switch Account" : @"Log In"; break;
+        case SFPRowSync:      t = @"Sync Now"; break;
+        case SFPRowLogOut:    t = @"Log Out"; break;
+        case SFPRowFPS:       t = @"60 FPS"; d = SFPIs60FPSEnabled() ? @"On" : @"Off"; break;
+        case SFPRowTurbo:     t = @"Turbo"; d = SFPModeText(SFPTurboMode(), SFPComputeEffectiveTurboMode()); break;
+        case SFPRowVRAM:      t = @"Smaller textures"; d = SFPModeText(SFPVramSaverMode(), SFPComputeEffectiveDiscardMips()); break;
+        case SFPRowScale: {
+            int sc = SFPRenderScaleMode();
+            t = @"3D resolution";
+            d = sc == 2 ? @"1.0x" : (sc == 1 ? @"1.5x" : (sc == 0 ? @"Native" : @"Auto"));
+            break;
+        }
+        case SFPRowFixUpdate: t = @"Fix Stuck Update"; break;
+        case SFPRowResetPill: t = @"Reset Button Position"; break;
+        case SFPRowHidePill:  t = @"Hide Button Until Restart"; break;
+        case SFPRowServer:    tap = NO; t = @"Server"; d = [m serverURL]; break;
+        case SFPRowWeather:   tap = NO; t = @"Weather"; d = [SFPServerWeatherDisplayText() stringByReplacingOccurrencesOfString:@"World Weather: " withString:@""]; break;
+        case SFPRowDLC:       tap = NO; t = @"Game update"; d = SFPHasDownloadedDataPushDLC() ? @"Ready" : @"Pending"; break;
+        case SFPRowCatalog:   tap = NO; t = @"Fast buy list"; d = sSFPBuyHookCount > 0 ? @"On" : @"Not available"; break;
+        case SFPRowVersion:
+            tap = NO;
+            t = @"Version";
+            d = [NSString stringWithFormat:@"%s, iOS %@", SFP_TWEAK_VERSION, [[UIDevice currentDevice] systemVersion]];
+            break;
+    }
+    c.textLabel.text = t;
+    c.detailTextLabel.text = d;
+    c.textLabel.textColor = tap ? [UIColor blueColor] : [UIColor blackColor];
+    c.selectionStyle = tap ? UITableViewCellSelectionStyleGray : UITableViewCellSelectionStyleNone;
+    return c;
 }
-- (void)onLogout {
-    [[SFPPrivateManager shared] logout];
-    [self updateInfoText];
-}
-- (void)onResetPillPos {
-    [[SFPPrivateManager shared] resetHUDPillPosition];
-    _rewardStatusLabel.text = @"HUD pill position reset to top-right.";
-}
-- (void)onHidePill {
-    [[SFPPrivateManager shared] hideHUDPill];
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-- (void)onFixStuckUpdate {
-    int cleared = SFPClearStaleDLCStateFiles();
-    BOOL ready = SFPHasDownloadedDataPushDLC();
-    _rewardStatusLabel.text = [NSString stringWithFormat:@"Cleared %d dlc_state file(s) · DLC %@",
-                               cleared, (ready ? @"Ready" : @"Pending")];
-    NSString *msg = [NSString stringWithFormat:
-                     @"DataPush DLC status: %@\nCleared %d stale dlc_state.sb file(s).\n\n%@",
-                     (ready ? @"Ready (manifest_400 on disk)" : @"Pending download"),
-                     cleared,
-                     (ready
-                      ? @"Force-close and relaunch The Sims FreePlay to load straight into town."
-                      : @"Force-close and relaunch The Sims FreePlay so it can download DataPush manifest_400 cleanly.")];
-    SFPShowAlert(@"Update Lock Reset", msg);
-}
-- (void)onToggle60FPS {
-    BOOL next = !SFPIs60FPSEnabled();
-    SFPSet60FPSEnabled(next);
-    [self updateFPSButton];
-    _rewardStatusLabel.text = next ? @"60 FPS unlocked!" : @"30 FPS battery mode active.";
-}
-- (void)onTogglePerfGraph {
-    BOOL next = !SFPIsPerfGraphEnabled();
-    SFPSetPerfGraphEnabled(next);
-    [self updateFPSButton];
-    _rewardStatusLabel.text = next
-        ? @"Live FPS + frame-time graph shown in top-left."
-        : @"Performance graph overlay hidden.";
-}
-- (void)onCycleVRAMSaver {
-    int cur = SFPVramSaverMode();
-    int next = (cur == -1) ? 1 : ((cur == 1) ? 0 : -1);
-    SFPSetVramSaverMode(next);
-    [self updateFPSButton];
-    _rewardStatusLabel.text = (next == 1) ? @"VRAM Saver forced ON (half-res mips on load)." :
-                              ((next == 0) ? @"VRAM Saver OFF (full-res textures)." : @"VRAM Saver AUTO (hardware-adaptive).");
-}
-- (void)onToggleTurbo {
-    int cur = SFPTurboMode();
-    int next = (cur == -1) ? 1 : ((cur == 1) ? 0 : -1);
-    SFPSetTurboMode(next);
-    [self updateFPSButton];
-    _rewardStatusLabel.text = (next == 1)
-        ? @"Turbo Mode ON (no fog, 2-bone skin, mesh merge; RGB565 on relaunch)."
-        : ((next == 0)
-           ? @"Turbo Mode OFF (standard visuals on relaunch)."
-           : @"Turbo Mode AUTO (enabled on single-core / <=512MB devices).");
-}
-- (void)onCycleRenderScale {
-    int cur = SFPRenderScaleMode();
-    int next = (cur == -1) ? 2 : ((cur == 2) ? 1 : ((cur == 1) ? 0 : -1));
-    SFPSetRenderScaleMode(next);
-    [self updateFPSButton];
-    _rewardStatusLabel.text = (next == 2)
-        ? @"GL Scale 1.0x saved (relaunch applies fastest non-Retina 3D)."
-        : ((next == 1)
-           ? @"GL Scale 1.5x saved (relaunch applies sharp speed balance)."
-           : ((next == 0)
-              ? @"GL Scale Native Retina saved (relaunch applies)."
-              : @"GL Scale AUTO saved (relaunch picks optimal device scale)."));
-}
-- (void)onOpenDevLab {
-    UIViewController *lab = (UIViewController *)[NSClassFromString(@"SFPDevLabViewController") alloc];
-    lab = [lab init];
-    if (lab) {
-        lab.modalPresentationStyle = UIModalPresentationFormSheet;
-        [self presentViewController:lab animated:YES completion:nil];
-        [lab release];
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:NO];
+    SFPPrivateManager *m = [SFPPrivateManager shared];
+    int cur;
+    switch ([self rowAt:ip]) {
+        case SFPRowSignIn:
+            [self dismissViewControllerAnimated:YES completion:^{
+                [m presentLoginFrom:SFPTopViewController() completion:nil];
+            }];
+            break;
+        case SFPRowSync:
+            [self note:@"Syncing..."];
+            [m refreshProfileWithCompletion:^(BOOL ok) {
+                if (ok) [m sendHeartbeat];
+                [self note:ok ? @"Synced" : @"Sync failed"];
+            }];
+            break;
+        case SFPRowLogOut:
+            [m logout];
+            [self note:nil];
+            break;
+        case SFPRowFPS:
+            SFPSet60FPSEnabled(!SFPIs60FPSEnabled());
+            [self note:nil];
+            break;
+        case SFPRowTurbo:       // auto -> on -> off
+            cur = SFPTurboMode();
+            SFPSetTurboMode(cur == -1 ? 1 : (cur == 1 ? 0 : -1));
+            [self note:@"Turbo: restart the game to apply fully"];
+            break;
+        case SFPRowVRAM:
+            cur = SFPVramSaverMode();
+            SFPSetVramSaverMode(cur == -1 ? 1 : (cur == 1 ? 0 : -1));
+            [self note:@"Textures change as they load"];
+            break;
+        case SFPRowScale:       // auto -> 1.0x -> 1.5x -> native
+            cur = SFPRenderScaleMode();
+            SFPSetRenderScaleMode(cur == -1 ? 2 : (cur == 2 ? 1 : (cur == 1 ? 0 : -1)));
+            [self note:@"3D resolution: restart the game to apply"];
+            break;
+        case SFPRowFixUpdate: {
+            int cleared = SFPClearStaleDLCStateFiles();
+            [self note:nil];
+            SFPShowAlert(@"Fix Stuck Update",
+                         [NSString stringWithFormat:@"Cleared %d stuck file(s). Close the game fully and open it again%@.",
+                          cleared, SFPHasDownloadedDataPushDLC() ? @"" : @" to download the update"]);
+            break;
+        }
+        case SFPRowResetPill:
+            [m resetHUDPillPosition];
+            [self note:@"Button moved back to the top right"];
+            break;
+        case SFPRowHidePill:
+            [m hideHUDPill];
+            [self dismissViewControllerAnimated:YES completion:nil];
+            break;
+        default:
+            break;
     }
 }
+
 - (void)onClose {
     [self dismissViewControllerAnimated:YES completion:^{
         [[SFPPrivateManager shared] ensureHUDPill];
@@ -2594,397 +1723,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 }
 @end
 
-@interface SFPDevLabViewController : UIViewController <UIAlertViewDelegate> {
-@private
-    UISegmentedControl *_seg;
-    UIScrollView *_bodyScroll;
-    UILabel *_diagLabel;
-    NSString *_editingVarName;
-    NSMutableArray *_renderedVarNames;
-    NSMutableArray *_renderedActionNames;
-}
-@end
-
-@implementation SFPDevLabViewController
-- (void)releaseViews {
-    [_seg release]; _seg = nil;
-    [_bodyScroll release]; _bodyScroll = nil;
-    [_diagLabel release]; _diagLabel = nil;
-    [_editingVarName release]; _editingVarName = nil;
-    [_renderedVarNames release]; _renderedVarNames = nil;
-    [_renderedActionNames release]; _renderedActionNames = nil;
-}
-- (void)viewDidUnload {
-    [self releaseViews];
-    [super viewDidUnload];
-}
-- (void)dealloc {
-    [self releaseViews];
-    [super dealloc];
-}
-- (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
-- (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)orientation {
-    return UIInterfaceOrientationIsLandscape(orientation);
-}
-
-- (UIButton *)labBtn:(NSString *)title frame:(CGRect)f bg:(UIColor *)bg target:(id)tgt action:(SEL)sel tag:(NSInteger)tag {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = f;
-    b.tag = tag;
-    b.backgroundColor = bg;
-    b.layer.cornerRadius = 7.0f;
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
-    b.titleLabel.adjustsFontSizeToFitWidth = YES;
-    [b addTarget:tgt action:sel forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    _renderedVarNames = [[NSMutableArray alloc] init];
-    _renderedActionNames = [[NSMutableArray alloc] init];
-    self.view.backgroundColor = [UIColor colorWithRed:0.05f green:0.09f blue:0.16f alpha:1.0f];
-
-    UILabel *hdr = [[[UILabel alloc] initWithFrame:CGRectMake(16, 12, 340, 26)] autorelease];
-    hdr.backgroundColor = [UIColor clearColor];
-    hdr.textColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:1.0f];
-    hdr.font = [UIFont boldSystemFontOfSize:17.0f];
-    hdr.text = @"SFP Dev Lab — I/O & Engine Mods";
-    [self.view addSubview:hdr];
-
-    UIButton *closeBtn = [self labBtn:@"Done"
-                                frame:CGRectMake(self.view.bounds.size.width - 84, 10, 70, 30)
-                                   bg:[UIColor colorWithRed:0.25f green:0.32f blue:0.41f alpha:1.0f]
-                               target:self
-                               action:@selector(onClose)
-                                  tag:0];
-    closeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    [self.view addSubview:closeBtn];
-
-    _diagLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, self.view.bounds.size.width - 32, 20)];
-    _diagLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    _diagLabel.backgroundColor = [UIColor clearColor];
-    _diagLabel.textColor = [UIColor colorWithRed:0.65f green:0.80f blue:0.94f alpha:1.0f];
-    _diagLabel.font = [UIFont fontWithName:@"Menlo" size:10.5f] ?: [UIFont systemFontOfSize:10.5f];
-    _diagLabel.adjustsFontSizeToFitWidth = YES;
-    [self.view addSubview:_diagLabel];
-
-    _seg = [[UISegmentedControl alloc] initWithItems:[NSArray arrayWithObjects:@"Quick Mods", @"Vars & Actions", @"Live I/O", nil]];
-    _seg.frame = CGRectMake(16, 66, self.view.bounds.size.width - 32, 30);
-    _seg.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    _seg.selectedSegmentIndex = 0;
-    [_seg addTarget:self action:@selector(reloadTab) forControlEvents:UIControlEventValueChanged];
-    [self.view addSubview:_seg];
-
-    _bodyScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 104, self.view.bounds.size.width, self.view.bounds.size.height - 108)];
-    _bodyScroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:_bodyScroll];
-
-    [self reloadTab];
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (_bodyScroll) {
-        [self reloadTab];
-    }
-}
-
-- (void)refreshDiagHeader {
-    NSDictionary *d = SFPBuildWeatherDiagDict();
-    NSArray *vars = SFPCopyEngineVarsArray();
-    NSArray *acts = SFPCopyEngineActionsArray();
-    NSArray *io = SFPCopyIORingArray(64);
-    _diagLabel.text = [NSString stringWithFormat:@"Hooks:%@ GetW:%@ WS:%@ Sym:%@ | %.0f FPS %uMB | Vars:%lu Acts:%lu IO:%lu",
-                       SFPJsonBool(d, @"hooks_ok") ? @"OK" : @"NO",
-                       SFPJsonBool(d, @"get_weather_hooked") ? @"OK" : @"NO",
-                       SFPJsonBool(d, @"ws_active") ? @"ON" : @"NIL",
-                       SFPJsonStr(d, @"cur_sym", @"0x0"),
-                       (double)SFPCurrentFPS(),
-                       (unsigned int)SFPResidentMemoryMB(),
-                       (unsigned long)[vars count],
-                       (unsigned long)[acts count],
-                       (unsigned long)[io count]];
-}
-
-- (void)clearBody {
-    NSArray *subs = [[_bodyScroll.subviews copy] autorelease];
-    for (UIView *v in subs) {
-        [v removeFromSuperview];
-    }
-}
-
-- (void)reloadTab {
-    [self refreshDiagHeader];
-    [self clearBody];
-    CGFloat w = MAX(320.0f, _bodyScroll.bounds.size.width);
-    CGFloat pad = 16.0f;
-    CGFloat colW = (w - pad * 3.0f) * 0.5f;
-    CGFloat y = 8.0f;
-    NSInteger idx = _seg ? _seg.selectedSegmentIndex : 0;
-
-    if (idx == 0) {
-        UILabel *l1 = [[[UILabel alloc] initWithFrame:CGRectMake(pad, y, w - pad * 2, 18)] autorelease];
-        l1.backgroundColor = [UIColor clearColor];
-        l1.textColor = [UIColor colorWithRed:0.58f green:0.64f blue:0.72f alpha:1.0f];
-        l1.font = [UIFont boldSystemFontOfSize:11.0f];
-        l1.text = @"ENGINE & GAMEPLAY PRESETS (LIVE ON DEVICE)";
-        [_bodyScroll addSubview:l1];
-        y += 22.0f;
-
-        struct { NSString *title; NSString *varName; double val; NSInteger tag; } presets[] = {
-            { @"Wireframe ON",   @"Core/Renderer/Force Wireframe", 1.0, 100 },
-            { @"Wireframe OFF",  @"Core/Renderer/Force Wireframe", 0.0, 101 },
-            { @"Normals Debug",  @"Core/Renderer/Show Normals", 1.0, 102 },
-            { @"Depth Buffer",   @"Core/Renderer/Show Depth", 1.0, 103 },
-            { @"Disable Fog",    @"Core/Renderer/Disable Fog", 1.0, 104 },
-            { @"Restore Fog",    @"Core/Renderer/Disable Fog", 0.0, 105 },
-            { @"Unlock All CAS", @"Game/CAS/Ownership override", 1.0, 106 },
-            { @"Auto Lucky Spin",@"Game/UI/Lucky Spin/Auto Spin", 1.0, 107 }
-        };
-        for (int i = 0; i < 8; i++) {
-            CGFloat bx = (i % 2 == 0) ? pad : (pad * 2.0f + colW);
-            UIColor *bg = [UIColor colorWithRed:0.12f green:0.24f blue:0.42f alpha:1.0f];
-            [_bodyScroll addSubview:[self labBtn:presets[i].title frame:CGRectMake(bx, y, colW, 36) bg:bg target:self action:@selector(onModPreset:) tag:presets[i].tag]];
-            if (i % 2 == 1) y += 44.0f;
-        }
-        y += 6.0f;
-        [_bodyScroll addSubview:[self labBtn:@"Test Xmas Snow" frame:CGRectMake(pad, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.06f green:0.45f blue:0.66f alpha:1.0f]
-                                      target:self action:@selector(onForceWeather:) tag:1]];
-        [_bodyScroll addSubview:[self labBtn:@"Test Stormy" frame:CGRectMake(pad * 2 + colW, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.28f green:0.24f blue:0.58f alpha:1.0f]
-                                      target:self action:@selector(onForceWeather:) tag:2]];
-        y += 44.0f;
-        [_bodyScroll addSubview:[self labBtn:@"Test Sunny" frame:CGRectMake(pad, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.68f green:0.44f blue:0.05f alpha:1.0f]
-                                      target:self action:@selector(onForceWeather:) tag:3]];
-        [_bodyScroll addSubview:[self labBtn:@"Sync Server Weather" frame:CGRectMake(pad * 2 + colW, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.08f green:0.48f blue:0.24f alpha:1.0f]
-                                      target:self action:@selector(onForceWeather:) tag:4]];
-        y += 46.0f;
-        [_bodyScroll addSubview:[self labBtn:@"Push Snapshot to Admin" frame:CGRectMake(pad, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.01f green:0.52f blue:0.78f alpha:1.0f]
-                                      target:self action:@selector(onPushSnapshot) tag:0]];
-        [_bodyScroll addSubview:[self labBtn:@"Reset All Mods" frame:CGRectMake(pad * 2 + colW, y, colW, 36)
-                                          bg:[UIColor colorWithRed:0.58f green:0.12f blue:0.14f alpha:1.0f]
-                                      target:self action:@selector(onResetAll) tag:0]];
-        y += 48.0f;
-    } else if (idx == 1) {
-        [_renderedVarNames removeAllObjects];
-        [_renderedActionNames removeAllObjects];
-        NSArray *vars = SFPCopyEngineVarsArray();
-        UILabel *vl = [[[UILabel alloc] initWithFrame:CGRectMake(pad, y, w - pad * 2, 18)] autorelease];
-        vl.backgroundColor = [UIColor clearColor];
-        vl.textColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:1.0f];
-        vl.font = [UIFont boldSystemFontOfSize:11.5f];
-        vl.text = [NSString stringWithFormat:@"CAPTURED ENGINE VARIABLES (%lu) — TAP TO EDIT", (unsigned long)[vars count]];
-        [_bodyScroll addSubview:vl];
-        y += 22.0f;
-        if ([vars count] == 0) {
-            UILabel *el = [[[UILabel alloc] initWithFrame:CGRectMake(pad, y, w - pad * 2, 24)] autorelease];
-            el.backgroundColor = [UIColor clearColor];
-            el.textColor = [UIColor lightGrayColor];
-            el.font = [UIFont systemFontOfSize:12.0f];
-            el.text = @"Waiting for game engine initialization...";
-            [_bodyScroll addSubview:el];
-            y += 28.0f;
-        }
-        for (NSUInteger i = 0; i < [vars count]; i++) {
-            NSDictionary *v = [vars objectAtIndex:i];
-            NSString *nm = SFPJsonStr(v, @"name", @"");
-            NSString *tp = SFPJsonStr(v, @"type", @"bool");
-            NSString *valStr = @"";
-            if ([tp isEqualToString:@"bool"]) {
-                valStr = SFPJsonBool(v, @"value") ? @"ON" : @"OFF";
-            } else if ([tp isEqualToString:@"int"]) {
-                valStr = [NSString stringWithFormat:@"%ld", (long)SFPJsonInt(v, @"value", 0)];
-            } else {
-                valStr = [NSString stringWithFormat:@"%.2f", [[v objectForKey:@"value"] floatValue]];
-            }
-            [_renderedVarNames addObject:nm];
-            UIColor *bg = SFPJsonBool(v, @"overridden")
-                ? [UIColor colorWithRed:0.08f green:0.36f blue:0.52f alpha:1.0f]
-                : [UIColor colorWithRed:0.12f green:0.17f blue:0.27f alpha:1.0f];
-            NSString *cap = [NSString stringWithFormat:@"%@  [%@ = %@]", nm, tp, valStr];
-            [_bodyScroll addSubview:[self labBtn:cap frame:CGRectMake(pad, y, w - pad * 2, 32) bg:bg target:self action:@selector(onTapVar:) tag:(NSInteger)i]];
-            y += 36.0f;
-        }
-
-        NSArray *acts = SFPCopyEngineActionsArray();
-        y += 8.0f;
-        UILabel *al = [[[UILabel alloc] initWithFrame:CGRectMake(pad, y, w - pad * 2, 18)] autorelease];
-        al.backgroundColor = [UIColor clearColor];
-        al.textColor = [UIColor colorWithRed:0.22f green:0.84f blue:0.55f alpha:1.0f];
-        al.font = [UIFont boldSystemFontOfSize:11.5f];
-        al.text = [NSString stringWithFormat:@"CAPTURED ENGINE ACTIONS (%lu) — TAP TO RUN", (unsigned long)[acts count]];
-        [_bodyScroll addSubview:al];
-        y += 22.0f;
-        for (NSUInteger j = 0; j < [acts count]; j++) {
-            NSString *an = [acts objectAtIndex:j];
-            [_renderedActionNames addObject:an];
-            [_bodyScroll addSubview:[self labBtn:[NSString stringWithFormat:@"RUN: %@", an]
-                                           frame:CGRectMake(pad, y, w - pad * 2, 30)
-                                              bg:[UIColor colorWithRed:0.10f green:0.28f blue:0.20f alpha:1.0f]
-                                          target:self
-                                          action:@selector(onTapAction:)
-                                             tag:(NSInteger)j]];
-            y += 34.0f;
-        }
-    } else {
-        CGFloat third = (w - pad * 4.0f) / 3.0f;
-        [_bodyScroll addSubview:[self labBtn:@"Refresh" frame:CGRectMake(pad, y, third, 32)
-                                          bg:[UIColor colorWithRed:0.01f green:0.52f blue:0.78f alpha:1.0f]
-                                      target:self action:@selector(reloadTab) tag:0]];
-        [_bodyScroll addSubview:[self labBtn:@"Clear Ring" frame:CGRectMake(pad * 2 + third, y, third, 32)
-                                          bg:[UIColor colorWithRed:0.58f green:0.15f blue:0.15f alpha:1.0f]
-                                      target:self action:@selector(onClearIO) tag:0]];
-        [_bodyScroll addSubview:[self labBtn:@"Sync to Admin" frame:CGRectMake(pad * 3 + third * 2, y, third, 32)
-                                          bg:[UIColor colorWithRed:0.08f green:0.48f blue:0.24f alpha:1.0f]
-                                      target:self action:@selector(onPushSnapshot) tag:0]];
-        y += 40.0f;
-
-        NSArray *io = SFPCopyIORingArray(50);
-        NSMutableString *txt = [NSMutableString string];
-        if ([io count] == 0) {
-            [txt appendString:@"No network I/O captured yet.\nPlay or sync to watch incoming & outgoing traffic live."];
-        } else {
-            for (NSUInteger k = 0; k < [io count]; k++) {
-                NSDictionary *r = [io objectAtIndex:k];
-                [txt appendFormat:@"[%@] %@ %ld (%ldB) %@\n  %@\n\n",
-                 SFPJsonStr(r, @"dir", @"?"),
-                 SFPJsonStr(r, @"method", @""),
-                 (long)SFPJsonInt(r, @"status", 0),
-                 (long)SFPJsonInt(r, @"bytes", 0),
-                 SFPJsonStr(r, @"url", @""),
-                 SFPJsonStr(r, @"preview", @"")];
-            }
-        }
-        UITextView *tv = [[[UITextView alloc] initWithFrame:CGRectMake(pad, y, w - pad * 2, MAX(220.0f, _bodyScroll.bounds.size.height - y - 12.0f))] autorelease];
-        tv.backgroundColor = [UIColor colorWithRed:0.03f green:0.05f blue:0.10f alpha:1.0f];
-        tv.textColor = [UIColor colorWithRed:0.78f green:0.88f blue:0.98f alpha:1.0f];
-        tv.font = [UIFont fontWithName:@"Menlo" size:10.5f] ?: [UIFont systemFontOfSize:10.5f];
-        tv.editable = NO;
-        tv.layer.cornerRadius = 8.0f;
-        tv.text = txt;
-        [_bodyScroll addSubview:tv];
-        y = tv.frame.origin.y + tv.frame.size.height + 12.0f;
-    }
-
-    _bodyScroll.contentSize = CGSizeMake(w, y + 16.0f);
-}
-
-- (void)onModPreset:(UIButton *)sender {
-    NSInteger t = sender.tag;
-    if (t == 100)      SFPEnqueueSetVar(@"Core/Renderer/Force Wireframe", 1.0);
-    else if (t == 101) SFPEnqueueSetVar(@"Core/Renderer/Force Wireframe", 0.0);
-    else if (t == 102) SFPEnqueueSetVar(@"Core/Renderer/Show Normals", 1.0);
-    else if (t == 103) SFPEnqueueSetVar(@"Core/Renderer/Show Depth", 1.0);
-    else if (t == 104) SFPEnqueueSetVar(@"Core/Renderer/Disable Fog", 1.0);
-    else if (t == 105) SFPEnqueueSetVar(@"Core/Renderer/Disable Fog", 0.0);
-    else if (t == 106) SFPEnqueueSetVar(@"Game/CAS/Ownership override", 1.0);
-    else if (t == 107) SFPEnqueueSetVar(@"Game/UI/Lucky Spin/Auto Spin", 1.0);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self reloadTab];
-    });
-}
-
-- (void)onForceWeather:(UIButton *)sender {
-    NSInteger t = sender.tag;
-    if (t == 1)      SFPApplyServerWorldWeather(YES, @"snow_xmas", @"daynight", 9001);
-    else if (t == 2) SFPApplyServerWorldWeather(YES, @"stormy", @"daynight", 9002);
-    else if (t == 3) SFPApplyServerWorldWeather(YES, @"sunny", @"day", 9003);
-    else             [[SFPPrivateManager shared] fetchWorldWeather];
-    SFPRequestWeatherReapply();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self refreshDiagHeader];
-    });
-}
-
-- (void)onPushSnapshot {
-    [[SFPPrivateManager shared] pushDevTelemetrySnapshot];
-    _diagLabel.text = @"Snapshot pushed to Admin Dev Lab!";
-}
-
-- (void)onResetAll {
-    SFPEnqueueResetAllVars();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self reloadTab];
-    });
-}
-
-- (void)onClearIO {
-    SFPClearIORing();
-    [self reloadTab];
-}
-
-- (void)onTapVar:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || (NSUInteger)idx >= [_renderedVarNames count]) return;
-    NSString *nm = [_renderedVarNames objectAtIndex:(NSUInteger)idx];
-    NSArray *vars = SFPCopyEngineVarsArray();
-    NSDictionary *found = nil;
-    for (NSDictionary *v in vars) {
-        if ([SFPJsonStr(v, @"name", @"") isEqualToString:nm]) { found = v; break; }
-    }
-    if (!found) return;
-    NSString *tp = SFPJsonStr(found, @"type", @"bool");
-    if ([tp isEqualToString:@"bool"]) {
-        SFPEnqueueSetVar(nm, SFPJsonBool(found, @"value") ? 0.0 : 1.0);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self reloadTab];
-        });
-        return;
-    }
-    [_editingVarName release];
-    _editingVarName = [nm copy];
-    UIAlertView *av = [[UIAlertView alloc] initWithTitle:nm
-                                                 message:[NSString stringWithFormat:@"Type: %@ (range %.2f..%.2f)\nLeave blank to reset default",
-                                                          tp,
-                                                          [[found objectForKey:@"min"] floatValue],
-                                                          [[found objectForKey:@"max"] floatValue]]
-                                                delegate:self
-                                       cancelButtonTitle:@"Cancel"
-                                       otherButtonTitles:@"Apply", nil];
-    if ([av respondsToSelector:@selector(setAlertViewStyle:)]) {
-        av.alertViewStyle = UIAlertViewStylePlainTextInput;
-        [av textFieldAtIndex:0].text = [NSString stringWithFormat:@"%@", [found objectForKey:@"value"]];
-    }
-    [av show];
-    [av release];
-}
-
-- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
-    if (buttonIndex == 1 && _editingVarName.length > 0 && [alertView respondsToSelector:@selector(textFieldAtIndex:)]) {
-        NSString *raw = [[alertView textFieldAtIndex:0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (raw.length == 0) {
-            SFPEnqueueResetVar(_editingVarName);
-        } else {
-            SFPEnqueueSetVar(_editingVarName, [raw doubleValue]);
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self reloadTab];
-        });
-    }
-    [_editingVarName release];
-    _editingVarName = nil;
-}
-
-- (void)onTapAction:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || (NSUInteger)idx >= [_renderedActionNames count]) return;
-    NSString *nm = [_renderedActionNames objectAtIndex:(NSUInteger)idx];
-    SFPEnqueueTriggerAction(nm);
-    _diagLabel.text = [NSString stringWithFormat:@"Triggered action: %@", nm];
-}
-
-- (void)onClose {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-@end
 
 // ============================================================================
 // SFPPrivateManager Implementation
@@ -3040,16 +1778,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     [_heartbeatTimer invalidate];
     [_heartbeatTimer release];
     _heartbeatTimer = nil;
-    [_weatherTimer invalidate];
-    [_weatherTimer release];
-    _weatherTimer = nil;
-    [_perfRefreshTimer invalidate];
-    [_perfRefreshTimer release];
-    _perfRefreshTimer = nil;
-    [_perfFallbackLink invalidate];
-    [_perfFallbackLink release];
-    _perfFallbackLink = nil;
-    sSFPPerfFallbackLink = nil;
     [_serverURL release];
     [_authToken release];
     [_gcPlayerID release];
@@ -3062,12 +1790,8 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     [_shownAnnouncementIds release];
     [_netQueue release];
     [_lastReceiptFileURL release];
-    [_perfGraphView release];
     [_hudOverlay release];
     [_hudPill release];
-    [_hudPillGradient release];
-    [_hudStatusDot release];
-    [_hudStatusText release];
     [_storedGCAuthHandler release];
     [super dealloc];
 }
@@ -3162,11 +1886,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     @synchronized (self) {
         NSString *res = _displayName.length ? _displayName : (_username ?: @"Player");
         return [[res retain] autorelease];
-    }
-}
-- (BOOL)isDevUser {
-    @synchronized (self) {
-        return [_userRole isEqualToString:@"dev"] || [_userRole isEqualToString:@"admin"];
     }
 }
 - (NSInteger)playtimePoints {
@@ -3281,26 +2000,9 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
         [req setValue:[NSString stringWithFormat:@"Bearer %@", tok] forHTTPHeaderField:@"Authorization"];
     }
     NSString *reqTokCopy = [tok copy];
-    NSString *pathCopy = [path copy];
-    NSString *methodCopy = [method copy];
-    NSString *reqPreviewStr = nil;
-    NSData *reqJsonData = nil;
     if (body) {
-        reqJsonData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-        [req setHTTPBody:reqJsonData];
+        [req setHTTPBody:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil]];
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        if (reqJsonData && ![path hasPrefix:@"/private/dev/telemetry"]) {
-            reqPreviewStr = [[[NSString alloc] initWithData:reqJsonData encoding:NSUTF8StringEncoding] autorelease];
-        }
-    }
-    if (![path hasPrefix:@"/private/dev/telemetry"]) {
-        SFPRecordIOEvent("OUT",
-                         [method UTF8String] ?: "GET",
-                         [path UTF8String] ?: "/",
-                         0,
-                         (int)[reqJsonData length],
-                         reqPreviewStr ? (const uint8_t *)[reqPreviewStr UTF8String] : NULL,
-                         reqPreviewStr ? (size_t)[reqPreviewStr lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : 0);
     }
 
     SFPJSONCallback cbCopy = [[completion copy] autorelease];
@@ -3317,15 +2019,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
             if (status == 401 && canClearAuth) {
                 isUnauthorized = YES;
             }
-        }
-        if (![pathCopy hasPrefix:@"/private/dev/telemetry"]) {
-            SFPRecordIOEvent("IN",
-                             [methodCopy UTF8String] ?: "GET",
-                             [pathCopy UTF8String] ?: "/",
-                             (int)status,
-                             (int)[data length],
-                             (const uint8_t *)[data bytes],
-                             (size_t)[data length]);
         }
         if (!err && data.length > 0) {
             id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
@@ -3345,8 +2038,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
                 cbCopy(parsed, parseErr);
             }
             [reqTokCopy release];
-            [pathCopy release];
-            [methodCopy release];
         });
     }];
 }
@@ -3416,94 +2107,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     return [NSString stringWithFormat:@"%@-%@", m, ([self username].length > 0 ? [self username] : @"anon")];
 }
 
-- (void)executeDevCommands:(NSArray *)cmds {
-    if (![cmds isKindOfClass:[NSArray class]] || [cmds count] == 0) return;
-    BOOL needSnapshot = NO;
-    for (NSDictionary *cmd in cmds) {
-        if (![cmd isKindOfClass:[NSDictionary class]]) continue;
-        NSString *ctype = SFPJsonStr(cmd, @"type", @"");
-        NSDictionary *p = [cmd objectForKey:@"payload"];
-        if (![p isKindOfClass:[NSDictionary class]]) p = nil;
-        if ([ctype isEqualToString:@"set_var"]) {
-            NSString *nm = SFPJsonStr(p, @"name", @"");
-            id valObj = [p objectForKey:@"value"];
-            if (nm.length > 0 && valObj != nil) {
-                SFPEnqueueSetVar(nm, [valObj doubleValue]);
-                needSnapshot = YES;
-            }
-        } else if ([ctype isEqualToString:@"reset_var"]) {
-            NSString *nm = SFPJsonStr(p, @"name", @"");
-            if (nm.length > 0) {
-                SFPEnqueueResetVar(nm);
-                needSnapshot = YES;
-            }
-        } else if ([ctype isEqualToString:@"reset_all_vars"]) {
-            SFPEnqueueResetAllVars();
-            needSnapshot = YES;
-        } else if ([ctype isEqualToString:@"trigger_action"]) {
-            NSString *nm = SFPJsonStr(p, @"name", @"");
-            if (nm.length > 0) {
-                SFPEnqueueTriggerAction(nm);
-                needSnapshot = YES;
-            }
-        } else if ([ctype isEqualToString:@"refresh_snapshot"]) {
-            needSnapshot = YES;
-        } else if ([ctype isEqualToString:@"clear_io"]) {
-            SFPClearIORing();
-            needSnapshot = YES;
-        } else if ([ctype isEqualToString:@"set_weather"]) {
-            BOOL en = ([p objectForKey:@"enabled"] != nil) ? SFPJsonBool(p, @"enabled") : YES;
-            NSString *w = SFPJsonStr(p, @"weather", @"snow_xmas");
-            NSString *t = SFPJsonStr(p, @"time_of_day", @"daynight");
-            NSInteger rv = SFPJsonInt(p, @"revision", 999);
-            SFPApplyServerWorldWeather(en, w, t, rv);
-            SFPRequestWeatherReapply();
-            needSnapshot = YES;
-        }
-    }
-    if (needSnapshot) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self pushDevTelemetrySnapshot];
-        });
-    }
-}
-
-- (void)pushDevTelemetrySnapshot {
-    NSString *tok = [self authToken] ?: @"";
-    NSString *devId = [self devDeviceIdentifier];
-    NSString *uname = [self username] ?: @"";
-    NSString *model = [NSString stringWithUTF8String:(sDeviceModel[0] ? sDeviceModel : "iPad")];
-    NSString *osVer = [[UIDevice currentDevice] systemVersion] ?: @"";
-    NSArray *vars = SFPCopyEngineVarsArray();
-    NSArray *acts = SFPCopyEngineActionsArray();
-    NSArray *io = SFPCopyIORingArray(40);
-    NSDictionary *diag = SFPBuildWeatherDiagDict();
-    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
-                          tok, @"token",
-                          devId, @"device_id",
-                          [NSNumber numberWithInteger:[self accountID]], @"account_id",
-                          uname, @"username",
-                          @"iOS", @"platform",
-                          model, @"model",
-                          osVer, @"os_version",
-                          [NSString stringWithUTF8String:SFP_TWEAK_VERSION], @"tweak_version",
-                          [NSNumber numberWithFloat:SFPCurrentFPS()], @"fps",
-                          [NSNumber numberWithUnsignedInt:SFPResidentMemoryMB()], @"ram_mb",
-                          diag, @"weather_diag",
-                          vars, @"engine_vars",
-                          acts, @"engine_actions",
-                          io, @"recent_io",
-                          nil];
-    [self requestPath:@"/private/dev/telemetry" method:@"POST" body:body completion:^(NSDictionary *json, NSError *err) {
-        if (!err && json) {
-            NSArray *cmds = [json objectForKey:@"dev_commands"];
-            if ([cmds isKindOfClass:[NSArray class]] && [cmds count] > 0) {
-                [self executeDevCommands:cmds];
-            }
-        }
-    }];
-}
-
 - (void)handleWorldWeatherFromJSON:(NSDictionary *)json {
     if (![json isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *ww = [json objectForKey:@"world_weather"];
@@ -3513,18 +2116,9 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     NSString *tod = SFPJsonStr(ww, @"time_of_day", @"");
     NSInteger rev = SFPJsonInt(ww, @"revision", 0);
     SFPApplyServerWorldWeather(enabled, weather, tod, rev);
-    NSArray *cmds = [json objectForKey:@"dev_commands"];
-    if ([cmds isKindOfClass:[NSArray class]] && [cmds count] > 0) {
-        [self executeDevCommands:cmds];
-    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:@"SFPWorldWeatherChanged" object:nil];
     });
-}
-
-- (void)pollWorldWeatherTimer {
-    if ([[UIApplication sharedApplication] applicationState] != UIApplicationStateActive) return;
-    [self fetchWorldWeather];
 }
 
 - (void)fetchWorldWeather {
@@ -3620,50 +2214,6 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
             [self updateHUDPill];
             [self handleAnnouncementFromJSON:json];
             [self handleWorldWeatherFromJSON:json];
-            NSArray *cmds = [json objectForKey:@"dev_commands"];
-            if ([cmds isKindOfClass:[NSArray class]] && [cmds count] > 0) {
-                [self executeDevCommands:cmds];
-            }
-        }
-        [tokCopy release];
-    }];
-}
-
-- (void)redeemRewardKey:(NSString *)key completion:(void (^)(BOOL ok, NSString *msg))completion {
-    void (^cbCopy)(BOOL, NSString *) = [[completion copy] autorelease];
-    NSString *tok = [self authToken];
-    if (tok.length == 0 || ![self isLoggedIn]) {
-        if (cbCopy) cbCopy(NO, @"Please sign in first.");
-        return;
-    }
-    NSString *tokCopy = [tok copy];
-    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
-                          tokCopy, @"token",
-                          key ?: @"", @"reward_key",
-                          nil];
-    [self requestPath:@"/private/redeem-reward" method:@"POST" body:body completion:^(NSDictionary *json, NSError *err) {
-        if (!err && SFPJsonBool(json, @"ok")) {
-            if ([[self authToken] isEqualToString:tokCopy]) {
-                @synchronized (self) {
-                    _playtimePoints = SFPJsonInt(json, @"balance", _playtimePoints);
-                    [self persistPrefs];
-                }
-                [self updateHUDPill];
-            }
-            NSString *title = SFPJsonStr(json, @"title", @"Reward");
-            NSString *msg = [NSString stringWithFormat:@"%@ queued! Reopen game to collect.", title];
-            if (cbCopy) cbCopy(YES, msg);
-        } else {
-            NSString *errCode = SFPJsonStr(json, @"error", @"");
-            NSString *msg = nil;
-            if ([errCode isEqualToString:@"insufficient_points"]) {
-                NSInteger reqPts = SFPJsonInt(json, @"required", 0);
-                NSInteger bal = SFPJsonInt(json, @"balance", 0);
-                msg = [NSString stringWithFormat:@"Need %ld PT (you have %ld PT).", (long)reqPts, (long)bal];
-            } else {
-                msg = SFPJsonStr(json, @"message", nil) ?: (err ? [err localizedDescription] : @"Could not redeem reward.");
-            }
-            if (cbCopy) cbCopy(NO, msg);
         }
         [tokCopy release];
     }];
@@ -3677,12 +2227,6 @@ static volatile BOOL sSFPCrashUploadDone = NO;
         sSFPCrashUploadInFlight = NO;
         if (!hadFailure) {
             sSFPCrashUploadDone = YES;
-        }
-        if (uploadedCount > 0) {
-            [self setHUDStatus:[NSString stringWithFormat:@"Sent %ld crash log%s",
-                                (long)uploadedCount, uploadedCount == 1 ? "" : "s"]
-                      duration:3.0
-                       isError:NO];
         }
         return;
     }
@@ -3878,13 +2422,6 @@ static volatile BOOL sSFPCrashUploadDone = NO;
                                                           userInfo:nil
                                                            repeats:YES] retain];
     }
-    if (!_weatherTimer) {
-        _weatherTimer = [[NSTimer scheduledTimerWithTimeInterval:30.0
-                                                          target:self
-                                                        selector:@selector(pollWorldWeatherTimer)
-                                                        userInfo:nil
-                                                         repeats:YES] retain];
-    }
     SFPRequestWeatherReapply();
     [self fetchWorldWeather];
     if ([self isLoggedIn]) {
@@ -3910,44 +2447,17 @@ static volatile BOOL sSFPCrashUploadDone = NO;
             [self uploadPendingCrashReports];
         });
     }
-    if (_hudOverlay && SFPIsPerfGraphEnabled()) {
-        [self syncPerfGraphState];
-    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SFPTuneThumbnailCacheBudgetsIfReady();
         [self ensureHUDPill];
     });
-    static BOOL sSFPDidInitialTelemetry = NO;
-    if (!sSFPDidInitialTelemetry) {
-        sSFPDidInitialTelemetry = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self pushDevTelemetrySnapshot];
-        });
-    }
 }
 
 - (void)onAppDidEnterBackground {
     SFPRecordBreadcrumbC("life", "didEnterBackground");
-    sSFPPerfGraphActive = NO;
-    OSMemoryBarrier();
     [_heartbeatTimer invalidate];
     [_heartbeatTimer release];
     _heartbeatTimer = nil;
-    [_weatherTimer invalidate];
-    [_weatherTimer release];
-    _weatherTimer = nil;
-    if (_perfRefreshTimer) {
-        [_perfRefreshTimer invalidate];
-        [_perfRefreshTimer release];
-        _perfRefreshTimer = nil;
-    }
-    if (_perfFallbackLink) {
-        [_perfFallbackLink invalidate];
-        [_perfFallbackLink release];
-        _perfFallbackLink = nil;
-        sSFPPerfFallbackLink = nil;
-    }
-    SFPResetPerfSamples();
     sSFPFramePaceLastPresent = 0.0;
 }
 
@@ -3977,20 +2487,23 @@ static volatile BOOL sSFPCrashUploadDone = NO;
     });
 }
 
-- (CGPoint)basePillCenterInSize:(CGSize)os {
-    CGFloat pillW = 132.0f;
-    CGFloat pillH = 30.0f;
-    CGFloat cx = MAX(pillW * 0.5f + 8.0f, os.width - pillW * 0.5f - 10.0f);
-    CGFloat cy = ((os.height <= 400.0f) ? 10.0f : 22.0f) + pillH * 0.5f;
-    if (_hasSavedPillPos && os.width > 0.0f && os.height > 0.0f) {
+#define SFP_PILL_W 92.0f
+#define SFP_PILL_H 26.0f
+
+- (CGPoint)pillCenterInSize:(CGSize)os {
+    CGFloat cx = os.width - SFP_PILL_W * 0.5f - 10.0f;
+    CGFloat cy = ((os.height <= 400.0f) ? 10.0f : 22.0f) + SFP_PILL_H * 0.5f;
+    if (_hasSavedPillPos) {
         cx = (CGFloat)(os.width * _pillNormX);
         cy = (CGFloat)(os.height * _pillNormY);
     }
-    return CGPointMake(cx, cy);
+    cx = MAX(SFP_PILL_W * 0.5f + 4.0f, MIN(os.width - SFP_PILL_W * 0.5f - 4.0f, cx));
+    cy = MAX(SFP_PILL_H * 0.5f + 4.0f, MIN(os.height - SFP_PILL_H * 0.5f - 4.0f, cy));
+    return CGPointMake(floorf(cx), floorf(cy));
 }
 
 - (void)syncHUDOverlayLayout {
-    if ((_pillHidden && !SFPIsPerfGraphEnabled()) || !_hudOverlay) return;
+    if (!_hudOverlay) return;
     UIWindow *win = [_hudOverlay window];
     if (!win || win.windowLevel != UIWindowLevelNormal) {
         win = SFPMainAppWindow();
@@ -4007,7 +2520,7 @@ static volatile BOOL sSFPCrashUploadDone = NO;
         _hudOverlay.frame = win.bounds;
         _hudOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     } else {
-        // iOS 6 / iOS 7: UIWindow stays permanently in portrait (e.g. 320x480 on iPhone 3GS).
+        // iOS 5-7: UIWindow stays permanently in portrait (e.g. 320x480 on iPhone 3GS).
         // Rotate our transparent pass-through overlay into the active landscape orientation.
         _hudOverlay.autoresizingMask = UIViewAutoresizingNone;
         CGFloat angle = (CGFloat)M_PI_2; // Default matches Info.plist UIInterfaceOrientationLandscapeRight
@@ -4028,461 +2541,112 @@ static volatile BOOL sSFPCrashUploadDone = NO;
         _hudOverlay.center = CGPointMake(ws.width * 0.5f, ws.height * 0.5f);
         _hudOverlay.transform = CGAffineTransformMakeRotation(angle);
     }
-
-    if (_hudPill && _hudOverlay && !_isDraggingPill) {
-        CGSize os = _hudOverlay.bounds.size;
-        CGFloat curW = _hudPill.bounds.size.width;
-        CGFloat curH = _hudPill.bounds.size.height;
-        CGFloat halfW = curW * 0.5f + 4.0f;
-        CGFloat halfH = curH * 0.5f + 4.0f;
-        CGPoint baseC = [self basePillCenterInSize:os];
-        BOOL onLeftHalf = (os.width > 0.0f && baseC.x < os.width * 0.5f);
-        CGFloat shiftX = (curW - 132.0f) * 0.5f;
-        CGFloat cx = onLeftHalf ? (baseC.x + shiftX) : (baseC.x - shiftX);
-        CGFloat cy = baseC.y;
-        cx = MAX(halfW, MIN(os.width - halfW, cx));
-        cy = MAX(halfH, MIN(os.height - halfH, cy));
-        _hudPill.center = CGPointMake(cx, cy);
-    }
-
-    if (_perfGraphView && _hudOverlay) {
-        CGSize os = _hudOverlay.bounds.size;
-        CGFloat gw = 176.0f;
-        CGFloat gh = 64.0f;
-        CGFloat gx = 10.0f;
-        CGFloat gy = (os.height <= 400.0f) ? 34.0f : 44.0f;
-        if (_hudPill && !_pillHidden && !_hudPill.hidden) {
-            CGRect pillFrame = CGRectInset(_hudPill.frame, -4.0f, -4.0f);
-            CGRect graphFrame = CGRectMake(gx, gy, gw, gh);
-            if (CGRectIntersectsRect(pillFrame, graphFrame)) {
-                CGFloat belowY = CGRectGetMaxY(_hudPill.frame) + 6.0f;
-                if (belowY + gh + 6.0f <= os.height) {
-                    gy = belowY;
-                }
-            }
-        }
-        _perfGraphView.frame = CGRectMake(gx, gy, gw, gh);
+    if (_hudPill && !_isDraggingPill) {
+        _hudPill.center = [self pillCenterInSize:_hudOverlay.bounds.size];
     }
 }
 
-- (void)ensureHUDPill {
-    if (_pillHidden) {
-        [self syncPerfGraphState];
-        return;
-    }
+- (UIView *)hudOverlayInFront {
     UIWindow *win = SFPMainAppWindow();
-    if (!win) return;
-
+    if (!win) return nil;
     if (!_hudOverlay) {
         _hudOverlay = [[SFPHUDOverlayView alloc] initWithFrame:win.bounds];
         _hudOverlay.backgroundColor = [UIColor clearColor];
         _hudOverlay.opaque = NO;
-        _hudOverlay.userInteractionEnabled = YES;
-    }
-    if ([_hudOverlay superview] != win) {
-        [win addSubview:_hudOverlay];
     }
     [self syncHUDOverlayLayout];
+    UIViewController *topVC = SFPTopViewController();
+    if (![topVC isKindOfClass:[SFPControlPanelViewController class]] &&
+        ![topVC isKindOfClass:[SFPLoginViewController class]] &&
+        [[win subviews] lastObject] != _hudOverlay) {
+        [win bringSubviewToFront:_hudOverlay];
+    }
+    return _hudOverlay;
+}
 
+- (void)ensureHUDPill {
+    if (_pillHidden || ![self hudOverlayInFront]) return;
     if (!_hudPill) {
-        CGSize os = _hudOverlay.bounds.size;
-        CGFloat pillW = 132.0f;
-        CGFloat pillH = 30.0f;
-        CGPoint baseC = [self basePillCenterInSize:os];
-        CGFloat cx = MAX(pillW * 0.5f + 4.0f, MIN(os.width - pillW * 0.5f - 4.0f, baseC.x));
-        CGFloat cy = MAX(pillH * 0.5f + 4.0f, MIN(os.height - pillH * 0.5f - 4.0f, baseC.y));
-
+        // Flat and opaque: shadow, gradient and translucency over the game cost frames on old GPUs.
         _hudPill = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-        _hudPill.bounds = CGRectMake(0.0f, 0.0f, pillW, pillH);
-        _hudPill.center = CGPointMake(cx, cy);
-        _hudPill.backgroundColor = [UIColor colorWithRed:0.06f green:0.12f blue:0.22f alpha:0.90f];
-        _hudPill.layer.cornerRadius = 15.0f;
-        _hudPill.layer.borderWidth = 1.0f;
-        _hudPill.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.85f].CGColor;
-        _hudPill.layer.shadowColor = [UIColor blackColor].CGColor;
-        _hudPill.layer.shadowOffset = CGSizeMake(0.0f, 2.0f);
-        _hudPill.layer.shadowRadius = 4.0f;
-        _hudPill.layer.shadowOpacity = 0.45f;
-
-        _hudPillGradient = [[CAGradientLayer layer] retain];
-        _hudPillGradient.frame = _hudPill.bounds;
-        _hudPillGradient.cornerRadius = 15.0f;
-        _hudPillGradient.masksToBounds = YES;
-        _hudPillGradient.colors = [NSArray arrayWithObjects:
-            (id)[UIColor colorWithRed:0.05f green:0.10f blue:0.19f alpha:0.94f].CGColor,
-            (id)[UIColor colorWithRed:0.09f green:0.18f blue:0.31f alpha:0.94f].CGColor,
-            nil];
-        _hudPillGradient.startPoint = CGPointMake(0.0f, 0.0f);
-        _hudPillGradient.endPoint = CGPointMake(1.0f, 1.0f);
-        [_hudPill.layer insertSublayer:_hudPillGradient atIndex:0];
-
-        _hudStatusDot = [[UIView alloc] initWithFrame:CGRectMake(10.0f, 11.5f, 7.0f, 7.0f)];
-        _hudStatusDot.layer.cornerRadius = 3.5f;
-        _hudStatusDot.userInteractionEnabled = NO;
-        _hudStatusDot.backgroundColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:1.0f];
-        [_hudPill addSubview:_hudStatusDot];
-
-        _hudPill.contentEdgeInsets = UIEdgeInsetsMake(0.0f, 16.0f, 0.0f, 8.0f);
+        _hudPill.bounds = CGRectMake(0.0f, 0.0f, SFP_PILL_W, SFP_PILL_H);
+        _hudPill.opaque = YES;
+        _hudPill.backgroundColor = [UIColor colorWithRed:0.10f green:0.20f blue:0.34f alpha:1.0f];
         _hudPill.titleLabel.font = [UIFont boldSystemFontOfSize:11.0f];
         _hudPill.titleLabel.adjustsFontSizeToFitWidth = YES;
-        if ([_hudPill.titleLabel respondsToSelector:@selector(setMinimumScaleFactor:)]) {
-            _hudPill.titleLabel.minimumScaleFactor = 0.75f;
-        }
         [_hudPill setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         [_hudPill addTarget:self action:@selector(presentControlPanel) forControlEvents:UIControlEventTouchUpInside];
-        [_hudPill addTarget:self action:@selector(onPillTouchDown) forControlEvents:UIControlEventTouchDown];
-        [_hudPill addTarget:self action:@selector(onPillTouchReset) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillDragged:)];
         [_hudPill addGestureRecognizer:pan];
         [pan release];
+        _hudPill.center = [self pillCenterInSize:_hudOverlay.bounds.size];
     }
     if ([_hudPill superview] != _hudOverlay) {
         [_hudOverlay addSubview:_hudPill];
     }
-    _hudPill.hidden = NO;
-    UIViewController *topVC = SFPTopViewController();
-    BOOL modalOpen = (topVC && ([topVC isKindOfClass:[SFPControlPanelViewController class]] ||
-                                [topVC isKindOfClass:[SFPLoginViewController class]]));
-    if (!modalOpen) {
-        [win bringSubviewToFront:_hudOverlay];
-    }
-    [_hudOverlay bringSubviewToFront:_hudPill];
+    _hudPill.hidden = _pillCovered;
     [self updateHUDPill];
-    [self syncPerfGraphState];
 }
 
-- (void)onPerfFallbackDisplayTick:(CADisplayLink *)dl {
-    (void)dl;
-    if (!sSFPPerfGraphActive || sSFPPerfHasGLSwap || sSFPRunLoopHooked) {
-        if (_perfFallbackLink) {
-            [_perfFallbackLink invalidate];
-            [_perfFallbackLink release];
-            _perfFallbackLink = nil;
-            sSFPPerfFallbackLink = nil;
-        }
-        return;
-    }
-    SFPRecordPerfSampleFromSource(3);
-}
-
-- (void)onPerfRefreshTimer {
-    if (!_perfGraphView || _perfGraphView.hidden) return;
-    UIWindow *win = [_hudOverlay window];
-    if (win && [[win subviews] lastObject] != _hudOverlay) {
-        UIViewController *topVC = SFPTopViewController();
-        BOOL modalOpen = (topVC && ([topVC isKindOfClass:[SFPControlPanelViewController class]] ||
-                                    [topVC isKindOfClass:[SFPLoginViewController class]]));
-        if (!modalOpen) {
-            [win bringSubviewToFront:_hudOverlay];
-        }
-    }
-    [_perfGraphView refreshMetrics];
-}
-
-- (void)syncPerfGraphState {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self syncPerfGraphState];
-        });
-        return;
-    }
-    BOOL enabled = SFPIsPerfGraphEnabled();
-    sSFPPerfGraphActive = enabled;
-    OSMemoryBarrier();
-
-    if (!enabled) {
-        if (_perfRefreshTimer) {
-            [_perfRefreshTimer invalidate];
-            [_perfRefreshTimer release];
-            _perfRefreshTimer = nil;
-        }
-        if (_perfFallbackLink) {
-            [_perfFallbackLink invalidate];
-            [_perfFallbackLink release];
-            _perfFallbackLink = nil;
-            sSFPPerfFallbackLink = nil;
-        }
-        if (_perfGraphView) {
-            _perfGraphView.hidden = YES;
-        }
-        if (_pillHidden && _hudOverlay) {
-            [_hudOverlay removeFromSuperview];
-        }
-        return;
-    }
-
-    UIWindow *win = SFPMainAppWindow();
-    if (!win) return;
-
-    if (!_hudOverlay) {
-        _hudOverlay = [[SFPHUDOverlayView alloc] initWithFrame:win.bounds];
-        _hudOverlay.backgroundColor = [UIColor clearColor];
-        _hudOverlay.opaque = NO;
-        _hudOverlay.userInteractionEnabled = YES;
-    }
-    if ([_hudOverlay superview] != win) {
-        [win addSubview:_hudOverlay];
-    }
-    if (!_perfGraphView) {
-        _perfGraphView = [[SFPPerfGraphView alloc] initWithFrame:CGRectMake(10.0f, 44.0f, 196.0f, 64.0f)];
-    }
-    if ([_perfGraphView superview] != _hudOverlay) {
-        [_hudOverlay addSubview:_perfGraphView];
-    }
-    _perfGraphView.hidden = NO;
-    [self syncHUDOverlayLayout];
-    if (_hudPill && !_pillHidden) {
-        [_hudOverlay bringSubviewToFront:_hudPill];
-    }
-    UIViewController *topVC = SFPTopViewController();
-    BOOL modalOpen = (topVC && ([topVC isKindOfClass:[SFPControlPanelViewController class]] ||
-                                [topVC isKindOfClass:[SFPLoginViewController class]]));
-    if (!modalOpen) {
-        [win bringSubviewToFront:_hudOverlay];
-    }
-
-    if (!sSFPPerfHasGLSwap && !sSFPRunLoopHooked) {
-        if (!_perfFallbackLink) {
-            CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onPerfFallbackDisplayTick:)];
-            if (dl) {
-                _perfFallbackLink = [dl retain];
-                sSFPPerfFallbackLink = dl;
-                [dl setFrameInterval:(SFPIs60FPSEnabled() ? 1 : 2)];
-                [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-            }
-        } else {
-            [_perfFallbackLink setFrameInterval:(SFPIs60FPSEnabled() ? 1 : 2)];
-        }
-    } else if (_perfFallbackLink) {
-        [_perfFallbackLink invalidate];
-        [_perfFallbackLink release];
-        _perfFallbackLink = nil;
-        sSFPPerfFallbackLink = nil;
-    }
-
-    if (!_perfRefreshTimer) {
-        _perfRefreshTimer = [[NSTimer timerWithTimeInterval:0.25
-                                                     target:self
-                                                   selector:@selector(onPerfRefreshTimer)
-                                                   userInfo:nil
-                                                    repeats:YES] retain];
-        [[NSRunLoop mainRunLoop] addTimer:_perfRefreshTimer forMode:NSRunLoopCommonModes];
-    }
-    [_perfGraphView refreshMetrics];
-}
-
-- (void)onPillTouchDown {
-    if (!_hudPill) return;
-    _hudDimSeq += 1;
-    _hudPill.alpha = 1.0f;
-    [UIView animateWithDuration:0.10 animations:^{
-        _hudPill.transform = CGAffineTransformMakeScale(0.95f, 0.95f);
-    }];
-}
-
-- (void)onPillTouchReset {
-    if (!_hudPill) return;
-    [UIView animateWithDuration:0.15 animations:^{
-        _hudPill.transform = CGAffineTransformIdentity;
-    }];
+- (void)setPillCovered:(BOOL)covered {
+    _pillCovered = covered;
+    _hudPill.hidden = covered || _pillHidden;
 }
 
 - (void)savePillNormalizedPosition {
     if (!_hudPill || !_hudOverlay) return;
     CGSize os = _hudOverlay.bounds.size;
     if (os.width <= 0.0f || os.height <= 0.0f) return;
-    CGFloat curW = _hudPill.bounds.size.width;
-    CGFloat shiftX = (curW - 132.0f) * 0.5f;
-    BOOL onLeftHalf = (_hudPill.center.x < os.width * 0.5f);
-    CGFloat baseX = onLeftHalf ? (_hudPill.center.x - shiftX) : (_hudPill.center.x + shiftX);
-    double nx = (double)baseX / (double)os.width;
-    double ny = (double)_hudPill.center.y / (double)os.height;
-    if (nx < 0.0) nx = 0.0;
-    if (nx > 1.0) nx = 1.0;
-    if (ny < 0.0) ny = 0.0;
-    if (ny > 1.0) ny = 1.0;
     _hasSavedPillPos = YES;
-    _pillNormX = nx;
-    _pillNormY = ny;
+    _pillNormX = (double)_hudPill.center.x / (double)os.width;
+    _pillNormY = (double)_hudPill.center.y / (double)os.height;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setDouble:nx forKey:kSFPPrefPillNormX];
-    [ud setDouble:ny forKey:kSFPPrefPillNormY];
+    [ud setDouble:_pillNormX forKey:kSFPPrefPillNormX];
+    [ud setDouble:_pillNormY forKey:kSFPPrefPillNormY];
     [ud synchronize];
 }
 
 - (void)resetHUDPillPosition {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        _hasSavedPillPos = NO;
-        _pillNormX = 0.0;
-        _pillNormY = 0.0;
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        [ud removeObjectForKey:kSFPPrefPillNormX];
-        [ud removeObjectForKey:kSFPPrefPillNormY];
-        [ud synchronize];
-        if (_hudPill && _hudOverlay) {
-            CGSize os = _hudOverlay.bounds.size;
-            CGFloat pillW = _hudPill.bounds.size.width;
-            CGFloat pillH = _hudPill.bounds.size.height;
-            CGPoint baseC = [self basePillCenterInSize:os];
-            CGFloat shiftX = (pillW - 132.0f) * 0.5f;
-            CGFloat cx = MAX(pillW * 0.5f + 4.0f, MIN(os.width - pillW * 0.5f - 4.0f, baseC.x - shiftX));
-            CGFloat cy = MAX(pillH * 0.5f + 4.0f, MIN(os.height - pillH * 0.5f - 4.0f, baseC.y));
-            [UIView animateWithDuration:0.25 animations:^{
-                _hudPill.center = CGPointMake(cx, cy);
-                _hudPill.alpha = 1.0f;
-            }];
-            [self syncHUDOverlayLayout];
-        }
-    });
+    _hasSavedPillPos = NO;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kSFPPrefPillNormX];
+    [ud removeObjectForKey:kSFPPrefPillNormY];
+    [ud synchronize];
+    [self syncHUDOverlayLayout];
 }
 
 - (void)onPillDragged:(UIPanGestureRecognizer *)pan {
     UIView *superv = [_hudPill superview];
     if (!superv) return;
     UIGestureRecognizerState st = [pan state];
-    if (st == UIGestureRecognizerStateBegan) {
-        _isDraggingPill = YES;
-        _hudDimSeq += 1;
-        _hudPill.alpha = 1.0f;
-        [UIView animateWithDuration:0.10 animations:^{
-            _hudPill.transform = CGAffineTransformMakeScale(0.95f, 0.95f);
-        }];
-    }
-    CGPoint delta = [pan translationInView:superv];
-    CGPoint c = _hudPill.center;
-    CGFloat halfW = _hudPill.bounds.size.width * 0.5f + 4.0f;
-    CGFloat halfH = _hudPill.bounds.size.height * 0.5f + 4.0f;
-    c.x = MAX(halfW, MIN(superv.bounds.size.width - halfW, c.x + delta.x));
-    c.y = MAX(halfH, MIN(superv.bounds.size.height - halfH, c.y + delta.y));
+    if (st == UIGestureRecognizerStateBegan) _isDraggingPill = YES;
+    CGPoint delta = [pan translationInView:superv], c = _hudPill.center;
+    CGSize os = superv.bounds.size;
+    c.x = MAX(SFP_PILL_W * 0.5f + 4.0f, MIN(os.width - SFP_PILL_W * 0.5f - 4.0f, c.x + delta.x));
+    c.y = MAX(SFP_PILL_H * 0.5f + 4.0f, MIN(os.height - SFP_PILL_H * 0.5f - 4.0f, c.y + delta.y));
     _hudPill.center = c;
     [pan setTranslation:CGPointZero inView:superv];
     if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled) {
         _isDraggingPill = NO;
-        [UIView animateWithDuration:0.15 animations:^{
-            _hudPill.transform = CGAffineTransformIdentity;
-        }];
         [self savePillNormalizedPosition];
-        [self syncHUDOverlayLayout];
-        [self updateHUDPill];
     }
-}
-
-- (void)setHUDStatus:(NSString *)text duration:(NSTimeInterval)duration isError:(BOOL)isError {
-    NSString *textCopy = text ? [[NSString alloc] initWithString:text] : nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (_pillHidden) {
-            [textCopy release];
-            return;
-        }
-        [_hudStatusText release];
-        _hudStatusText = textCopy;
-        _hudStatusExpiry = CFAbsoluteTimeGetCurrent() + duration;
-        _hudStatusIsError = isError;
-        _hudStatusSeq += 1;
-        NSUInteger seq = _hudStatusSeq;
-
-        [self updateHUDPill];
-
-        long delayMs = (long)((duration + 0.15) * 1000.0);
-        if (delayMs < 10) delayMs = 10;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (_hudStatusSeq == seq) {
-                [_hudStatusText release];
-                _hudStatusText = nil;
-                _hudStatusExpiry = 0.0;
-                _hudStatusIsError = NO;
-                [self updateHUDPill];
-            }
-        });
-    });
 }
 
 - (void)updateHUDPill {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!_hudPill) return;
-        BOOL hasStatus = (_hudStatusText.length > 0 && CFAbsoluteTimeGetCurrent() < _hudStatusExpiry);
-        BOOL loggedIn = [self isLoggedIn];
-        NSString *txt = hasStatus
-            ? _hudStatusText
-            : (loggedIn
-                ? [NSString stringWithFormat:@"SFP · %ld PT", (long)_playtimePoints]
-                : @"SFP · Sign In");
-        [_hudPill setTitle:txt forState:UIControlStateNormal];
-
-        UIColor *dotCol = nil;
-        if (hasStatus && _hudStatusIsError) {
-            _hudPill.layer.borderColor = [UIColor colorWithRed:0.97f green:0.35f blue:0.35f alpha:0.95f].CGColor;
-            dotCol = [UIColor colorWithRed:0.94f green:0.27f blue:0.27f alpha:1.0f];
-        } else if (hasStatus) {
-            _hudPill.layer.borderColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.20f alpha:0.95f].CGColor;
-            dotCol = [UIColor colorWithRed:0.96f green:0.62f blue:0.04f alpha:1.0f];
-        } else if (loggedIn) {
-            _hudPill.layer.borderColor = [UIColor colorWithRed:0.22f green:0.74f blue:0.97f alpha:0.85f].CGColor;
-            dotCol = [UIColor colorWithRed:0.13f green:0.77f blue:0.37f alpha:1.0f];
-        } else {
-            _hudPill.layer.borderColor = [UIColor colorWithRed:0.94f green:0.27f blue:0.27f alpha:0.85f].CGColor;
-            dotCol = [UIColor colorWithRed:0.94f green:0.27f blue:0.27f alpha:1.0f];
-        }
-        if (_hudStatusDot && dotCol) {
-            _hudStatusDot.backgroundColor = dotCol;
-        }
-
-        CGFloat targetW = hasStatus ? 186.0f : 132.0f;
-        CGRect b = _hudPill.bounds;
-        if (fabs((double)(b.size.width - targetW)) > 0.5 && _hudOverlay && !_isDraggingPill) {
-            CGSize os = _hudOverlay.bounds.size;
-            CGPoint baseC = [self basePillCenterInSize:os];
-            BOOL onLeftHalf = (os.width > 0.0f && baseC.x < os.width * 0.5f);
-            CGFloat shiftX = (targetW - 132.0f) * 0.5f;
-            CGFloat newCenterX = onLeftHalf ? (baseC.x + shiftX) : (baseC.x - shiftX);
-            CGFloat halfW = targetW * 0.5f + 6.0f;
-            CGFloat halfH = b.size.height * 0.5f + 4.0f;
-            CGFloat newCenterY = baseC.y;
-            if (os.width > 0.0f) {
-                newCenterX = MAX(halfW, MIN(os.width - halfW, newCenterX));
-            }
-            if (os.height > 0.0f) {
-                newCenterY = MAX(halfH, MIN(os.height - halfH, newCenterY));
-            }
-            _hudPill.bounds = CGRectMake(0.0f, 0.0f, targetW, b.size.height);
-            _hudPill.center = CGPointMake(newCenterX, newCenterY);
-        }
-        if (_hudPillGradient) {
-            _hudPillGradient.frame = _hudPill.bounds;
-        }
-
-        _hudDimSeq += 1;
-        NSUInteger dimSeq = _hudDimSeq;
-        if (!hasStatus && loggedIn) {
-            _hudPill.alpha = 1.0f;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (_hudDimSeq == dimSeq && _hudPill && !_pillHidden) {
-                    BOOL stillHasStatus = (_hudStatusText.length > 0 && CFAbsoluteTimeGetCurrent() < _hudStatusExpiry);
-                    if (!stillHasStatus && [self isLoggedIn]) {
-                        [UIView animateWithDuration:0.35 animations:^{
-                            _hudPill.alpha = 0.72f;
-                        }];
-                    }
-                }
-            });
-        } else {
-            [UIView animateWithDuration:0.15 animations:^{
-                _hudPill.alpha = 1.0f;
-            }];
+        NSString *txt = [self isLoggedIn] ? [NSString stringWithFormat:@"SFP %ld PT", (long)_playtimePoints] : @"SFP Sign In";
+        if (![txt isEqualToString:[_hudPill titleForState:UIControlStateNormal]]) {
+            [_hudPill setTitle:txt forState:UIControlStateNormal];
         }
     });
 }
 
 - (void)hideHUDPill {
     _pillHidden = YES;
-    _hudPill.hidden = YES;
     [_hudPill removeFromSuperview];
-    [self syncHUDOverlayLayout];
-    if (!SFPIsPerfGraphEnabled()) {
-        [_hudOverlay removeFromSuperview];
-    }
 }
+
 
 - (void)presentLoginFrom:(UIViewController *)presenter completion:(SFPLoginDoneBlock)done {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -5217,322 +3381,7 @@ static void sfp_applicationWillResignActive(id self, SEL _cmd, UIApplication *ap
     }
 }
 
-// ============================================================================
-// CFNetwork Live DLC / Sync Progress Observer (read-only HUD feedback)
-// Resolved via dlsym at runtime so iOS 6.1.6 dyld never eagerly binds
-// CFNetwork / compiler-rt 64-bit helpers absent from legacy libSystem.
-// ============================================================================
-typedef CFTypeRef SFPHTTPMessageRef;
 typedef void (*SFPMSHookFunctionFn)(void *symbol, void *replace, void **result);
-typedef CFReadStreamRef (*SFPCFReadStreamCreateForHTTPRequestFn)(CFAllocatorRef alloc, SFPHTTPMessageRef request);
-typedef CFIndex (*SFPCFHTTPMessageGetResponseStatusCodeFn)(SFPHTTPMessageRef response);
-typedef CFURLRef (*SFPCFHTTPMessageCopyRequestURLFn)(SFPHTTPMessageRef request);
-typedef CFStringRef (*SFPCFHTTPMessageCopyRequestMethodFn)(SFPHTTPMessageRef request);
-typedef CFDataRef (*SFPCFHTTPMessageCopyBodyFn)(SFPHTTPMessageRef msg);
-typedef CFStringRef (*SFPCFURLCopyPathFn)(CFURLRef url);
-typedef CFStringRef (*SFPCFURLGetStringFn)(CFURLRef url);
-typedef CFStringRef (*SFPCFHTTPMessageCopyHeaderFieldValueFn)(SFPHTTPMessageRef response, CFStringRef headerField);
-
-typedef struct {
-    double ts;
-    char dir[4];
-    char method[8];
-    int status;
-    int bytes;
-    char url[192];
-    char preview[256];
-} SFPIORingEntry;
-
-static pthread_mutex_t sSFPIOMutex = PTHREAD_MUTEX_INITIALIZER;
-static SFPIORingEntry sSFPIORing[SFP_IO_RING_CAP];
-static int sSFPIOWriteIdx = 0;
-static int sSFPIOCount = 0;
-static const void *sSFPSeenRespPtrs[8];
-static int sSFPSeenRespIdx = 0;
-
-static void SFPRecordIOEvent(const char *dir, const char *method, const char *url,
-                             int status, int bytes, const uint8_t *body, size_t bodyLen) {
-    SFPIORingEntry e;
-    SFPZeroMem(&e, sizeof(e));
-    e.ts = (double)time(NULL);
-    SFPSafeStrCopy(e.dir, dir ? dir : "?", sizeof(e.dir));
-    SFPSafeStrCopy(e.method, method ? method : "?", sizeof(e.method));
-    e.status = status;
-    e.bytes = bytes;
-    if (url) {
-        SFPSafeStrCopy(e.url, url, sizeof(e.url));
-    }
-    if (body && bodyLen > 0) {
-        BOOL mostlyText = YES;
-        size_t checkLen = bodyLen < 64 ? bodyLen : 64;
-        for (size_t i = 0; i < checkLen; i++) {
-            uint8_t c = body[i];
-            if (c < 0x09 || (c > 0x0d && c < 0x20) || c >= 0x7f) {
-                mostlyText = NO;
-                break;
-            }
-        }
-        if (mostlyText) {
-            size_t out = 0;
-            for (size_t i = 0; i < bodyLen && out < sizeof(e.preview) - 1; i++) {
-                uint8_t c = body[i];
-                e.preview[out++] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
-            }
-            e.preview[out] = '\0';
-        } else {
-            static const char hex[] = "0123456789abcdef";
-            size_t maxB = bodyLen < 48 ? bodyLen : 48;
-            size_t out = 0;
-            e.preview[0] = 'h'; e.preview[1] = 'e'; e.preview[2] = 'x'; e.preview[3] = ':';
-            out = 4;
-            for (size_t i = 0; i < maxB && out + 2 < sizeof(e.preview); i++) {
-                e.preview[out++] = hex[(body[i] >> 4) & 0xf];
-                e.preview[out++] = hex[body[i] & 0xf];
-            }
-            e.preview[out] = '\0';
-        }
-    }
-    pthread_mutex_lock(&sSFPIOMutex);
-    SFPCopyMem(&sSFPIORing[sSFPIOWriteIdx], &e, sizeof(e));
-    sSFPIOWriteIdx = (sSFPIOWriteIdx + 1) % SFP_IO_RING_CAP;
-    if (sSFPIOCount < SFP_IO_RING_CAP) sSFPIOCount++;
-    pthread_mutex_unlock(&sSFPIOMutex);
-}
-
-static void SFPClearIORing(void) {
-    pthread_mutex_lock(&sSFPIOMutex);
-    sSFPIOCount = 0;
-    sSFPIOWriteIdx = 0;
-    pthread_mutex_unlock(&sSFPIOMutex);
-}
-
-static NSArray *SFPCopyIORingArray(NSUInteger limit) {
-    NSMutableArray *out = [NSMutableArray array];
-    pthread_mutex_lock(&sSFPIOMutex);
-    int n = sSFPIOCount;
-    if ((int)limit < n) n = (int)limit;
-    for (int i = 0; i < n; i++) {
-        int idx = (sSFPIOWriteIdx - 1 - i + SFP_IO_RING_CAP) % SFP_IO_RING_CAP;
-        SFPIORingEntry e;
-        SFPCopyMem(&e, &sSFPIORing[idx], sizeof(e));
-        NSDictionary *d = [NSDictionary dictionaryWithObjectsAndKeys:
-                           [NSNumber numberWithDouble:e.ts], @"ts",
-                           [NSString stringWithUTF8String:e.dir], @"dir",
-                           [NSString stringWithUTF8String:e.method], @"method",
-                           [NSNumber numberWithInt:e.status], @"status",
-                           [NSNumber numberWithInt:e.bytes], @"bytes",
-                           [NSString stringWithUTF8String:e.url], @"url",
-                           [NSString stringWithUTF8String:e.preview], @"preview",
-                           nil];
-        [out addObject:d];
-    }
-    pthread_mutex_unlock(&sSFPIOMutex);
-    return out;
-}
-
-static SFPCFReadStreamCreateForHTTPRequestFn sOrigCFReadStreamCreateForHTTPRequest = NULL;
-static SFPCFHTTPMessageGetResponseStatusCodeFn sOrigCFHTTPMessageGetResponseStatusCode = NULL;
-static pthread_mutex_t sSFPDLMutex = PTHREAD_MUTEX_INITIALIZER;
-static CFAbsoluteTime sLastDLCHitTime = 0.0;
-static CFAbsoluteTime sLastProgressUpdate = 0.0;
-static unsigned long sCurrentDLTotal = 0;
-static unsigned long sCurrentDLHighWater = 0;
-
-static void SFPPostHUDStatusC(const char *cstr, double duration, BOOL isError) {
-    if (!cstr || !cstr[0]) return;
-    SFPRecordBreadcrumbC("hud", cstr);
-    char *copy = strdup(cstr);
-    if (!copy) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSString *msg = [[NSString alloc] initWithUTF8String:copy];
-        free(copy);
-        if (msg) {
-            [[SFPPrivateManager shared] setHUDStatus:msg duration:duration isError:isError];
-            [msg release];
-        }
-    });
-}
-
-static CFReadStreamRef sfp_CFReadStreamCreateForHTTPRequest(CFAllocatorRef alloc, SFPHTTPMessageRef request) {
-    CFReadStreamRef stream = sOrigCFReadStreamCreateForHTTPRequest
-        ? sOrigCFReadStreamCreateForHTTPRequest(alloc, request)
-        : NULL;
-    static SFPCFHTTPMessageCopyRequestURLFn sCopyReqURL = NULL;
-    static SFPCFHTTPMessageCopyRequestMethodFn sCopyReqMethod = NULL;
-    static SFPCFHTTPMessageCopyBodyFn sCopyMsgBody = NULL;
-    static SFPCFURLCopyPathFn sCopyURLPath = NULL;
-    static SFPCFURLGetStringFn sGetURLStr = NULL;
-    if (!sCopyReqURL) sCopyReqURL = (SFPCFHTTPMessageCopyRequestURLFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyRequestURL");
-    if (!sCopyReqMethod) sCopyReqMethod = (SFPCFHTTPMessageCopyRequestMethodFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyRequestMethod");
-    if (!sCopyMsgBody) sCopyMsgBody = (SFPCFHTTPMessageCopyBodyFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyBody");
-    if (!sCopyURLPath) sCopyURLPath = (SFPCFURLCopyPathFn)dlsym(RTLD_DEFAULT, "CFURLCopyPath");
-    if (!sGetURLStr) sGetURLStr = (SFPCFURLGetStringFn)dlsym(RTLD_DEFAULT, "CFURLGetString");
-    if (request && sCopyReqURL && sCopyURLPath) {
-        CFURLRef url = sCopyReqURL(request);
-        if (url) {
-            char methodBuf[8];
-            SFPSafeStrCopy(methodBuf, "GET", sizeof(methodBuf));
-            if (sCopyReqMethod) {
-                CFStringRef mCF = sCopyReqMethod(request);
-                if (mCF) {
-                    CFStringGetCString(mCF, methodBuf, sizeof(methodBuf), kCFStringEncodingUTF8);
-                    CFRelease(mCF);
-                }
-            }
-            char fullUrlBuf[192];
-            fullUrlBuf[0] = '\0';
-            if (sGetURLStr) {
-                CFStringRef fullCF = sGetURLStr(url);
-                if (fullCF) {
-                    CFStringGetCString(fullCF, fullUrlBuf, sizeof(fullUrlBuf), kCFStringEncodingUTF8);
-                }
-            }
-            if (fullUrlBuf[0] && strstr(fullUrlBuf, "/private/dev/telemetry") == NULL &&
-                strstr(fullUrlBuf, "/private/") == NULL) {
-                CFDataRef reqBody = sCopyMsgBody ? sCopyMsgBody(request) : NULL;
-                const uint8_t *bPtr = reqBody ? CFDataGetBytePtr(reqBody) : NULL;
-                size_t bLen = reqBody ? (size_t)CFDataGetLength(reqBody) : 0;
-                SFPRecordIOEvent("OUT", methodBuf, fullUrlBuf, 0, (int)bLen, bPtr, bLen);
-                if (reqBody) CFRelease(reqBody);
-            }
-            CFStringRef pathCF = sCopyURLPath(url);
-            if (pathCF) {
-                char pathBuf[512];
-                if (CFStringGetCString(pathCF, pathBuf, sizeof(pathBuf), kCFStringEncodingUTF8)) {
-                    SFPRecordBreadcrumbC("http", pathBuf);
-                    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                    size_t plen = strlen(pathBuf);
-                    if (strstr(pathBuf, "/fm-0036/manifest") != NULL) {
-                        pthread_mutex_lock(&sSFPDLMutex);
-                        sLastDLCHitTime = now;
-                        sCurrentDLTotal = 0;
-                        sCurrentDLHighWater = 0;
-                        pthread_mutex_unlock(&sSFPDLMutex);
-                        SFPPostHUDStatusC("DLC Check...", 4.0, NO);
-                    } else if (strstr(pathBuf, "/fm-0036/") != NULL &&
-                               plen >= 4 &&
-                               pathBuf[plen - 4] == '.' &&
-                               pathBuf[plen - 3] == 'b' &&
-                               pathBuf[plen - 2] == 'i' &&
-                               pathBuf[plen - 1] == 'n') {
-                        pthread_mutex_lock(&sSFPDLMutex);
-                        sLastDLCHitTime = now;
-                        BOOL showFetch = ((now - sLastProgressUpdate) > 0.6 && sCurrentDLHighWater == 0);
-                        pthread_mutex_unlock(&sSFPDLMutex);
-                        if (showFetch) {
-                            SFPPostHUDStatusC("DLC Fetching...", 4.0, NO);
-                        }
-                    } else if (strstr(pathBuf, "/cloudsave/upload/") != NULL) {
-                        SFPPostHUDStatusC("Cloud Saving...", 4.0, NO);
-                    } else if (strstr(pathBuf, "/cloudsave/download/") != NULL &&
-                               strstr(pathBuf, "legacy_p") == NULL) {
-                        SFPPostHUDStatusC("Cloud Loading...", 3.0, NO);
-                    } else if (strstr(pathBuf, "/CC_Sync.php") != NULL) {
-                        pthread_mutex_lock(&sSFPDLMutex);
-                        BOOL recentDL = ((now - sLastDLCHitTime) <= 3.0);
-                        pthread_mutex_unlock(&sSFPDLMutex);
-                        if ((now - sSFPLaunchTime) < 20.0 && !recentDL) {
-                            SFPPostHUDStatusC("Syncing...", 3.0, NO);
-                        }
-                    }
-                }
-                CFRelease(pathCF);
-            }
-            CFRelease(url);
-        }
-    }
-    return stream;
-}
-
-static CFIndex sfp_CFHTTPMessageGetResponseStatusCode(SFPHTTPMessageRef response) {
-    CFIndex code = sOrigCFHTTPMessageGetResponseStatusCode
-        ? sOrigCFHTTPMessageGetResponseStatusCode(response)
-        : 0;
-    static SFPCFHTTPMessageCopyHeaderFieldValueFn sCopyHeader = NULL;
-    static SFPCFHTTPMessageCopyBodyFn sCopyRespBody = NULL;
-    if (!sCopyHeader) sCopyHeader = (SFPCFHTTPMessageCopyHeaderFieldValueFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyHeaderFieldValue");
-    if (!sCopyRespBody) sCopyRespBody = (SFPCFHTTPMessageCopyBodyFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyBody");
-    if (response && code > 0) {
-        BOOL alreadySeen = NO;
-        pthread_mutex_lock(&sSFPIOMutex);
-        for (int i = 0; i < 8; i++) {
-            if (sSFPSeenRespPtrs[i] == (const void *)response) {
-                alreadySeen = YES;
-                break;
-            }
-        }
-        if (!alreadySeen) {
-            sSFPSeenRespPtrs[sSFPSeenRespIdx] = (const void *)response;
-            sSFPSeenRespIdx = (sSFPSeenRespIdx + 1) % 8;
-        }
-        pthread_mutex_unlock(&sSFPIOMutex);
-        if (!alreadySeen) {
-            CFDataRef respBody = sCopyRespBody ? sCopyRespBody(response) : NULL;
-            const uint8_t *bPtr = respBody ? CFDataGetBytePtr(respBody) : NULL;
-            size_t bLen = respBody ? (size_t)CFDataGetLength(respBody) : 0;
-            SFPRecordIOEvent("IN", "HTTP", "cfnetwork-response", (int)code, (int)bLen, bPtr, bLen);
-            if (respBody) CFRelease(respBody);
-        }
-    }
-    if (response && sCopyHeader) {
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        pthread_mutex_lock(&sSFPDLMutex);
-        CFAbsoluteTime lastHit = sLastDLCHitTime;
-        pthread_mutex_unlock(&sSFPDLMutex);
-
-        if ((now - lastHit) < 15.0) {
-            CFStringRef cr = sCopyHeader(response, CFSTR("Content-Range"));
-            if (cr) {
-                char buf[128];
-                if (CFStringGetCString(cr, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                    unsigned long start = 0, end = 0, total = 0;
-                    if (sscanf(buf, "bytes %lu-%lu/%lu", &start, &end, &total) == 3 && total > 0) {
-                        unsigned long done = end + 1UL;
-                        if (done > total) done = total;
-
-                        BOOL shouldEmit = NO;
-                        unsigned long emitDone = 0;
-                        pthread_mutex_lock(&sSFPDLMutex);
-                        if (total != sCurrentDLTotal || (now - sLastProgressUpdate) > 10.0) {
-                            sCurrentDLTotal = total;
-                            sCurrentDLHighWater = 0;
-                        }
-                        if (done >= sCurrentDLHighWater) {
-                            sCurrentDLHighWater = done;
-                        }
-                        emitDone = sCurrentDLHighWater;
-                        int pct = (int)(((double)emitDone * 100.0) / (double)total);
-                        if (pct < 0) pct = 0;
-                        if (pct > 100) pct = 100;
-                        if (pct >= 100 || (now - sLastProgressUpdate) >= 0.25) {
-                            sLastProgressUpdate = now;
-                            shouldEmit = YES;
-                        }
-                        pthread_mutex_unlock(&sSFPDLMutex);
-
-                        if (shouldEmit) {
-                            double doneMB = (double)emitDone / 1048576.0;
-                            double totalMB = (double)total / 1048576.0;
-                            char msgBuf[96];
-                            if (totalMB >= 2.0) {
-                                snprintf(msgBuf, sizeof(msgBuf), "DL %d%% (%.0f/%.0fM) %ld", pct, doneMB, totalMB, (long)code);
-                            } else {
-                                snprintf(msgBuf, sizeof(msgBuf), "DL %d%% (%.1fM) %ld", pct, totalMB, (long)code);
-                            }
-                            SFPPostHUDStatusC(msgBuf, 3.0, NO);
-                        }
-                    }
-                }
-                CFRelease(cr);
-            } else if (code >= 400 && code != 404 && (now - lastHit) < 5.0) {
-                char msgBuf[64];
-                snprintf(msgBuf, sizeof(msgBuf), "DLC HTTP %ld", (long)code);
-                SFPPostHUDStatusC(msgBuf, 4.0, YES);
-            }
-        }
-    }
-    return code;
-}
 
 static SFPMSHookFunctionFn SFPResolveMSHookFunction(void) {
     static SFPMSHookFunctionFn sCachedHookFn = NULL;
@@ -5772,7 +3621,6 @@ typedef struct {
 
 static BOOL sSFPEngineHooksInstalled = NO;
 static uintptr_t sSFPEngineSlide = 0;
-static uint8_t *sSFPEngineGraphsPtr = NULL;
 static uint8_t *sSFPEngineDisableFogPtr = NULL;
 static int *sSFPEngineDiscardMipsPtr = NULL;
 static int *sSFPEngineMergePrimLimitPtr = NULL;
@@ -5785,7 +3633,6 @@ static int sSFPSkinMin = 1;
 static int sSFPSkinMax = 4;
 static float *sSFPEngineLODBiasPtr = NULL;
 static SFPWeatherSlot sSFPWeatherActions[7];
-static volatile int32_t sSFPPendingGraphVal = -1;
 static volatile int32_t sSFPPendingDiscardMipsVal = -1;
 static volatile int32_t sSFPPendingTurboVal = -1;
 static volatile BOOL sSFPServerWeatherActive = NO;
@@ -5846,257 +3693,6 @@ static uint32_t sfp_GetLotToD(void *ws) {
     return sOrigGetLotToD ? sOrigGetLotToD(ws) : 0;
 }
 
-typedef struct {
-    char name[96];
-    SFPEngVarType type;
-    void *ptr;
-    float minVal;
-    float maxVal;
-    float origVal;
-    BOOL overridden;
-} SFPEngineVar;
-
-typedef struct {
-    char name[96];
-    SFPBoostInvokerFn invoker;
-    uint32_t functorWords[4];
-    BOOL ready;
-    BOOL isWeatherAction;
-} SFPEngineAction;
-
-typedef struct {
-    SFPEngCmdType type;
-    char name[96];
-    double value;
-} SFPEngineCmd;
-
-static pthread_mutex_t sSFPEngineRegMutex = PTHREAD_MUTEX_INITIALIZER;
-static SFPEngineVar sSFPEngVars[SFP_MAX_ENG_VARS];
-static int sSFPEngVarCount = 0;
-static SFPEngineAction sSFPEngActs[SFP_MAX_ENG_ACTS];
-static int sSFPEngActCount = 0;
-static SFPEngineCmd sSFPCmdQ[SFP_CMD_Q_CAP];
-static int sSFPCmdHead = 0;
-static int sSFPCmdTail = 0;
-
-static void SFPRegisterEngineVar(const char *cname, SFPEngVarType tp, void *ptr, float mn, float mx) {
-    if (!cname || !cname[0] || !ptr) return;
-    float curVal = 0.0f;
-    if (tp == SFP_VAR_BOOL) curVal = (*(uint8_t *)ptr) ? 1.0f : 0.0f;
-    else if (tp == SFP_VAR_INT) curVal = (float)(*(int *)ptr);
-    else curVal = *(float *)ptr;
-
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    int idx = -1;
-    for (int i = 0; i < sSFPEngVarCount; i++) {
-        if (SFPCStringEqual(sSFPEngVars[i].name, cname)) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0 && sSFPEngVarCount < SFP_MAX_ENG_VARS) {
-        idx = sSFPEngVarCount++;
-    }
-    if (idx >= 0) {
-        SFPEngineVar *v = &sSFPEngVars[idx];
-        SFPSafeStrCopy(v->name, cname, sizeof(v->name));
-        v->type = tp;
-        v->ptr = ptr;
-        v->minVal = mn;
-        v->maxVal = mx;
-        v->origVal = curVal;
-        v->overridden = NO;
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
-}
-
-static void SFPRegisterEngineAction(const char *cname, SFPBoostInvokerFn inv, const uint32_t *words, BOOL isWeather) {
-    if (!cname || !cname[0] || !inv || !words) return;
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    int idx = -1;
-    for (int i = 0; i < sSFPEngActCount; i++) {
-        if (SFPCStringEqual(sSFPEngActs[i].name, cname)) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0 && sSFPEngActCount < SFP_MAX_ENG_ACTS) {
-        idx = sSFPEngActCount++;
-    }
-    if (idx >= 0) {
-        SFPEngineAction *a = &sSFPEngActs[idx];
-        SFPSafeStrCopy(a->name, cname, sizeof(a->name));
-        a->invoker = inv;
-        a->functorWords[0] = words[0];
-        a->functorWords[1] = words[1];
-        a->functorWords[2] = words[2];
-        a->functorWords[3] = words[3];
-        a->ready = YES;
-        a->isWeatherAction = isWeather;
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
-}
-
-static BOOL SFPEnqueueEngineCmd(SFPEngCmdType tp, NSString *name, double val) {
-    const char *cn = name ? [name UTF8String] : "";
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    int nextTail = (sSFPCmdTail + 1) % SFP_CMD_Q_CAP;
-    BOOL ok = (nextTail != sSFPCmdHead);
-    if (ok) {
-        sSFPCmdQ[sSFPCmdTail].type = tp;
-        sSFPCmdQ[sSFPCmdTail].value = val;
-        if (cn && cn[0]) {
-            strncpy(sSFPCmdQ[sSFPCmdTail].name, cn, sizeof(sSFPCmdQ[sSFPCmdTail].name) - 1);
-            sSFPCmdQ[sSFPCmdTail].name[sizeof(sSFPCmdQ[sSFPCmdTail].name) - 1] = '\0';
-        } else {
-            sSFPCmdQ[sSFPCmdTail].name[0] = '\0';
-        }
-        sSFPCmdTail = nextTail;
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
-    return ok;
-}
-
-static BOOL SFPEnqueueSetVar(NSString *name, double value) { return SFPEnqueueEngineCmd(SFP_CMD_SET_VAR, name, value); }
-static BOOL SFPEnqueueResetVar(NSString *name) { return SFPEnqueueEngineCmd(SFP_CMD_RESET_VAR, name, 0.0); }
-static void SFPEnqueueResetAllVars(void) { SFPEnqueueEngineCmd(SFP_CMD_RESET_ALL, nil, 0.0); }
-static BOOL SFPEnqueueTriggerAction(NSString *name) { return SFPEnqueueEngineCmd(SFP_CMD_TRIGGER_ACTION, name, 0.0); }
-
-static void SFPDrainEngineCmdQueueOnRunLoop(void) {
-    for (int iter = 0; iter < SFP_CMD_Q_CAP; iter++) {
-        SFPEngineCmd cmd;
-        BOOL hasCmd = NO;
-        pthread_mutex_lock(&sSFPEngineRegMutex);
-        if (sSFPCmdHead != sSFPCmdTail) {
-            SFPCopyMem(&cmd, &sSFPCmdQ[sSFPCmdHead], sizeof(cmd));
-            sSFPCmdHead = (sSFPCmdHead + 1) % SFP_CMD_Q_CAP;
-            hasCmd = YES;
-        }
-        pthread_mutex_unlock(&sSFPEngineRegMutex);
-        if (!hasCmd) break;
-
-        if (cmd.type == SFP_CMD_SET_VAR || cmd.type == SFP_CMD_RESET_VAR) {
-            pthread_mutex_lock(&sSFPEngineRegMutex);
-            for (int i = 0; i < sSFPEngVarCount; i++) {
-                SFPEngineVar *v = &sSFPEngVars[i];
-                if (SFPCStringEqual(v->name, cmd.name) && v->ptr != NULL) {
-                    double target = (cmd.type == SFP_CMD_RESET_VAR) ? (double)v->origVal : cmd.value;
-                    if (v->type == SFP_VAR_BOOL) {
-                        *(uint8_t *)v->ptr = (target != 0.0) ? 1 : 0;
-                    } else if (v->type == SFP_VAR_INT) {
-                        int iv = (int)llround(target);
-                        if (v->maxVal > v->minVal) {
-                            if (iv < (int)v->minVal) iv = (int)v->minVal;
-                            if (iv > (int)v->maxVal) iv = (int)v->maxVal;
-                        }
-                        *(int *)v->ptr = iv;
-                    } else {
-                        float fv = (float)target;
-                        if (v->maxVal > v->minVal) {
-                            if (fv < v->minVal) fv = v->minVal;
-                            if (fv > v->maxVal) fv = v->maxVal;
-                        }
-                        *(float *)v->ptr = fv;
-                    }
-                    v->overridden = (cmd.type == SFP_CMD_SET_VAR);
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&sSFPEngineRegMutex);
-        } else if (cmd.type == SFP_CMD_RESET_ALL) {
-            pthread_mutex_lock(&sSFPEngineRegMutex);
-            for (int i = 0; i < sSFPEngVarCount; i++) {
-                SFPEngineVar *v = &sSFPEngVars[i];
-                if (!v->overridden || !v->ptr) continue;
-                if (v->type == SFP_VAR_BOOL) *(uint8_t *)v->ptr = (v->origVal != 0.0f) ? 1 : 0;
-                else if (v->type == SFP_VAR_INT) *(int *)v->ptr = (int)v->origVal;
-                else *(float *)v->ptr = v->origVal;
-                v->overridden = NO;
-            }
-            pthread_mutex_unlock(&sSFPEngineRegMutex);
-        } else if (cmd.type == SFP_CMD_TRIGGER_ACTION) {
-            SFPEngineAction actCopy;
-            SFPZeroMem(&actCopy, sizeof(actCopy));
-            pthread_mutex_lock(&sSFPEngineRegMutex);
-            for (int i = 0; i < sSFPEngActCount; i++) {
-                if (sSFPEngActs[i].ready && SFPCStringEqual(sSFPEngActs[i].name, cmd.name)) {
-                    SFPCopyMem(&actCopy, &sSFPEngActs[i], sizeof(actCopy));
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&sSFPEngineRegMutex);
-            if (actCopy.ready && actCopy.invoker) {
-                const void *pPtr = actCopy.functorWords;
-                actCopy.invoker(&pPtr);
-            }
-        }
-    }
-}
-
-static NSArray *SFPCopyEngineVarsArray(void) {
-    NSMutableArray *out = [NSMutableArray array];
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    for (int i = 0; i < sSFPEngVarCount; i++) {
-        SFPEngineVar *v = &sSFPEngVars[i];
-        if (!v->ptr) continue;
-        NSString *tp = @"bool";
-        NSNumber *valNum = nil;
-        if (v->type == SFP_VAR_BOOL) {
-            tp = @"bool";
-            valNum = [NSNumber numberWithBool:((*(uint8_t *)v->ptr) != 0)];
-        } else if (v->type == SFP_VAR_INT) {
-            tp = @"int";
-            valNum = [NSNumber numberWithInt:(*(int *)v->ptr)];
-        } else {
-            tp = @"float";
-            valNum = [NSNumber numberWithFloat:(*(float *)v->ptr)];
-        }
-        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                        [NSString stringWithUTF8String:v->name], @"name",
-                        tp, @"type",
-                        valNum, @"value",
-                        [NSNumber numberWithFloat:v->minVal], @"min",
-                        [NSNumber numberWithFloat:v->maxVal], @"max",
-                        [NSNumber numberWithFloat:v->origVal], @"default",
-                        [NSNumber numberWithBool:v->overridden], @"overridden",
-                        nil]];
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
-    return out;
-}
-
-static NSArray *SFPCopyEngineActionsArray(void) {
-    NSMutableArray *out = [NSMutableArray array];
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    for (int i = 0; i < sSFPEngActCount; i++) {
-        if (sSFPEngActs[i].ready) {
-            [out addObject:[NSString stringWithUTF8String:sSFPEngActs[i].name]];
-        }
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
-    return out;
-}
-
-static NSDictionary *SFPBuildWeatherDiagDict(void) {
-    void *ws = sSFPActiveWeatherSystem;
-    uint32_t liveSym = sSFPLastKnownWeatherSym;
-    if (ws) {
-        liveSym = *(uint32_t *)((uint8_t *)ws + 0x2c);
-    }
-    return [NSDictionary dictionaryWithObjectsAndKeys:
-            [NSNumber numberWithBool:sSFPEngineHooksInstalled], @"hooks_ok",
-            [NSNumber numberWithBool:sSFPRunLoopHooked], @"runloop_ok",
-            [NSNumber numberWithBool:sSFPWeatherGettersHooked], @"get_weather_hooked",
-            [NSNumber numberWithBool:(ws != NULL)], @"ws_active",
-            [NSString stringWithFormat:@"0x%08x", (unsigned int)liveSym], @"cur_sym",
-            [NSNumber numberWithInt:sSFPDesiredWeatherSymIdx], @"desired_weather_sym",
-            [NSNumber numberWithInt:sSFPDesiredTodSymIdx], @"desired_tod_sym",
-            [NSNumber numberWithBool:sSFPServerWeatherActive], @"server_active",
-            [NSNumber numberWithInt:sSFPServerWeatherAppliedRev], @"applied_rev",
-            [NSNumber numberWithInt:sSFPServerWeatherDesiredRev], @"desired_rev",
-            nil];
-}
-
 static void SFPRequestWeatherReapply(void) {
     sSFPServerWeatherAppliedRev = -1;
     OSMemoryBarrier();
@@ -6115,13 +3711,6 @@ static void *sfp_WeatherTeardown(void *self) {
     for (int i = 0; i < 7; i++) {
         sSFPWeatherActions[i].ready = NO;
     }
-    pthread_mutex_lock(&sSFPEngineRegMutex);
-    for (int j = 0; j < sSFPEngActCount; j++) {
-        if (sSFPEngActs[j].isWeatherAction) {
-            sSFPEngActs[j].ready = NO;
-        }
-    }
-    pthread_mutex_unlock(&sSFPEngineRegMutex);
     sSFPServerWeatherAppliedRev = -1;
     sSFPWeatherReapplyTicks = 0;
     OSMemoryBarrier();
@@ -6162,39 +3751,6 @@ static void *sfp_AnimGetSlotBuffer(void *animState, int32_t slotIdx) {
     return (void *)(evalBuf + byteOff);
 }
 
-static BOOL SFPEngineHooksActive(void) {
-    return sSFPEngineHooksInstalled;
-}
-
-static BOOL SFPIsPerfGraphEnabled(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:kSFPPrefPerfGraph];
-}
-
-static void SFPNotifyPerfGraphSettingsChanged(void) {
-    if (sSFPPerfGraphActive) {
-        [[SFPPrivateManager shared] syncPerfGraphState];
-    }
-}
-
-static void SFPSetPerfGraphEnabled(BOOL enabled) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setBool:enabled forKey:kSFPPrefPerfGraph];
-    [ud synchronize];
-    if (enabled && !sSFPPerfGraphActive) {
-        SFPResetPerfSamples();
-    }
-    sSFPPerfGraphActive = enabled;
-    OSMemoryBarrier();
-    int32_t val = enabled ? 1 : 0;
-    if (sSFPRunLoopHooked) {
-        sSFPPendingGraphVal = val;
-        OSMemoryBarrier();
-    } else if (sSFPEngineGraphsPtr != NULL) {
-        *sSFPEngineGraphsPtr = (uint8_t)val;
-    }
-    [[SFPPrivateManager shared] syncPerfGraphState];
-}
-
 static int SFPVramSaverMode(void) {
     id obj = [[NSUserDefaults standardUserDefaults] objectForKey:kSFPPrefVRAMSaver];
     if (obj != nil && [obj respondsToSelector:@selector(intValue)]) {
@@ -6223,7 +3779,6 @@ static void SFPSetVramSaverMode(int mode) {
     } else if (sSFPEngineDiscardMipsPtr != NULL) {
         *sSFPEngineDiscardMipsPtr = (int)val;
     }
-    SFPNotifyPerfGraphSettingsChanged();
 }
 
 static int SFPTurboMode(void) {
@@ -6298,7 +3853,6 @@ static void SFPSetTurboMode(int mode) {
     } else {
         SFPApplyTurboVarsToEngine(val != 0);
     }
-    SFPNotifyPerfGraphSettingsChanged();
 }
 
 static int SFPRenderScaleMode(void) {
@@ -6411,6 +3965,16 @@ static void SFPApplyServerWorldWeather(BOOL enabled, NSString *weather, NSString
     OSMemoryBarrier();
 }
 
+static BOOL SFPVerifyWords4(uintptr_t addr, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    const uint32_t *insns = (const uint32_t *)addr;
+    return (insns[0] == w0 && insns[1] == w1 && insns[2] == w2 && insns[3] == w3);
+}
+
+// ============================================================================
+// Fast buy-mode catalog (the stock store builds every item card at once)
+// ============================================================================
+#import "SFPBuyCatalogLite.h"
+
 static void sfp_InvokeWeatherSlot(int32_t idx) {
     if (idx < 0 || idx >= 7) return;
     if (sSFPWeatherActions[idx].ready && sSFPWeatherActions[idx].invoker) {
@@ -6456,13 +4020,6 @@ static void SFPTriggerWeatherReloadIfNeeded(void) {
 }
 
 static void sfp_GameRunLoopTick(void *appEngine) {
-    SFPDrainEngineCmdQueueOnRunLoop();
-    int32_t gVal = sSFPPendingGraphVal;
-    if (gVal >= 0 && OSAtomicCompareAndSwap32Barrier(gVal, -1, &sSFPPendingGraphVal)) {
-        if (sSFPEngineGraphsPtr != NULL) {
-            *sSFPEngineGraphsPtr = (uint8_t)gVal;
-        }
-    }
     int32_t dVal = sSFPPendingDiscardMipsVal;
     if (dVal >= 0 && OSAtomicCompareAndSwap32Barrier(dVal, -1, &sSFPPendingDiscardMipsVal)) {
         if (sSFPEngineDiscardMipsPtr != NULL) {
@@ -6518,11 +4075,9 @@ static void sfp_GameRunLoopTick(void *appEngine) {
             sfp_InvokeWeatherSlot(3);
         }
     }
+    SFPBuyCatalogTick();
     if (sOrigGameTick) {
         sOrigGameTick(appEngine);
-    }
-    if (sSFPPerfGraphActive && !sSFPPerfHasGLSwap) {
-        SFPRecordPerfSampleFromSource(2);
     }
 }
 
@@ -6544,11 +4099,7 @@ static void *sfp_DebugAddBool(void *outPtr, const void *nameStr, uint8_t *varPtr
         } else if (SFPCStringEqual(cname, "Core/Renderer/Disable Fog")) {
             sSFPEngineDisableFogPtr = varPtr;
             *varPtr = SFPComputeEffectiveTurboMode() ? 1 : 0;
-        } else if (SFPCStringEqual(cname, "Core/Graphs/Enabled")) {
-            sSFPEngineGraphsPtr = varPtr;
-            *varPtr = SFPIsPerfGraphEnabled() ? 1 : 0;
         }
-        SFPRegisterEngineVar(cname, SFP_VAR_BOOL, (void *)varPtr, 0.0f, 1.0f);
     }
     return outPtr;
 }
@@ -6580,7 +4131,6 @@ static void *sfp_DebugAddInt(void *outPtr, const void *nameStr, int *varPtr, int
                 *varPtr = SFPClampInt(2, mn, mx);
             }
         }
-        SFPRegisterEngineVar(cname, SFP_VAR_INT, (void *)varPtr, (float)mn, (float)mx);
     }
     return outPtr;
 }
@@ -6595,7 +4145,6 @@ static void *sfp_DebugAddFloat(void *outPtr, const void *nameStr, float *varPtr,
             *varPtr = SFPComputeTargetLODBias(SFPComputeEffectiveTurboMode());
             NSLog(@"[SFPPrivate] Renderer LODBias=%.2f", *varPtr);
         }
-        SFPRegisterEngineVar(cname, SFP_VAR_FLOAT, (void *)varPtr, mn, mx);
     }
     return outPtr;
 }
@@ -6616,26 +4165,22 @@ static void *sfp_DebugAddAction(void *outPtr, const void *nameStr, const void * 
     else if (SFPCStringEqual(cname, "Game/Cheats/Weather/SnowXmas")) idx = 5;
     else if (SFPCStringEqual(cname, "Game/Cheats/Weather/Stormy"))   idx = 6;
 
-    if ((((uintptr_t)bfn[0] & 1UL) == 0)) {
+    if (idx >= 0 && (((uintptr_t)bfn[0] & 1UL) == 0)) {
         const void * const *vtable = (const void * const *)bfn[0];
         SFPBoostInvokerFn inv = (SFPBoostInvokerFn)vtable[1];
         uintptr_t invAddr = (uintptr_t)inv;
         if (invAddr > sSFPEngineSlide && invAddr < sSFPEngineSlide + 0x01208000UL) {
             const uint32_t *words = (const uint32_t *)bfn[1];
-            BOOL isW = (idx >= 0) || SFPStartsWith(cname, "Game/Cheats/Weather/");
-            SFPRegisterEngineAction(cname, inv, words, isW);
-            if (idx >= 0) {
-                sSFPWeatherActions[idx].invoker = inv;
-                sSFPWeatherActions[idx].functorWords[0] = words[0];
-                sSFPWeatherActions[idx].functorWords[1] = words[1];
-                sSFPWeatherActions[idx].functorWords[2] = words[2];
-                sSFPWeatherActions[idx].functorWords[3] = words[3];
-                OSMemoryBarrier();
-                sSFPWeatherActions[idx].ready = YES;
-                sSFPServerWeatherAppliedRev = -1;
-                sSFPWeatherReapplyTicks = 0;
-                OSMemoryBarrier();
-            }
+            sSFPWeatherActions[idx].invoker = inv;
+            sSFPWeatherActions[idx].functorWords[0] = words[0];
+            sSFPWeatherActions[idx].functorWords[1] = words[1];
+            sSFPWeatherActions[idx].functorWords[2] = words[2];
+            sSFPWeatherActions[idx].functorWords[3] = words[3];
+            OSMemoryBarrier();
+            sSFPWeatherActions[idx].ready = YES;
+            sSFPServerWeatherAppliedRev = -1;
+            sSFPWeatherReapplyTicks = 0;
+            OSMemoryBarrier();
         }
     }
     return outPtr;
@@ -6644,11 +4189,6 @@ static void *sfp_DebugAddAction(void *outPtr, const void *nameStr, const void * 
 static BOOL SFPVerifyDebugStubSig(uintptr_t addr) {
     const uint32_t *insns = (const uint32_t *)addr;
     return (insns[0] == 0xf2c00010U && insns[1] == 0xedc00b00U && insns[2] == 0xe12fff1eU);
-}
-
-static BOOL SFPVerifyWords4(uintptr_t addr, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
-    const uint32_t *insns = (const uint32_t *)addr;
-    return (insns[0] == w0 && insns[1] == w1 && insns[2] == w2 && insns[3] == w3);
 }
 
 static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
@@ -6702,6 +4242,7 @@ static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
         tickInsns[2] == 0xe52d8004U && tickInsns[3] == 0xe24dd030U) {
         hookFn((void *)addrTick, (void *)sfp_GameRunLoopTick, (void **)&sOrigGameTick);
         sSFPRunLoopHooked = YES;
+        sSFPBuyHookCount = SFPInstallBuyCatalogHooks(slide, hookFn);
         NSLog(@"[SFPPrivate] Run Loop frame hook installed cleanly for thread-safe weather.");
     } else {
         NSLog(@"[SFPPrivate] Run Loop signature mismatch; weather triggers disabled for safety.");
@@ -6785,13 +4326,12 @@ static void SFPPrivateInitialize(void) {
     // 1. Price formatter, EnableDLC unlock, CADisplayLink 60 FPS & iOS 7+ App Store receipt URL swizzles
     sSFPMainBundle = [[NSBundle mainBundle] retain];
     sSFP60FPSEnabled = SFPIs60FPSEnabled();
-    sSFPPerfGraphActive = SFPIsPerfGraphEnabled();
     sSFPCachedVramMode = (int32_t)SFPVramSaverMode();
     sSFPCachedTurboMode = (int32_t)SFPTurboMode();
     sSFPEAGLLayerClass = objc_getClass("CAEAGLLayer");
     OSMemoryBarrier();
-    NSLog(@"[SFPPrivate] Adaptive 60 FPS initial state: %d (perfGraph=%d turbo=%d ncpu=%d)",
-          (int)sSFP60FPSEnabled, (int)sSFPPerfGraphActive, (int)SFPComputeEffectiveTurboMode(),
+    NSLog(@"[SFPPrivate] Adaptive 60 FPS initial state: %d (turbo=%d ncpu=%d)",
+          (int)sSFP60FPSEnabled, (int)SFPComputeEffectiveTurboMode(),
           sSFPEngineNCPU);
     if (!sSFPIsLegacyIOS6) {
         if (sSFPEAGLLayerClass) {
@@ -6887,22 +4427,7 @@ static void SFPPrivateInitialize(void) {
         SFPSwizzleClass(gkAch, @selector(loadAchievementsWithCompletionHandler:), @selector(sfp_loadAchievementsWithCompletionHandler:));
     }
 
-    // 4. Read-only CFNetwork download progress hooks for HUD status display (iOS 7+)
-    if (!sSFPIsLegacyIOS6) {
-        SFPMSHookFunctionFn hookFn = SFPResolveMSHookFunction();
-        if (hookFn) {
-            void *createSym = dlsym(RTLD_DEFAULT, "CFReadStreamCreateForHTTPRequest");
-            if (createSym) {
-                hookFn(createSym, (void *)sfp_CFReadStreamCreateForHTTPRequest, (void **)&sOrigCFReadStreamCreateForHTTPRequest);
-            }
-            void *statusSym = dlsym(RTLD_DEFAULT, "CFHTTPMessageGetResponseStatusCode");
-            if (statusSym) {
-                hookFn(statusSym, (void *)sfp_CFHTTPMessageGetResponseStatusCode, (void **)&sOrigCFHTTPMessageGetResponseStatusCode);
-            }
-        }
-    }
-
-    // 5. Verified Home Store ThumbnailCache, dead SDK neutering & engine registry bridge
+    // 4. Verified Home Store ThumbnailCache, dead SDK neutering & engine registry bridge
     SFPDisableDeadSDKs();
     SFPInstallHomeStoreEngineOptimizations(bid);
     SFPInstallEngineRegistryHooks(bid);

@@ -21,7 +21,7 @@ How it all works inside is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Join the public server
 
-The iOS tweaks (`2.6.1+`) and the Android client use the community server `fp.idobyte.com` unless you change it. No DNS changes or certificates are needed.
+The iOS tweaks (`2.6.1+`, and the iOS 5–7 package) and the Android client use the community server `fp.idobyte.com` unless you change it. No DNS changes or certificates are needed.
 
 - **iOS (jailbroken):** in Cydia, add the source `http://fp.idobyte.com/repo/` and install **Sims FreePlay Private Core** and **Sims FreePlay Private Addons**. Updates then show up in Cydia. The packages are also on the [releases page](https://github.com/KTMGv5/The-Sims-Freeplay-Custom-Server/releases/latest).
 - **Android:** install the APK from `http://fp.idobyte.com/tweak`.

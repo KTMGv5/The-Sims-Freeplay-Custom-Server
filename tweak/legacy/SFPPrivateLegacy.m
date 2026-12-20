@@ -22,6 +22,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <StoreKit/StoreKit.h>
 #import <GameKit/GameKit.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
+#import <mach-o/nlist.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <execinfo.h>
@@ -45,7 +48,10 @@
 
 static void SFPRequestWeatherReapply(void);
 
-static NSString *const kSFPDefaultServerURL = @"http://cdn.skum.eamobile.com";
+// Public community server. Set the URL to http://cdn.skum.eamobile.com for the DNS mode
+// (LAN DNS + CA certificate), or to your own server's address.
+static NSString *const kSFPDefaultServerURL = @"http://fp.idobyte.com";
+static NSString *const kSFPPrefDirectMode   = @"sfp_priv_direct_mode";   // old saved default cleared
 static NSString *const kSFPPrefServerURL    = @"sfp_priv_server_url";
 static NSString *const kSFPPrefAuthToken    = @"sfp_priv_auth_token";
 static NSString *const kSFPPrefAccountID    = @"sfp_priv_account_id";
@@ -62,6 +68,8 @@ static NSString *const kSFPPref60FPS        = @"sfp_pref_60fps";
 static NSString *const kSFPPrefVRAMSaver    = @"sfp_pref_vram_saver";
 static NSString *const kSFPPrefTurboMode    = @"sfp_pref_turbo_mode";
 static NSString *const kSFPPrefRenderScale  = @"sfp_pref_render_scale";
+
+static void SFPUpdateServerRedirect(NSString *serverURL);
 
 // Engine registry & weather forward declarations (implemented near engine hooks)
 static int  SFPVramSaverMode(void);
@@ -1360,7 +1368,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     [card addSubview:_userField];
     _passField = [[self makeField:@"Password (4+ chars)" frame:CGRectMake(0, 74, w, 34) secure:YES text:@""] retain];
     [card addSubview:_passField];
-    _serverField = [[self makeField:@"Server URL" frame:CGRectMake(0, 114, w, 34) secure:NO
+    _serverField = [[self makeField:@"Server (empty = http://fp.idobyte.com)" frame:CGRectMake(0, 114, w, 34) secure:NO
                                text:[[SFPPrivateManager shared] serverURL]] retain];
     _serverField.keyboardType = UIKeyboardTypeURL;
     [card addSubview:_serverField];
@@ -1401,15 +1409,33 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     return YES;
 }
 
+// Login hash sent instead of the password (server: sfp_server.storage.login_prehash).
+// PBKDF2-HMAC-SHA1, salt "sfp-login-v1:" + lowercased username, 10000 rounds, 32 bytes, hex.
+static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
+    NSString *saltStr = [@"sfp-login-v1:" stringByAppendingString:
+                         [[username stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]];
+    NSData *pw = [password dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *salt = [saltStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (!pw || !salt) return nil;
+    uint8_t dk[32];
+    int rc = CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)[pw bytes], [pw length],
+                                  (const uint8_t *)[salt bytes], [salt length],
+                                  kCCPRFHmacAlgSHA1, 10000, dk, sizeof(dk));
+    if (rc != kCCSuccess) return nil;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (size_t i = 0; i < sizeof(dk); i++) [hex appendFormat:@"%02x", dk[i]];
+    return hex;
+}
+
 - (void)submitAuthPath:(NSString *)path {
     [_userField resignFirstResponder];
     [_passField resignFirstResponder];
     [_serverField resignFirstResponder];
 
     NSString *srv = [_serverField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (srv.length > 0) {
-        [[SFPPrivateManager shared] setServerURL:srv];
-    }
+    // An empty field means the default (public) server
+    [[SFPPrivateManager shared] setServerURL:(srv ?: @"")];
+    _serverField.text = [[SFPPrivateManager shared] serverURL];
     NSString *u = [_userField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString *p = _passField.text ?: @"";
     if (u.length < 2 || p.length < 4) {
@@ -1421,13 +1447,26 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     _regBtn.enabled = NO;
     _statusLabel.text = @"Connecting to private server...";
 
+    [self sendAuthPath:path user:u password:p hashed:YES];
+}
+
+// Same as Core: only the hash goes over the network; an account made before hashing is asked
+// for its password once ("needs_password").
+- (void)sendAuthPath:(NSString *)path user:(NSString *)u password:(NSString *)p hashed:(BOOL)hashed {
+    NSString *pre = hashed ? SFPLoginPrehash(u, p) : nil;
     NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
                           u, @"username",
-                          p, @"password",
+                          (pre ?: p), (pre ? @"password_prehash" : @"password"),
                           u, @"display_name",
                           nil];
     [[SFPPrivateManager shared] requestPath:path method:@"POST" body:body completion:^(NSDictionary *json, NSError *err) {
         if (_dismissing) return;
+        if (!err && json && pre && !SFPJsonBool(json, @"ok") &&
+            [SFPJsonStr(json, @"code", @"") isEqualToString:@"needs_password"]) {
+            _statusLabel.text = @"Upgrading account security...";
+            [self sendAuthPath:path user:u password:p hashed:NO];
+            return;
+        }
         _loginBtn.enabled = YES;
         _regBtn.enabled = YES;
         if (err || !json) {
@@ -1490,7 +1529,8 @@ typedef enum {
     SFPRowServer, SFPRowWeather, SFPRowDLC, SFPRowCatalog, SFPRowVersion
 } SFPPanelRow;
 
-@interface SFPControlPanelViewController : UIViewController <UITableViewDataSource, UITableViewDelegate> {
+@interface SFPControlPanelViewController : UIViewController <UITableViewDataSource, UITableViewDelegate, UIAlertViewDelegate> {
+    UIAlertView *_serverAlert;
     UITableView *_table;
     NSArray *_sections;     // of NSArray of SFPPanelRow numbers
     NSString *_note;        // result of the last action, shown under the first section
@@ -1500,6 +1540,8 @@ typedef enum {
 @implementation SFPControlPanelViewController
 - (void)releaseViews {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _serverAlert.delegate = nil;
+    [_serverAlert release]; _serverAlert = nil;
     _table.dataSource = nil;
     _table.delegate = nil;
     [_table release]; _table = nil;
@@ -1638,7 +1680,7 @@ static NSString *SFPModeText(int mode, BOOL effective) {
         case SFPRowFixUpdate: t = @"Fix Stuck Update"; break;
         case SFPRowResetPill: t = @"Reset Button Position"; break;
         case SFPRowHidePill:  t = @"Hide Button Until Restart"; break;
-        case SFPRowServer:    tap = NO; t = @"Server"; d = [m serverURL]; break;
+        case SFPRowServer:    t = @"Change Server"; d = [m serverURL]; break;
         case SFPRowWeather:   tap = NO; t = @"Weather"; d = [SFPServerWeatherDisplayText() stringByReplacingOccurrencesOfString:@"World Weather: " withString:@""]; break;
         case SFPRowDLC:       tap = NO; t = @"Game update"; d = SFPHasDownloadedDataPushDLC() ? @"Ready" : @"Pending"; break;
         case SFPRowCatalog:   tap = NO; t = @"Fast buy list"; d = sSFPBuyHookCount > 0 ? @"On" : @"Not available"; break;
@@ -1703,6 +1745,23 @@ static NSString *SFPModeText(int mode, BOOL effective) {
                           cleared, SFPHasDownloadedDataPushDLC() ? @"" : @" to download the update"]);
             break;
         }
+        case SFPRowServer: {
+            _serverAlert.delegate = nil;
+            [_serverAlert release];
+            _serverAlert = [[UIAlertView alloc] initWithTitle:@"Server Address"
+                                                      message:@"Your own server's address, or Use Default for fp.idobyte.com."
+                                                     delegate:self
+                                            cancelButtonTitle:@"Cancel"
+                                            otherButtonTitles:@"Save", @"Use Default", nil];
+            _serverAlert.alertViewStyle = UIAlertViewStylePlainTextInput;
+            UITextField *tf = [_serverAlert textFieldAtIndex:0];
+            tf.text = [m serverURL];
+            tf.keyboardType = UIKeyboardTypeURL;
+            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            [_serverAlert show];
+            break;
+        }
         case SFPRowResetPill:
             [m resetHUDPillPosition];
             [self note:@"Button moved back to the top right"];
@@ -1714,6 +1773,23 @@ static NSString *SFPModeText(int mode, BOOL effective) {
         default:
             break;
     }
+}
+
+- (void)alertView:(UIAlertView *)av didDismissWithButtonIndex:(NSInteger)i {
+    if (av != _serverAlert || i == av.cancelButtonIndex) return;
+    SFPPrivateManager *m = [SFPPrivateManager shared];
+    NSString *old = [m serverURL];
+    NSString *typed = (i == av.firstOtherButtonIndex) ? [[av textFieldAtIndex:0] text] : @"";
+    typed = [typed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *full = [typed rangeOfString:@"://"].location == NSNotFound ? [@"http://" stringByAppendingString:typed] : typed;
+    if ([typed length] && ![[[NSURL URLWithString:full] host] length]) {
+        [self note:@"That is not a valid server address"];
+        return;
+    }
+    [m setServerURL:(typed ?: @"")];
+    if ([[m serverURL] isEqualToString:old]) return;
+    if ([m isLoggedIn]) [m logout];     // the login belongs to the old server
+    [self note:@"Server changed: log in, then restart the game"];
 }
 
 - (void)onClose {
@@ -1855,6 +1931,7 @@ static NSString *SFPModeText(int mode, BOOL effective) {
         _serverURL = [clean copy];
         [self persistPrefs];
     }
+    SFPUpdateServerRedirect(clean);
 }
 
 - (BOOL)isLoggedIn {
@@ -4289,6 +4366,121 @@ static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
 }
 
 // ============================================================================
+// Direct server mode: send the game's EA traffic to the configured server URL
+// ============================================================================
+#import "../SFPServerRedirect.h"
+
+// Points the game's own imports at our functions. Nothing in the system libraries is patched
+// (that is fragile on iOS 5-7), and all engine and EA SDK code is inside the game binary.
+static int SFPRebindGameImport(const char *name, void *repl, void **orig) {
+    const struct mach_header *mh = _dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC) return 0;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    const struct symtab_command *st = NULL;
+    const struct dysymtab_command *dt = NULL;
+    const struct segment_command *le = NULL;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        uint32_t c = ((const struct load_command *)lc)->cmd;
+        if (c == LC_SYMTAB) st = (const struct symtab_command *)lc;
+        else if (c == LC_DYSYMTAB) dt = (const struct dysymtab_command *)lc;
+        else if (c == LC_SEGMENT && SFPCStringEqual(((const struct segment_command *)lc)->segname, "__LINKEDIT"))
+            le = (const struct segment_command *)lc;
+    }
+    if (!st || !dt || !le || (*orig == NULL && (*orig = dlsym(RTLD_DEFAULT, name)) == NULL)) return 0;
+    uintptr_t base = slide + le->vmaddr - le->fileoff;
+    const struct nlist *syms = (const struct nlist *)(base + st->symoff);
+    const char *strs = (const char *)(base + st->stroff);
+    const uint32_t *ind = (const uint32_t *)(base + dt->indirectsymoff);
+    int n = 0;
+    lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct segment_command *seg = (const struct segment_command *)lc;
+        if (seg->cmd != LC_SEGMENT || !SFPCStringEqual(seg->segname, "__DATA")) continue;
+        const struct section *sec = (const struct section *)(seg + 1);
+        for (uint32_t k = 0; k < seg->nsects; k++) {
+            uint32_t type = sec[k].flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+            void **ptrs = (void **)(slide + sec[k].addr);
+            uint32_t count = sec[k].size / (uint32_t)sizeof(void *);
+            for (uint32_t j = 0; j < count; j++) {
+                uint32_t idx = ind[sec[k].reserved1 + j];
+                if ((idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) || idx >= st->nsyms) continue;
+                const char *sn = strs + syms[idx].n_un.n_strx;
+                if (sn[0] == '_' && SFPCStringEqual(sn + 1, name)) {
+                    ptrs[j] = repl;
+                    n++;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+typedef id (*SFPReqInit3Fn)(id, SEL, NSURL *, NSURLRequestCachePolicy, NSTimeInterval);
+typedef id (*SFPReqInit1Fn)(id, SEL, NSURL *);
+typedef void (*SFPReqSetURLFn)(id, SEL, NSURL *);
+static SFPReqInit3Fn sOrigReqInit3 = NULL;
+static SFPReqInit1Fn sOrigReqInit1 = NULL;
+static SFPReqSetURLFn sOrigReqSetURL = NULL;
+static id sfp_reqInit3(id self, SEL _cmd, NSURL *url, NSURLRequestCachePolicy policy, NSTimeInterval timeout) {
+    return sOrigReqInit3(self, _cmd, (SFPRedirectedURL(url) ?: url), policy, timeout);
+}
+static id sfp_reqInit1(id self, SEL _cmd, NSURL *url) {
+    return sOrigReqInit1(self, _cmd, (SFPRedirectedURL(url) ?: url));
+}
+static void sfp_reqSetURL(id self, SEL _cmd, NSURL *url) {
+    sOrigReqSetURL(self, _cmd, (SFPRedirectedURL(url) ?: url));
+}
+
+// Replaces a method the class implements itself (not an inherited one).
+static void SFPReplaceOwnMethod(const char *cls, SEL sel, IMP repl, IMP *orig) {
+    Class c = objc_getClass(cls);
+    Method m = c ? class_getInstanceMethod(c, sel) : NULL;
+    if (!m || (class_getSuperclass(c) && m == class_getInstanceMethod(class_getSuperclass(c), sel))) return;
+    *orig = method_getImplementation(m);
+    OSMemoryBarrier();
+    method_setImplementation(m, repl);
+}
+
+static void SFPInstallServerRedirect(NSString *bundleID) {
+    if (![bundleID hasPrefix:@"com.ea.sims3"]) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *saved = [ud stringForKey:kSFPPrefServerURL];
+    if (![ud boolForKey:kSFPPrefDirectMode]) {
+        // Up to 1.9.2 every install saved the DNS-mode address, chosen or not. Move those to the
+        // default server once; typing the address again afterwards selects DNS mode for good.
+        if (SFPHostIsEAHost([[NSURL URLWithString:saved ?: @""] host])) {
+            [ud removeObjectForKey:kSFPPrefServerURL];
+            saved = nil;
+        }
+        [ud setBool:YES forKey:kSFPPrefDirectMode];
+        [ud synchronize];
+    }
+    SFPUpdateServerRedirect(saved.length ? saved : kSFPDefaultServerURL);
+
+    CFStringRef *k;
+    if ((k = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCFStreamPropertySSLSettings"))) sSFPKeySSLSettings = *k;
+    if ((k = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCFStreamPropertySocketSecurityLevel"))) sSFPKeySocketSecurityLevel = *k;
+    if ((k = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCFStreamSSLPeerName"))) sSFPKeySSLPeerName = *k;
+    sSFPCopyRequestURL = (SFPCFHTTPMessageCopyRequestURLFn)dlsym(RTLD_DEFAULT, "CFHTTPMessageCopyRequestURL");
+
+    int n = 0;
+    n += SFPRebindGameImport("CFHTTPMessageCreateRequest", (void *)sfp_CFHTTPMessageCreateRequest, (void **)&sOrigCFHTTPMessageCreateRequest) > 0;
+    n += SFPRebindGameImport("CFReadStreamCreateForHTTPRequest", (void *)sfp_CFReadStreamCreateForHTTPRequest, (void **)&sOrigCFReadStreamCreateForHTTPRequest) > 0;
+    n += SFPRebindGameImport("CFHTTPMessageSetHeaderFieldValue", (void *)sfp_CFHTTPMessageSetHeaderFieldValue, (void **)&sOrigCFHTTPMessageSetHeaderFieldValue) > 0;
+    n += SFPRebindGameImport("CFReadStreamSetProperty", (void *)sfp_CFReadStreamSetProperty, (void **)&sOrigCFReadStreamSetProperty) > 0;
+    n += SFPRebindGameImport("CFReadStreamClose", (void *)sfp_CFReadStreamClose, (void **)&sOrigCFReadStreamClose) > 0;
+    n += SFPRebindGameImport("gethostbyname", (void *)sfp_gethostbyname, (void **)&sOrigGetHostByName) > 0;
+    SFPReplaceOwnMethod("NSURLRequest", @selector(initWithURL:cachePolicy:timeoutInterval:), (IMP)sfp_reqInit3, (IMP *)&sOrigReqInit3);
+    SFPReplaceOwnMethod("NSURLRequest", @selector(initWithURL:), (IMP)sfp_reqInit1, (IMP *)&sOrigReqInit1);
+    SFPReplaceOwnMethod("NSMutableURLRequest", @selector(setURL:), (IMP)sfp_reqSetURL, (IMP *)&sOrigReqSetURL);
+    char msg[48];
+    snprintf(msg, sizeof(msg), "imports=%d/6 req=%d%d%d", n, sOrigReqInit3 != NULL, sOrigReqInit1 != NULL, sOrigReqSetURL != NULL);
+    SFPRecordBreadcrumbC("redirect", msg);
+}
+
+// ============================================================================
 // Tweak Entry Point
 // ============================================================================
 __attribute__((constructor))
@@ -4306,6 +4498,7 @@ static void SFPPrivateInitialize(void) {
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
     SFPInstallCrashHandlers();
     SFPRecordBreadcrumbC("init", [bid UTF8String] ?: "app");
+    SFPInstallServerRedirect(bid);   // before the game makes requests
     sSFPClearedDLCStateCount = SFPClearStaleDLCStateFiles();
     BOOL dlcReady = SFPHasDownloadedDataPushDLC();
     NSLog(@"[SFPPrivate] Boot DLC check: ready=%d cleared_dlc_state=%d",

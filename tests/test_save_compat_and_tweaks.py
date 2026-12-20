@@ -1268,6 +1268,18 @@ def test_ios_direct_server_mode_defaults_to_public_server() -> None:
     root = Path(__file__).resolve().parent.parent
     core_src = (root / "tweak" / "SFPPrivateCore.m").read_text(encoding="utf-8")
     assert 'static NSString *const kSFPDefaultServerURL = @"http://fp.idobyte.com";' in core_src
+    legacy_src = (root / "tweak" / "legacy" / "SFPPrivateLegacy.m").read_text(encoding="utf-8")
+    assert 'static NSString *const kSFPDefaultServerURL = @"http://fp.idobyte.com";' in legacy_src
+    # The redirect itself is shared by Core and the iOS 5-7 tweak
+    assert '#import "SFPServerRedirect.h"' in core_src
+    assert '#import "../SFPServerRedirect.h"' in legacy_src
+    core_src += (root / "tweak" / "SFPServerRedirect.h").read_text(encoding="utf-8")
+    # iOS 5-7: live before the game starts, follows the setting, changeable in the panel and at login
+    legacy_ctor = legacy_src.split("static void SFPPrivateInitialize(void) {", 1)[1]
+    assert legacy_ctor.index("SFPInstallServerRedirect(bid);") < legacy_ctor.index("SFPSwizzleInstance([SKProductsRequest class]")
+    assert "SFPUpdateServerRedirect(clean);" in legacy_src
+    assert '@"Use Default"' in legacy_src and '[[SFPPrivateManager shared] setServerURL:(srv ?: @"")];' in legacy_src
+    assert '(pre ? @"password_prehash" : @"password")' in legacy_src
 
     # Every EA domain the Android client redirects is redirected on iOS too
     smali = (root / "android-tweak" / "smali" / "com" / "sfp" / "privateclient" / "SFPPrivateClient.smali").read_text(

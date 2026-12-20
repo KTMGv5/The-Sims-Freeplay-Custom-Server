@@ -26,6 +26,9 @@ from .guard import _ar_members
 # repo never lists com.sfp.private.core twice.
 REPO_DEBS = ("sfp-private-core.deb", "sfp-private-addons.deb", "sfp-private-ios5-7-legacy.deb")
 
+# The logo Cydia shows in its source list.
+REPO_ICON = Path(__file__).resolve().parent / "static" / "CydiaIcon.png"
+
 CORE_PACKAGE = "com.sfp.private.core"
 LEGACY_PACKAGE = "com.sfp.private.legacy"
 

@@ -51,6 +51,7 @@ static NSString *const kSFPPrefAccountID    = @"sfp_priv_account_id";
 static NSString *const kSFPPrefGCPlayerID   = @"sfp_priv_gc_player_id";
 static NSString *const kSFPPrefUsername     = @"sfp_priv_username";
 static NSString *const kSFPPrefDisplayName  = @"sfp_priv_display_name";
+static NSString *const kSFPPrefUserRole     = @"sfp_priv_user_role";
 static NSString *const kSFPPrefPoints       = @"sfp_priv_playtime_points";
 static NSString *const kSFPPrefPlaySeconds  = @"sfp_priv_playtime_seconds";
 static NSString *const kSFPPrefPtsPerMin    = @"sfp_priv_pts_per_min";
@@ -1562,6 +1563,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
     NSString *_gcPlayerID;
     NSString *_username;
     NSString *_displayName;
+    NSString *_userRole;
     NSInteger _playtimePoints;
     NSInteger _playtimeSeconds;
     NSInteger _pointsPerMinute;
@@ -1606,6 +1608,7 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (NSString *)username;
 - (NSString *)displayName;
 - (NSInteger)playtimePoints;
+- (BOOL)isDevUser;
 - (NSInteger)playtimeSeconds;
 - (NSInteger)pointsPerMinute;
 - (NSArray *)cachedFriendIDs;
@@ -2286,45 +2289,49 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     [card addSubview:_serverValueLabel];
     [self updateInfoText];
 
-    UILabel *rwHdr = [[UILabel alloc] initWithFrame:CGRectMake(16, 182, w - 32, 18)];
-    rwHdr.backgroundColor = [UIColor clearColor];
-    rwHdr.textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.15f alpha:1.0f];
-    rwHdr.font = [UIFont boldSystemFontOfSize:11.5f];
-    rwHdr.textAlignment = NSTextAlignmentCenter;
-    rwHdr.text = @"REDEEM PLAYTIME POINTS (INSTANT GIFT)";
-    [card addSubview:rwHdr];
-    [rwHdr release];
+    // Gift packs are a dev/admin tool; players never see the section
+    BOOL showPacks = [[SFPPrivateManager shared] isDevUser];
+    if (showPacks) {
+        UILabel *rwHdr = [[UILabel alloc] initWithFrame:CGRectMake(16, 182, w - 32, 18)];
+        rwHdr.backgroundColor = [UIColor clearColor];
+        rwHdr.textColor = [UIColor colorWithRed:0.98f green:0.75f blue:0.15f alpha:1.0f];
+        rwHdr.font = [UIFont boldSystemFontOfSize:11.5f];
+        rwHdr.textAlignment = NSTextAlignmentCenter;
+        rwHdr.text = @"REDEEM PLAYTIME POINTS (INSTANT GIFT)";
+        [card addSubview:rwHdr];
+        [rwHdr release];
 
-    [card addSubview:[self btn:@"+250K § (50 PT)"
-                         frame:CGRectMake(16, 204, halfW, 36)
-                            bg:[UIColor colorWithRed:0.09f green:0.50f blue:0.25f alpha:1.0f]
-                        action:@selector(onRedeemSimoleons)]];
-    [card addSubview:[self btn:@"+100 LP (50 PT)"
-                         frame:CGRectMake(24 + halfW, 204, halfW, 36)
-                            bg:[UIColor colorWithRed:0.70f green:0.44f blue:0.04f alpha:1.0f]
-                        action:@selector(onRedeemLP)]];
-    [card addSubview:[self btn:@"+100 SP (50 PT)"
-                         frame:CGRectMake(16, 246, halfW, 36)
-                            bg:[UIColor colorWithRed:0.46f green:0.21f blue:0.69f alpha:1.0f]
-                        action:@selector(onRedeemSP)]];
-    [card addSubview:[self btn:@"Mega Pack (150 PT)"
-                         frame:CGRectMake(24 + halfW, 246, halfW, 36)
-                            bg:[UIColor colorWithRed:0.05f green:0.45f blue:0.65f alpha:1.0f]
-                        action:@selector(onRedeemMega)]];
+        [card addSubview:[self btn:@"+250K § (50 PT)"
+                             frame:CGRectMake(16, 204, halfW, 36)
+                                bg:[UIColor colorWithRed:0.09f green:0.50f blue:0.25f alpha:1.0f]
+                            action:@selector(onRedeemSimoleons)]];
+        [card addSubview:[self btn:@"+100 LP (50 PT)"
+                             frame:CGRectMake(24 + halfW, 204, halfW, 36)
+                                bg:[UIColor colorWithRed:0.70f green:0.44f blue:0.04f alpha:1.0f]
+                            action:@selector(onRedeemLP)]];
+        [card addSubview:[self btn:@"+100 SP (50 PT)"
+                             frame:CGRectMake(16, 246, halfW, 36)
+                                bg:[UIColor colorWithRed:0.46f green:0.21f blue:0.69f alpha:1.0f]
+                            action:@selector(onRedeemSP)]];
+        [card addSubview:[self btn:@"Mega Pack (150 PT)"
+                             frame:CGRectMake(24 + halfW, 246, halfW, 36)
+                                bg:[UIColor colorWithRed:0.05f green:0.45f blue:0.65f alpha:1.0f]
+                            action:@selector(onRedeemMega)]];
 
-    CGFloat triW = (w - 48.0f) / 3.0f;
-    [card addSubview:[self btn:@"+1M § (120)"
-                         frame:CGRectMake(16, 288, triW, 32)
-                            bg:[UIColor colorWithRed:0.07f green:0.42f blue:0.22f alpha:1.0f]
-                        action:@selector(onRedeemSimoleons1M)]];
-    [card addSubview:[self btn:@"+500 LP (150)"
-                         frame:CGRectMake(24 + triW, 288, triW, 32)
-                            bg:[UIColor colorWithRed:0.60f green:0.36f blue:0.04f alpha:1.0f]
-                        action:@selector(onRedeemLP500)]];
-    [card addSubview:[self btn:@"Vault (250)"
-                         frame:CGRectMake(32 + triW * 2.0f, 288, triW, 32)
-                            bg:[UIColor colorWithRed:0.14f green:0.34f blue:0.62f alpha:1.0f]
-                        action:@selector(onRedeemVault)]];
+        CGFloat triW = (w - 48.0f) / 3.0f;
+        [card addSubview:[self btn:@"+1M § (120)"
+                             frame:CGRectMake(16, 288, triW, 32)
+                                bg:[UIColor colorWithRed:0.07f green:0.42f blue:0.22f alpha:1.0f]
+                            action:@selector(onRedeemSimoleons1M)]];
+        [card addSubview:[self btn:@"+500 LP (150)"
+                             frame:CGRectMake(24 + triW, 288, triW, 32)
+                                bg:[UIColor colorWithRed:0.60f green:0.36f blue:0.04f alpha:1.0f]
+                            action:@selector(onRedeemLP500)]];
+        [card addSubview:[self btn:@"Vault (250)"
+                             frame:CGRectMake(32 + triW * 2.0f, 288, triW, 32)
+                                bg:[UIColor colorWithRed:0.14f green:0.34f blue:0.62f alpha:1.0f]
+                            action:@selector(onRedeemVault)]];
+    }
 
     _rewardStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 324, w - 32, 28)];
     _rewardStatusLabel.backgroundColor = [UIColor clearColor];
@@ -2332,7 +2339,8 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     _rewardStatusLabel.font = [UIFont systemFontOfSize:11.0f];
     _rewardStatusLabel.numberOfLines = 2;
     _rewardStatusLabel.textAlignment = NSTextAlignmentCenter;
-    _rewardStatusLabel.text = @"Drag pill anywhere to save spot · tap packs above!";
+    _rewardStatusLabel.text = showPacks ? @"Drag pill anywhere to save spot · tap packs above!"
+                                        : @"Drag pill anywhere to save spot";
     [card addSubview:_rewardStatusLabel];
 
     [card addSubview:[self btn:@"Log In / Switch Account"
@@ -2430,8 +2438,18 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
 
     CGRect cf = card.frame;
     cf.size.height = 732.0f;
+    if (!showPacks) {
+        // Close the gap the gift packs (y 182-320) leave
+        for (UIView *v in card.subviews) {
+            CGRect vf = v.frame;
+            if (vf.origin.y < 320.0f) continue;
+            vf.origin.y -= 142.0f;
+            v.frame = vf;
+        }
+        cf.size.height -= 142.0f;
+    }
     card.frame = cf;
-    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, 762.0f);
+    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, cf.size.height + 30.0f);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -3037,6 +3055,7 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     [_gcPlayerID release];
     [_username release];
     [_displayName release];
+    [_userRole release];
     [_storeObservers release];
     [_activeTransactions release];
     [_friendsById release];
@@ -3062,6 +3081,7 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     _gcPlayerID = [[ud stringForKey:kSFPPrefGCPlayerID] copy];
     _username = [[ud stringForKey:kSFPPrefUsername] copy];
     _displayName = [[ud stringForKey:kSFPPrefDisplayName] copy];
+    _userRole = [[ud stringForKey:kSFPPrefUserRole] copy];
     _playtimePoints = [ud integerForKey:kSFPPrefPoints];
     _playtimeSeconds = [ud integerForKey:kSFPPrefPlaySeconds];
     _pointsPerMinute = [ud integerForKey:kSFPPrefPtsPerMin];
@@ -3087,6 +3107,7 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     else [ud removeObjectForKey:kSFPPrefGCPlayerID];
     if (_username) [ud setObject:_username forKey:kSFPPrefUsername];
     if (_displayName) [ud setObject:_displayName forKey:kSFPPrefDisplayName];
+    [ud setObject:(_userRole ?: @"player") forKey:kSFPPrefUserRole];
     [ud setInteger:_playtimePoints forKey:kSFPPrefPoints];
     [ud setInteger:_playtimeSeconds forKey:kSFPPrefPlaySeconds];
     [ud setInteger:_pointsPerMinute forKey:kSFPPrefPtsPerMin];
@@ -3143,6 +3164,11 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
         return [[res retain] autorelease];
     }
 }
+- (BOOL)isDevUser {
+    @synchronized (self) {
+        return [_userRole isEqualToString:@"dev"] || [_userRole isEqualToString:@"admin"];
+    }
+}
 - (NSInteger)playtimePoints {
     @synchronized (self) {
         return _playtimePoints;
@@ -3193,6 +3219,11 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
             [_displayName release];
             _displayName = [d copy];
         }
+        id rObj = [acct objectForKey:@"role"];
+        if ([rObj isKindOfClass:[NSString class]] && [(NSString *)rObj length] > 0) {
+            [_userRole release];
+            _userRole = [[(NSString *)rObj lowercaseString] copy];
+        }
         id pts = [acct objectForKey:@"playtime_points"];
         if ([pts isKindOfClass:[NSNumber class]]) _playtimePoints = [pts integerValue];
         id sec = [acct objectForKey:@"playtime_seconds"];
@@ -3208,6 +3239,7 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
     @synchronized (self) {
         [_authToken release]; _authToken = nil;
         [_gcPlayerID release]; _gcPlayerID = nil;
+        [_userRole release]; _userRole = nil;
         _accountID = 0;
         _playtimePoints = 0;
         _playtimeSeconds = 0;
@@ -3578,6 +3610,11 @@ static void SFPAddTopGradientBanner(UIView *card, CGFloat width, CGFloat height)
                 _playtimePoints = SFPJsonInt(json, @"playtime_points", _playtimePoints);
                 NSInteger ppm = SFPJsonInt(json, @"points_per_minute", 0);
                 if (ppm > 0) _pointsPerMinute = ppm;
+                NSString *hbRole = SFPJsonStr(json, @"role", nil);
+                if (hbRole.length > 0) {
+                    [_userRole release];
+                    _userRole = [[hbRole lowercaseString] copy];
+                }
                 [self persistPrefs];
             }
             [self updateHUDPill];

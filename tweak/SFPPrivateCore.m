@@ -2104,10 +2104,12 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
                                : SFPColorFromHex(SFP_M3_ON_SURFACE_VAR_HEX, 1.0f))
                   forState:UIControlStateNormal];
     }
-    _rewardsTabView.hidden = (tabIdx != 0);
-    _accountTabView.hidden = (tabIdx != 1);
+    BOOL onePage = _tabTrack.hidden; // players: both sections stacked, no tabs
+    _rewardsTabView.hidden = (!onePage && tabIdx != 0);
+    _accountTabView.hidden = (!onePage && tabIdx != 1);
 
-    CGFloat h = (tabIdx == 0) ? _rewardsContentH : _accountContentH;
+    CGFloat h = onePage ? (_rewardsContentH + _accountContentH)
+                        : ((tabIdx == 0) ? _rewardsContentH : _accountContentH);
     _scrollView.contentSize = CGSizeMake(_scrollView.bounds.size.width, MAX(_scrollView.bounds.size.height, h));
     [_scrollView setContentOffset:CGPointZero animated:NO];
 }
@@ -2181,7 +2183,9 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     CGFloat bw = self.view.bounds.size.width;
     CGFloat bh = self.view.bounds.size.height;
     CGFloat w = MIN(MAX(300.0f, bw - 32.0f), 640.0f);
-    CGFloat h = MIN(MAX(280.0f, bh - 26.0f), 506.0f);
+    // Dev/admin: Rewards (with gift packs) and Account tabs. Players: one page without tabs.
+    BOOL showPacks = [[SFPPrivateManager shared] isDevUser];
+    CGFloat h = MIN(MAX(280.0f, bh - 26.0f), showPacks ? 506.0f : 608.0f);
     CGFloat x = MAX(12.0f, (bw - w) * 0.5f);
     CGFloat y = MAX(10.0f, (bh - h) * 0.5f);
 
@@ -2268,6 +2272,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     CGFloat pad = 16.0f;
     CGFloat innerW = w - pad * 2.0f;
     _tabTrack = [SFPMaterialMakeCard(CGRectMake(pad, 86.0f, innerW, 38.0f), SFP_M3_CONTAINER_HEX, 19.0f, 0.08f) retain];
+    _tabTrack.hidden = !showPacks;
     [card addSubview:_tabTrack];
 
     _tabButtons = [[NSMutableArray alloc] init];
@@ -2287,7 +2292,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     }
 
     // Body ScrollView between tabs and fixed footer
-    CGFloat bodyY = 132.0f;
+    CGFloat bodyY = showPacks ? 132.0f : 86.0f;
     CGFloat footH = 28.0f;
     CGFloat bodyH = MAX(110.0f, h - bodyY - footH);
     _scrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0f, bodyY, w, bodyH)];
@@ -2353,24 +2358,16 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     [_rewardsTabView addSubview:dailyCard];
     ry += 74.0f;
 
-    [_rewardsTabView addSubview:SFPMaterialMakeEyebrow(@"INSTANT GIFT PACKS · REDEEM PLAYTIME POINTS",
-                                                     CGRectMake(pad + 2.0f, ry, innerW - 4.0f, 15.0f),
-                                                     SFP_M3_ON_SURFACE_VAR_HEX)];
-    ry += 20.0f;
+    // Gift packs are a dev/admin tool; players never see the section
+    if (showPacks) {
+        [_rewardsTabView addSubview:SFPMaterialMakeEyebrow(@"INSTANT GIFT PACKS · REDEEM PLAYTIME POINTS",
+                                                         CGRectMake(pad + 2.0f, ry, innerW - 4.0f, 15.0f),
+                                                         SFP_M3_ON_SURFACE_VAR_HEX)];
+        ry += 20.0f;
+    }
 
-    if (![[SFPPrivateManager shared] isDevUser]) {
-        UIView *lockCard = SFPMaterialMakeCard(CGRectMake(pad, ry, innerW, 74.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
-        UILabel *lockLbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 10.0f, innerW - 28.0f, 54.0f)];
-        lockLbl.backgroundColor = [UIColor clearColor];
-        lockLbl.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_VAR_HEX, 1.0f);
-        lockLbl.font = [UIFont systemFontOfSize:12.0f];
-        lockLbl.textAlignment = NSTextAlignmentCenter;
-        lockLbl.numberOfLines = 3;
-        lockLbl.text = @"Dev / Admin Role Required\nInstant Gift Packs are restricted to Dev & Admin accounts.\nYour Playtime Points still work in the in-game Store & Daily Bonus.";
-        [lockCard addSubview:lockLbl];
-        [lockLbl release];
-        [_rewardsTabView addSubview:lockCard];
-        ry += 82.0f;
+    if (!showPacks) {
+        // nothing: the account section follows the daily bonus
     } else if (w >= 460.0f) {
         CGFloat qW = (innerW - 24.0f) / 4.0f;
         [_rewardsTabView addSubview:[self packCardBtn:@"+250K \u00A7" sub:@"50 PT" frame:CGRectMake(pad, ry, qW, 54.0f) role:SFPMaterialRolePrimaryTonal action:@selector(onRedeemSimoleons)]];
@@ -2407,7 +2404,8 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     _rewardStatusLabel.font = [UIFont systemFontOfSize:11.0f];
     _rewardStatusLabel.numberOfLines = 2;
     _rewardStatusLabel.textAlignment = NSTextAlignmentCenter;
-    _rewardStatusLabel.text = @"Drag the SFP capsule anywhere · tap any gift pack above";
+    _rewardStatusLabel.text = showPacks ? @"Drag the SFP capsule anywhere · tap any gift pack above"
+                                        : @"Drag the SFP capsule anywhere";
     [_rewardsTabView addSubview:_rewardStatusLabel];
     ry += 40.0f;
 
@@ -2519,7 +2517,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     ay += 84.0f;
 
     _accountContentH = ay + 6.0f;
-    _accountTabView.frame = CGRectMake(0.0f, 0.0f, w, _accountContentH);
+    _accountTabView.frame = CGRectMake(0.0f, showPacks ? 0.0f : _rewardsContentH, w, _accountContentH);
 
     // Fixed bottom metadata strip
     UIView *footDiv = [[UIView alloc] initWithFrame:CGRectMake(0.0f, h - footH, w, 1.0f)];

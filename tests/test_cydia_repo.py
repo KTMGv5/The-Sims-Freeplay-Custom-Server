@@ -98,3 +98,22 @@ def test_core_has_an_update_via_cydia_button() -> None:
     src = (REPO / "tweak" / "SFPPrivateCore.m").read_text()
     assert "Update via Cydia" in src and "cydia.saurik.com/api/share" in src
     assert '@"open_url"' in src  # announcements can carry the Cydia link
+
+
+def test_repo_serves_a_logo(tmp_path: Path) -> None:
+    with TestClient(create_app(_cfg(tmp_path))) as client:
+        r = client.get("/repo/./CydiaIcon.png")
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+        assert r.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_cydia_is_a_second_address_for_the_repo(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    core = _write_deb(cfg.tweak_dir / "sfp-private-core.deb", "com.sfp.private.core", "2.6.13")
+    with TestClient(create_app(cfg)) as client:
+        assert "/repo/" in client.get("/cydia").text
+        for path in ("Packages", "./Packages.gz", "./Packages.bz2", "CydiaIcon.png"):
+            r = client.get(f"/cydia/{path}")
+            assert r.status_code == 200 and r.content == client.get(f"/repo/{path}").content
+        assert client.get("/cydia/debs/sfp-private-core.deb").content == core
+        assert client.get("/cydia/../secrets").status_code == 404

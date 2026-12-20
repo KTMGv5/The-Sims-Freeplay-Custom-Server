@@ -35,7 +35,7 @@ from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.dev_bridge import DevBridge
 from sfp_server.perf_analyzer import save_perf_log
 from sfp_server.private.catalog import resolve_product
-from sfp_server.private.cydia_repo import CydiaRepo, cydia_share_url, repo_url_for_host
+from sfp_server.private.cydia_repo import REPO_ICON, CydiaRepo, cydia_share_url, repo_url_for_host
 from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, client_ip
 from sfp_server.private.ingame_admin import create_ingame_admin_router, is_secure_request
@@ -1386,6 +1386,8 @@ function pickSetupPlat(p) {{
     # ------------------------------------------------------------------
     _REPO_NO_CACHE = {"Cache-Control": "no-cache, max-age=0"}
 
+    # /cydia is a second address for people who guess it; /repo/ is the one we hand out.
+    @router.api_route("/cydia", methods=["GET", "HEAD"], response_model=None)
     @router.api_route("/repo", methods=["GET", "HEAD"], response_model=None)
     async def cydia_repo_index(request: Request) -> Response:
         repo_url = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
@@ -1402,6 +1404,7 @@ function pickSetupPlat(p) {{
         )
         return HTMLResponse(body, headers=_REPO_NO_CACHE)
 
+    @router.api_route("/cydia/{repo_path:path}", methods=["GET", "HEAD"], response_model=None)
     @router.api_route("/repo/{repo_path:path}", methods=["GET", "HEAD"], response_model=None)
     async def cydia_repo_file(request: Request, repo_path: str) -> Response:
         # APT asks for ./Release and ./Packages.bz2 on a flat repo; drop the "." segments.
@@ -1419,6 +1422,8 @@ function pickSetupPlat(p) {{
             return Response(cydia.packages_gz(), media_type="application/gzip", headers=_REPO_NO_CACHE)
         if rel == "Packages.bz2":
             return Response(cydia.packages_bz2(), media_type="application/x-bzip2", headers=_REPO_NO_CACHE)
+        if rel == "CydiaIcon.png":
+            return FileResponse(REPO_ICON, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
         if len(parts) == 2 and parts[0] == "debs":
             target = cydia.deb_path(parts[1])
             if target is not None:

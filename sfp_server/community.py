@@ -158,7 +158,7 @@ def evaluate_achievements(storage: ServerStorage, account_id: int) -> dict[str, 
         return {"unlocked": [], "newly_unlocked": [], "catalog": list(ACHIEVEMENT_CATALOG), "unlocked_titles": []}
 
     daily = get_daily_status(storage, int(account_id))
-    streak = int(daily.get("streak") or 0)
+    streak = int(daily.get("streak_days") or 0)
     play_sec = int(metrics.get("playtime_seconds") or 0)
     saves_cnt = int(metrics.get("cloud_saves_count") or 0)
     purch_cnt = int(metrics.get("purchases_count") or 0)

@@ -22,6 +22,7 @@ MIGRATION_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("adhoc_gifts", ("id",)),
     ("in_game_messages", ("id",)),
     ("cloud_saves", ("id",)),
+    ("saved_towns", ("id",)),
     ("private_accounts", ("account_id",)),
     ("admin_users", ("id",)),
     ("admin_sessions", ("token_hash",)),
@@ -53,7 +54,7 @@ def migrate_sqlite_to_postgres(
     sqlite_path: Path,
     pg_url: str,
     *,
-    promote_admins: tuple[str, ...] = ("ty", "tydroid"),
+    promote_admins: tuple[str, ...] = (),
     master_username: str = "admin",
     master_password: str | None = None,
 ) -> dict[str, Any]:
@@ -125,6 +126,7 @@ def migrate_sqlite_to_postgres(
                 ("adhoc_gifts", "id"),
                 ("in_game_messages", "id"),
                 ("cloud_saves", "id"),
+                ("saved_towns", "id"),
                 ("private_accounts", "account_id"),
                 ("admin_users", "id"),
                 ("store_purchases", "id"),
@@ -188,7 +190,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sqlite-path", type=Path, default=REPO_ROOT / "data" / "sfp_server.db")
     ap.add_argument("--pg-url", default="")
-    ap.add_argument("--promote-admin", action="append", default=["ty", "tydroid"])
+    ap.add_argument("--promote-admin", action="append", default=[], help="Private account to make an admin (repeatable)")
     ap.add_argument("--master-user", default="admin")
     ap.add_argument("--master-password", default="")
     ap.add_argument("--write-creds-file", type=Path, default=REPO_ROOT / ".admin_master_credentials.txt")

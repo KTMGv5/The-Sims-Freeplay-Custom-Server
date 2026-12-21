@@ -299,13 +299,14 @@ def list_save_snapshots(
         if clean_slot and not p.name.startswith(f"{clean_slot}_"):
             continue
         st = p.stat()
-        parts = p.stem.split("_", 3)
+        # <slot>_<unix time>_<label>_<random>; slot and label may contain "_" themselves
+        m = re.match(r"(.+?)_(\d{9,})_(.+)_[0-9a-f]{6}$", p.stem)
         items.append(
             {
                 "filename": p.name,
-                "slot_key": parts[0] if len(parts) >= 1 else "",
-                "created_at": int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else int(st.st_mtime),
-                "label": parts[2] if len(parts) >= 3 else "manual",
+                "slot_key": m.group(1) if m else p.stem.split("_", 1)[0],
+                "created_at": int(m.group(2)) if m else int(st.st_mtime),
+                "label": m.group(3) if m else "manual",
                 "size_bytes": int(st.st_size),
             }
         )

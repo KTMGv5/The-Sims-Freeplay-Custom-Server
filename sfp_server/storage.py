@@ -1787,8 +1787,12 @@ class ServerStorage:
             if row is not None:
                 user_lower = str(row["username_lower"])
                 self._conn.execute(
-                    "UPDATE cloudcell_members SET client_key = 'deleted:' || member_id || ':' || ? WHERE client_key = ?",
-                    (user_lower, f"private_account:{user_lower}"),
+                    "UPDATE cloudcell_members SET client_key = 'deleted:' || member_id || ':' || ? WHERE client_key IN (?, ?)",
+                    (
+                        user_lower,
+                        f"private_account:{user_lower}",
+                        f"private_account:{row['member_id']}:{user_lower}",
+                    ),
                 )
             self._conn.execute(
                 "DELETE FROM store_purchases WHERE account_id = ?", (account_id,)

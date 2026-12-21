@@ -864,7 +864,7 @@ def _read_manifest_meta(manifest_path: Path) -> tuple[int, list[str]]:
     off, _ot, nxt = doc.obj_bounds(arr_oid)
     et, cnt = struct.unpack_from("<II", doc.data, off)
     if cnt == 0:
-        return raw_v3, 0
+        return cur_id, []
     si = et >> 16
     stride = (nxt - (off + 8)) // cnt
     names = [str(doc.read_fields_at(si, off + 8 + i * stride)["name"]) for i in range(cnt)]

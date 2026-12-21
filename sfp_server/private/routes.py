@@ -1125,7 +1125,7 @@ def create_private_router(
 
       <div class="step">
         <h2>Older Devices (iOS 5.1.1 – 7.1.2)</h2>
-        <p>The legacy tweak only supports the home-server setup below (DNS + certificate), not the public server.</p>
+        <p>One package for the whole tweak. It connects to the public server by itself: no DNS change or certificate needed. To use another server, tap <b>SFP</b> &rarr; <b>Change Server</b>.</p>
         {legacy_deb_btn}
       </div>
     </div>

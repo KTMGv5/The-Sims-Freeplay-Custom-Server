@@ -43,14 +43,14 @@ fi
 
 # 2. Ensure data/vpn/config.json exists (generates secure defaults via the server storage if missing)
 if [ ! -f "$CFG_JSON" ]; then
-  echo "[2/5] Initializing default VPN configuration in SQLite & $CFG_JSON..."
+  echo "[2/5] Initializing default VPN configuration in the server database & $CFG_JSON..."
   "$PROJECT_ROOT/.venv/bin/python" - <<PY
 from sfp_server.config import ServerSettings
 from sfp_server.storage import ServerStorage
 from sfp_server.vpn.routes import load_vpn_config
 cfg = ServerSettings()
 cfg.ensure_dirs()
-st = ServerStorage(cfg.db_path)
+st = ServerStorage(cfg.db_path, database_url=cfg.database_url)
 load_vpn_config(cfg, st)
 st.close()
 PY

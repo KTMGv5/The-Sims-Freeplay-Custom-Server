@@ -39,10 +39,15 @@ if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
   shift
 fi
 if [ -z "$LAN_IP" ]; then
-  for _attempt in $(seq 1 30); do
+  # After a cold boot the router can take about a minute to hand out an address, and the DNS
+  # listener cannot start without it.
+  for _attempt in $(seq 1 180); do
     LAN_IP="$(detect_lan_ip || true)"
     if [ -n "$LAN_IP" ]; then
       break
+    fi
+    if [ "$_attempt" = 1 ]; then
+      echo "[init] Waiting for the network (up to 3 minutes)..."
     fi
     sleep 1
   done

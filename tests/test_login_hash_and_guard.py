@@ -12,20 +12,11 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.private.guard import SlidingWindowLimiter, UpdateNotifier, parse_version, read_deb_version
 from sfp_server.storage import login_prehash, redact_secret_json_fields
+from tests.conftest import make_settings
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def _cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
 
 
 def _write_deb(path: Path, version: str) -> None:
@@ -67,7 +58,7 @@ def test_prehash_matches_an_independent_pbkdf2(tmp_path: Path) -> None:
 
 
 def test_hashed_login_register_and_legacy_upgrade(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     app = create_app(cfg)
     with TestClient(app) as client:
         storage = app.state.storage if hasattr(app.state, "storage") else None
@@ -110,7 +101,7 @@ def test_hashed_login_register_and_legacy_upgrade(tmp_path: Path) -> None:
 
 
 def test_failed_logins_and_signups_are_rate_limited(tmp_path: Path) -> None:
-    with TestClient(create_app(_cfg(tmp_path))) as client:
+    with TestClient(create_app(make_settings(tmp_path))) as client:
         assert client.post("/private/register", json={"username": "Dave", "password": "right-pass"}).json()["ok"]
         for _ in range(10):
             assert client.post("/private/login", json={"username": "Dave", "password": "wrong"}).status_code == 200
@@ -139,13 +130,13 @@ def test_passwords_are_never_written_to_the_traffic_log(tmp_path: Path) -> None:
         b'{"username":"a","password":"REDACTED","x":1}'
     )
     assert redact_secret_json_fields(b'{"password_prehash":"abc') == b'{"password_prehash":"REDACTED'
-    app = create_app(_cfg(tmp_path))
+    app = create_app(make_settings(tmp_path))
     with TestClient(app) as client:
         client.post("/private/register", json={"username": "Erin", "password": "TopSecret99"})
         client.post("/private/login", json={"username": "Erin", "password": "TopSecret99"})
         from sfp_server.storage import ServerStorage
 
-        storage = app.state.storage if hasattr(app.state, "storage") else ServerStorage(_cfg(tmp_path).db_path)
+        storage = app.state.storage if hasattr(app.state, "storage") else ServerStorage(make_settings(tmp_path).db_path)
         rows = storage.recent_traffic(limit=50)
     hexes = " ".join(str(r.get("req_hex") or "") for r in rows)
     assert rows and b"TopSecret99".hex() not in hexes
@@ -170,7 +161,7 @@ def test_update_prompt_for_outdated_2x_tweaks(tmp_path: Path) -> None:
     assert n.announcement_for(7) is None  # at most once per repeat window
 
     # End to end: /private/world records the version, /private/me carries the prompt
-    with TestClient(create_app(_cfg(tmp_path))) as client:
+    with TestClient(create_app(make_settings(tmp_path))) as client:
         tok = client.post("/private/register", json={"username": "Finn", "password": "pass1234"}).json()["account"][
             "auth_token"
         ]
@@ -200,7 +191,7 @@ def test_rolling_backups_are_mirrored_and_pruned(tmp_path: Path) -> None:
     from sfp_server.storage import ServerStorage
 
     mirror = tmp_path / "other-disk" / "sfp-backups"
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     cfg.rolling_backup_mirror_dir = str(mirror)
     cfg.rolling_backup_mirror_keep = 2
     cfg.ensure_dirs()

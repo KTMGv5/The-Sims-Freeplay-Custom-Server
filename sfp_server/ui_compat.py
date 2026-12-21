@@ -14,7 +14,7 @@ _FIREFOX_VER_RE = re.compile(r"Firefox/(\d+)", re.I)
 _SAFARI_VER_RE = re.compile(r"Version/(\d+)", re.I)
 _TRIDENT_RE = re.compile(r"(?:MSIE\s|Trident/)", re.I)
 
-# Pure-ES5 bootstrap injected/used in <head> across /admin, /vpn, and /tweak
+# Pure-ES5 <head> bootstrap for /tweak. /admin (ui.html) and /vpn (portal.html) carry their own copies.
 UI_HEAD_BOOTSTRAP_SCRIPT = """<script>
 (function() {
   var doc = document.documentElement;
@@ -136,7 +136,7 @@ def detect_client_profile(user_agent: str, ui_override: str | None = None) -> di
             fm = _FIREFOX_VER_RE.search(ua)
             if fm and int(fm.group(1)) < 63:
                 legacy = True
-            elif not cm and "Edg" not in ua and not _ANDROID_RE.search(ua):
+            elif not cm and "Edg" not in ua and platform != "android":
                 sm = _SAFARI_VER_RE.search(ua)
                 if sm and int(sm.group(1)) < 12:
                     legacy = True
@@ -161,7 +161,7 @@ def apply_ui_classes(
     user_agent: str,
     ui_override: str | None = None,
 ) -> str:
-    """Inject server-detected UI mode and platform attributes onto `<html lang=\"en\">`."""
+    """Inject server-detected UI mode and platform attributes onto `<html lang="en">`."""
     prof = detect_client_profile(user_agent, ui_override)
     attrs = (
         f'<html lang="en" class="{prof["html_class"]}" '

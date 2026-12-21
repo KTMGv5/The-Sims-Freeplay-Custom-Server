@@ -13,14 +13,12 @@ import bz2
 import email.utils
 import gzip
 import hashlib
-import io
 import re
-import tarfile
 import threading
 from pathlib import Path
 from urllib.parse import quote
 
-from .guard import _ar_members
+from .guard import read_deb_control
 
 # Served as debs/<name>; sfp-private.deb is a compat copy of Core and is left out so the
 # repo never lists com.sfp.private.core twice.
@@ -30,26 +28,8 @@ REPO_DEBS = ("sfp-private-core.deb", "sfp-private-addons.deb", "sfp-private-ios5
 REPO_ICON = Path(__file__).resolve().parent / "static" / "CydiaIcon.png"
 
 CORE_PACKAGE = "com.sfp.private.core"
-LEGACY_PACKAGE = "com.sfp.private.legacy"
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](:\d{1,5})?$")
-
-
-def read_deb_control(raw: bytes) -> str:
-    """The control file of a .deb ("" if it has none)."""
-    for name, data in _ar_members(raw) or ():
-        if not name.startswith("control.tar"):
-            continue
-        try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
-                for member in tf.getmembers():
-                    if member.name.lstrip("./") == "control" and member.isfile():
-                        fh = tf.extractfile(member)
-                        return fh.read().decode("utf-8", "replace") if fh else ""
-        except (tarfile.TarError, EOFError, OSError, ValueError):
-            return ""
-        return ""
-    return ""
 
 
 def repo_url_for_host(host_header: str, fallback_host: str) -> str:

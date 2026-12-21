@@ -1,14 +1,11 @@
 """The v119 iPhone package: load command insertion and IPA packing."""
 import plistlib
 import struct
-import sys
 import zipfile
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import build_modern_ipa as ipa  # noqa: E402
+from tools import build_modern_ipa as ipa
 
 
 def macho(crypt: int = 0, text_at: int = 0x400) -> bytes:

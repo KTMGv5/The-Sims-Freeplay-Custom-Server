@@ -174,7 +174,6 @@ def _write_zip_entry(
     *,
     filename: str,
     raw_bytes: bytes | None = None,
-    src_zip: zipfile.ZipFile | None = None,
     src_info: zipfile.ZipInfo | None = None,
     compress_type: int = zipfile.ZIP_DEFLATED,
     compressed_payload: bytes | None = None,
@@ -187,11 +186,7 @@ def _write_zip_entry(
         payload = compressed_payload
         crc = crc32_val & 0xFFFFFFFF
     else:
-        if raw_bytes is None:
-            assert src_zip is not None and src_info is not None
-            with src_zip.open(src_info, "r") as zf_in:
-                raw_bytes = zf_in.read()
-            compress_type = src_info.compress_type
+        assert raw_bytes is not None
 
         # Keep resources.arsc and existing stored entries uncompressed & aligned cleanly
         if filename == "resources.arsc":
@@ -218,7 +213,7 @@ def _write_zip_entry(
             pad_len = align - rem
     extra = b"\x00" * pad_len
 
-    # Preserve DOS timestamps or use deterministic 2020-01-01 00:00:00
+    # Preserve DOS timestamps or use deterministic 2024-01-01 00:00:00
     if src_info is not None:
         dt = src_info.date_time
         dos_time = (dt[3] << 11) | (dt[4] << 5) | (dt[5] // 2)
@@ -284,8 +279,6 @@ def _chunked_sha256_digests_from_streams(
 
     def digest_buffer(buf: bytes) -> None:
         nonlocal total_chunks
-        if not buf:
-            return
         pos = 0
         while pos < len(buf):
             chunk = buf[pos : pos + _CHUNK_SIZE]
@@ -303,12 +296,7 @@ def _chunked_sha256_digests_from_streams(
             chunk = fh.read(min(_CHUNK_SIZE, remaining))
             if not chunk:
                 break
-            h = hashlib.sha256()
-            h.update(b"\xa5")
-            h.update(struct.pack("<I", len(chunk)))
-            h.update(chunk)
-            chunk_digests.extend(h.digest())
-            total_chunks += 1
+            digest_buffer(chunk)
             remaining -= len(chunk)
 
     digest_buffer(cd_bytes)
@@ -372,7 +360,7 @@ def sign_apk_v1_v2(
     key: rsa.RSAPrivateKey,
     cert: x509.Certificate,
 ) -> None:
-    """Zipalign (4B / 4KB `.so`) and sign `input_apk` with APK v1 + v2 into `output_apk`."""
+    """Zipalign (4B / 16KB `.so`) and sign `input_apk` with APK v1 + v2 into `output_apk`."""
     output_apk.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = output_apk.with_suffix(".apk.tmp")
 

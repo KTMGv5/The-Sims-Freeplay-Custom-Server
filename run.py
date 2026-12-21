@@ -259,7 +259,7 @@ def main() -> None:
 
     p_ca = sub.add_parser("init-ca", help="Generate Root CA, iOS .mobileconfig, and optional host certs")
     p_ca.add_argument("--certs-dir", default=None)
-    p_ca.add_argument("--pre-mint", action="store_true", help="Pre-generate leaf certs for all 29 game domains")
+    p_ca.add_argument("--pre-mint", action="store_true", help="Pre-generate leaf certs for all game domains")
 
     p_assets = sub.add_parser("check-assets", help="Inspect expected <md5>.bin DLC pack names and verify installed packs")
     p_assets.add_argument("--assets-dir", default=None)

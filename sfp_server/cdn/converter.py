@@ -21,7 +21,6 @@ Supports:
 
 from __future__ import annotations
 
-import array
 import ctypes
 import io
 import lzma
@@ -38,6 +37,8 @@ from PIL import Image
 from sfp_server.cdn.sbin import (
     _OT1_FIELD_SIZES,
     SBIN_V4_UNCOMPRESSED_BARG_PREFIX,
+    _chunk_strings,
+    _pack_strings,
     parse_sba_texture,
     parse_sbin_chunks,
     serialize_sbin,
@@ -50,9 +51,6 @@ ARC0_MAGIC = b"ARC0"
 # Verified M3G Image2D format codes in SIMS3_UNIVERSAL v5.26.1 (0xc9bba4, 0xc9d2e4, 0xd47100)
 M3G_FMT_RGB888 = 0x63
 M3G_FMT_RGBA8888 = 0x64
-M3G_FMT_RGB565 = 0x65
-M3G_FMT_RGBA5551 = 0x66
-M3G_FMT_RGBA4444 = 0x67
 M3G_FMT_PVRTC_RGB4 = 0x7C
 M3G_FMT_PVRTC_RGBA4 = 0x7D
 
@@ -189,8 +187,7 @@ def decode_sba_to_pil(sba_bytes: bytes) -> Image.Image:
 def _classify_alpha(img: Image.Image) -> Literal["opaque", "binary", "smooth"]:
     """Inspect the alpha channel of an RGBA image to pick the optimal pixel format."""
     alpha_band = img.getchannel("A")
-    amin, amax = alpha_band.getextrema()
-    if amin == 255:
+    if alpha_band.getextrema()[0] == 255:
         return "opaque"
     # Check whether every pixel is strictly 0 or 255 (1-bit cutout alpha)
     alpha_bytes = alpha_band.tobytes()
@@ -207,43 +204,6 @@ def _pack_mip_pixels(img: Image.Image, fmt: int) -> bytes:
         return img.convert("RGB").tobytes()
     if fmt == M3G_FMT_RGBA8888:
         return img.tobytes()
-
-    rgba = img.tobytes()
-    r = rgba[0::4]
-    g = rgba[1::4]
-    b = rgba[2::4]
-
-    if fmt == M3G_FMT_RGB565:
-        # GL_UNSIGNED_SHORT_5_6_5 (little-endian u16): R5 G6 B5
-        arr = array.array(
-            "H",
-            (((rv & 0xF8) << 8) | ((gv & 0xFC) << 3) | (bv >> 3) for rv, gv, bv in zip(r, g, b)),
-        )
-        return arr.tobytes()
-
-    a = rgba[3::4]
-    if fmt == M3G_FMT_RGBA5551:
-        # GL_UNSIGNED_SHORT_5_5_5_1 (little-endian u16): R5 G5 B5 A1
-        arr = array.array(
-            "H",
-            (
-                ((rv & 0xF8) << 8) | ((gv & 0xF8) << 3) | ((bv & 0xF8) >> 2) | (1 if av >= 128 else 0)
-                for rv, gv, bv, av in zip(r, g, b, a)
-            ),
-        )
-        return arr.tobytes()
-
-    if fmt == M3G_FMT_RGBA4444:
-        # GL_UNSIGNED_SHORT_4_4_4_4 (little-endian u16): R4 G4 B4 A4
-        arr = array.array(
-            "H",
-            (
-                ((rv & 0xF0) << 8) | ((gv & 0xF0) << 4) | (bv & 0xF0) | (av >> 4)
-                for rv, gv, bv, av in zip(r, g, b, a)
-            ),
-        )
-        return arr.tobytes()
-
     raise ValueError(f"Unsupported M3G target format: 0x{fmt:02x}")
 
 
@@ -588,10 +548,7 @@ def convert_texturepack_v4_to_v3(
         return data
 
     ch = {c.tag: c.payload for c in chunks}
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     ohdr = ch[b"OHDR"]
     data_buf = ch[b"DATA"]
     bulk_buf = ch[b"BULK"]
@@ -889,19 +846,7 @@ def convert_texturepack_v4_to_v3(
 
     enum_bytes = struct.pack("<II", s_cf, enum_oid)
 
-    # CHDR & CDAT
-    cdat_buf = bytearray()
-    chdr_buf = bytearray()
-    for s in str_list:
-        raw_s = s.encode("utf-8")
-        off = len(cdat_buf)
-        cdat_buf.extend(raw_s)
-        cdat_buf.append(0)
-        chdr_buf.extend(struct.pack("<II", off, len(raw_s)))
-    rem = len(cdat_buf) % 4
-    if rem:
-        cdat_buf.extend(b"\x00" * (4 - rem))
-
+    chdr_bytes, cdat_bytes = _pack_strings(str_list)
     ohdr_bytes = b"".join(struct.pack("<I", v) for v in out_ohdr)
     bulk_bytes = b"".join(struct.pack("<II", o, s) for o, s in out_bulk)
 
@@ -913,8 +858,8 @@ def convert_texturepack_v4_to_v3(
             (b"FIEL", fiel_bytes),
             (b"OHDR", ohdr_bytes),
             (b"DATA", bytes(out_data)),
-            (b"CHDR", bytes(chdr_buf)),
-            (b"CDAT", bytes(cdat_buf)),
+            (b"CHDR", chdr_bytes),
+            (b"CDAT", cdat_bytes),
             (b"BULK", bulk_bytes),
             (b"ALGN", b""),
             (b"BARG", bytes(out_barg)),
@@ -928,10 +873,7 @@ def extract_v3_texturepack_sprite(tp_v3_bytes: bytes, sprite_name: str) -> Image
     if ver != 3:
         raise ValueError(f"Expected SBIN v3 TexturePack, got v{ver}")
     ch = {c.tag: c.payload for c in chunks}
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     ohdr, data_buf, bulk_buf, barg_buf = ch[b"OHDR"], ch[b"DATA"], ch[b"BULK"], ch[b"BARG"]
     obj0_off = struct.unpack_from("<I", ohdr, 0)[0] >> 3
     fc = struct.unpack_from("<H", data_buf, obj0_off)[0]
@@ -980,10 +922,7 @@ def extract_v4_texturepack_sprites(tp_v4_bytes: bytes, wanted_names: set[str]) -
     if ver != 4:
         raise ValueError(f"Expected SBIN v4 TexturePack, got v{ver}")
     ch = {c.tag: c.payload for c in chunks}
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     ohdr, data_buf, bulk_buf, barg_buf = ch[b"OHDR"], ch[b"DATA"], ch[b"BULK"], ch[b"BARG"]
     enums: dict[str, list[str]] = {}
     for name_i, obj_i in struct.iter_unpack("<II", ch.get(b"ENUM", b"")):
@@ -1071,14 +1010,9 @@ def build_silent_mp3(frames: int = 1250) -> bytes:
     return bytes(frame0) + silent_frame * (n_frames - 1)
 
 
-_ARC0_MAGIC = b"ARC0"
-
-
 def unpack_arc0_bar(raw: bytes) -> list[tuple[str, bytes]]:
     """Unpack an `ARC0` LZMA `.bar` archive (5.26.1 or v119) into `(name, payload)` tuples."""
-    import lzma
-
-    if len(raw) < 17 or raw[:4] != _ARC0_MAGIC:
+    if len(raw) < 17 or raw[:4] != ARC0_MAGIC:
         raise ValueError(f"Invalid ARC0 .bar header: {raw[:8]!r}")
     _comp_sz, uncomp_sz = struct.unpack_from("<II", raw, 4)
     props = raw[12:17]
@@ -1105,8 +1039,6 @@ def unpack_arc0_bar(raw: bytes) -> list[tuple[str, bytes]]:
 
 def pack_arc0_bar(entries: list[tuple[str, bytes]]) -> bytes:
     """Pack `(name, payload)` tuples into an LZMA `ARC0` `.bar` container with 4-byte alignment."""
-    import lzma
-
     dir_len = 4
     encoded: list[tuple[bytes, bytes]] = []
     for name, payload in entries:
@@ -1137,7 +1069,7 @@ def pack_arc0_bar(entries: list[tuple[str, bytes]]) -> bytes:
     alone = lzma.compress(uncomp, format=lzma.FORMAT_ALONE)
     props = alone[:5]
     stream = alone[13:]
-    return _ARC0_MAGIC + struct.pack("<II", len(props) + len(stream), len(uncomp)) + props + stream
+    return ARC0_MAGIC + struct.pack("<II", len(props) + len(stream), len(uncomp)) + props + stream
 
 
 def convert_v119_cas_bar_to_5261(bar_bytes: bytes, *, max_dim: int = 256) -> tuple[bytes, set[str]]:

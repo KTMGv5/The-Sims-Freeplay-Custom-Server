@@ -36,19 +36,7 @@ from sfp_server.proxy.gateway import _inject_forwarded_for, _is_public_passthrou
 from sfp_server.storage import ServerStorage
 from sfp_server.vpn.routes import is_local_or_vpn_client
 from tools.apk_signer import ensure_signing_keypair, sign_apk_v1_v2, verify_apk_v2_signature
-
-
-def _encode_strs(strs: list[str]) -> tuple[bytes, bytes]:
-    cdat = bytearray()
-    chdr = bytearray()
-    for s in strs:
-        raw = s.encode("utf-8")
-        chdr.extend(struct.pack("<II", len(cdat), len(raw)))
-        cdat.extend(raw)
-        cdat.append(0)
-    while len(cdat) % 4:
-        cdat.append(0)
-    return bytes(chdr), bytes(cdat)
+from tests.conftest import make_settings, sbin_strings
 
 
 def test_storage_wal_indexes_token_stripping_and_password_rotation(tmp_path: Path) -> None:
@@ -98,11 +86,7 @@ def test_vpn_and_admin_fail_closed_and_no_store_headers(tmp_path: Path) -> None:
     assert is_local_or_vpn_client("127.0.0.1") is True
     assert is_local_or_vpn_client("8.8.8.8") is False
 
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-    )
+    cfg = make_settings(tmp_path)
     app = create_app(cfg)
 
     with TestClient(app) as local_client:
@@ -181,7 +165,7 @@ def test_v3_texturepack_armv7_alignment_and_strict_ot1_fail_closed() -> None:
         "mirror_x", "mirror_y", "repeat_texture", "Image", "format", "data",
         "width", "height", "Rectangle", "x", "y", "ui/test.png",
     ]
-    chdr, cdat = _encode_strs(strs)
+    chdr, cdat = sbin_strings(strs)
     s = {n: i for i, n in enumerate(strs)}
     stru = struct.pack("<HHH HHH HHH HHH", s["TexturePack"], 1, 2, s["Box"], 3, 19, s["Image"], 22, 4, s["Rectangle"], 26, 4)
     fiel = b"".join([
@@ -249,7 +233,7 @@ def test_v3_texturepack_armv7_alignment_and_strict_ot1_fail_closed() -> None:
 
     # 2) Strict ot==1 unknown ftype in _read_v119_texture_overrides fails closed -> None
     strs2 = ["", "extra_unknown_key"]
-    chdr2, cdat2 = _encode_strs(strs2)
+    chdr2, cdat2 = sbin_strings(strs2)
     ot1_bad = struct.pack("<HH HHHH I", 1, 16, 1, 0x0077, 12, 0, 0)
     sbin_bad = serialize_sbin(4, [
         (b"OHDR", struct.pack("<I", (0 << 3) | 1)),
@@ -314,7 +298,6 @@ def test_android_smali_and_ios_tweak_hardening_markers() -> None:
     tweak_dir = repo / "tweak"
     ios_core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
     ios_addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
-    ios_src = ios_core_src + "\n" + ios_addons_src
     assert "[[tx retain] autorelease]" in ios_core_src
     assert "[self setDelegate:nil]" in ios_core_src
     assert "status == 401" in ios_core_src

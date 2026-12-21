@@ -34,8 +34,8 @@ def is_postgres_url(database_url: str) -> bool:
     return u.startswith("postgresql://") or u.startswith("postgres://")
 
 
-def translate_qmark_sql(sql: str, *, escape_percent: bool = True) -> str:
-    """Translate SQLite ``?`` placeholders outside `'...'` literals to psycopg ``%s``."""
+def translate_qmark_sql(sql: str) -> str:
+    """Translate SQLite ``?`` placeholders outside `'...'` literals to psycopg ``%s`` (and escape ``%``)."""
     out: list[str] = []
     in_sq = False
     i = 0
@@ -55,7 +55,7 @@ def translate_qmark_sql(sql: str, *, escape_percent: bool = True) -> str:
             out.append("%s")
             i += 1
             continue
-        if escape_percent and ch == "%":
+        if ch == "%":
             out.append("%%")
             i += 1
             continue
@@ -129,22 +129,9 @@ class DBConnection:
         )
 
     def _ensure_pg(self) -> None:
-        if self.backend != "postgresql":
-            return
-        if self._conn is None or getattr(self._conn, "closed", False):
+        """Reconnect if the PostgreSQL connection is closed (psycopg also reports a broken one as closed)."""
+        if self.backend == "postgresql" and self._conn.closed:
             self._conn = self._connect_pg()
-            return
-        # Fast lightweight health ping when not already inside an explicit transaction
-        if not self._in_tx:
-            try:
-                if getattr(self._conn, "broken", False):
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
-                    self._conn = self._connect_pg()
-            except Exception:
-                self._conn = self._connect_pg()
 
     def __enter__(self) -> "DBConnection":
         self._ensure_pg()
@@ -163,7 +150,7 @@ class DBConnection:
         if self.backend == "sqlite":
             return self._conn.execute(sql, tuple(params))
 
-        pg_sql = translate_qmark_sql(sql, escape_percent=True)
+        pg_sql = translate_qmark_sql(sql)
         try:
             return self._conn.execute(pg_sql, tuple(params))
         except (psycopg.OperationalError, psycopg.InterfaceError):
@@ -182,7 +169,7 @@ class DBConnection:
         items = [tuple(p) for p in seq_of_params]
         if self.backend == "sqlite":
             return self._conn.executemany(sql, items)
-        pg_sql = translate_qmark_sql(sql, escape_percent=True)
+        pg_sql = translate_qmark_sql(sql)
         cur = self._conn.cursor()
         cur.executemany(pg_sql, items)
         return cur
@@ -195,17 +182,8 @@ class DBConnection:
         for stmt in translate_ddl_for_postgres(ddl_script):
             self._conn.execute(stmt)
 
-    def commit(self) -> None:
-        if self._conn is not None:
-            self._conn.commit()
-
-    def rollback(self) -> None:
-        if self._conn is not None:
-            self._conn.rollback()
-
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
+        self._conn.close()
 
     def table_columns(self, table_name: str) -> set[str]:
         clean = re.sub(r"[^a-zA-Z0-9_]", "", table_name)

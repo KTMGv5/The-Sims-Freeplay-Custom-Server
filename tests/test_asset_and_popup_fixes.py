@@ -32,19 +32,7 @@ from sfp_server.cdn.sbin import (
 )
 from sfp_server.config import ServerSettings
 from sfp_server.storage import ServerStorage
-
-
-def _build_str_table(strings: list[str]) -> tuple[bytes, bytes]:
-    cdat = bytearray()
-    chdr = bytearray()
-    for s in strings:
-        off = len(cdat)
-        raw = s.encode("utf-8")
-        cdat.extend(raw + b"\x00")
-        chdr.extend(struct.pack("<II", off, len(raw)))
-    while len(cdat) % 4:
-        cdat.append(0)
-    return bytes(chdr), bytes(cdat)
+from tests.conftest import sbin_strings
 
 
 def _build_synthetic_channelmap(keys: list[tuple[str, int, int, str]]) -> bytes:
@@ -55,7 +43,7 @@ def _build_synthetic_channelmap(keys: list[tuple[str, int, int, str]]) -> bytes:
         if pn not in strs:
             strs.append(pn)
     sidx = {s: i for i, s in enumerate(strs)}
-    chdr, cdat = _build_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
 
     stru = struct.pack("<HHH", sidx["AnimationChannel"], 0, 5)
     fiel = b"".join(
@@ -110,7 +98,7 @@ def _build_synthetic_animation(channels: list[tuple[str, int, int, int, str]]) -
         if pn not in strs:
             strs.append(pn)
     sidx = {s: i for i, s in enumerate(strs)}
-    chdr, cdat = _build_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
 
     stru = struct.pack("<HHHHHH", sidx["AnimationChannel"], 0, 5, sidx["InterleavedAnimationSource"], 5, 4)
     fiel = b"".join(

@@ -12,19 +12,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.private.cydia_repo import cydia_share_url, repo_url_for_host
+from tests.conftest import make_settings
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def _cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
 
 
 def _write_deb(path: Path, package: str, version: str, extra: str = "") -> bytes:
@@ -54,7 +45,7 @@ def _parse(text: str) -> dict[str, dict[str, str]]:
 
 
 def test_repo_lists_core_addons_and_legacy(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     core = _write_deb(cfg.tweak_dir / "sfp-private-core.deb", "com.sfp.private.core", "2.6.13",
                       "Depends: mobilesubstrate, firmware (>= 8.0)\n")
     _write_deb(cfg.tweak_dir / "sfp-private-addons.deb", "com.sfp.private.addons", "2.6.13")
@@ -101,14 +92,14 @@ def test_core_has_an_update_via_cydia_button() -> None:
 
 
 def test_repo_serves_a_logo(tmp_path: Path) -> None:
-    with TestClient(create_app(_cfg(tmp_path))) as client:
+    with TestClient(create_app(make_settings(tmp_path))) as client:
         r = client.get("/repo/./CydiaIcon.png")
         assert r.status_code == 200 and r.headers["content-type"] == "image/png"
         assert r.content.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_cydia_is_a_second_address_for_the_repo(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     core = _write_deb(cfg.tweak_dir / "sfp-private-core.deb", "com.sfp.private.core", "2.6.13")
     with TestClient(create_app(cfg)) as client:
         assert "/repo/" in client.get("/cydia").text

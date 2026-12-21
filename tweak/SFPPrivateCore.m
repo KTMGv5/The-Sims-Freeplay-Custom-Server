@@ -129,7 +129,6 @@ static SFPMSHookFunctionFn SFPResolveMSHookFunction(void) {
 static char kSFPRequestedProductIDsKey;
 static char kSFPCancelledRequestKey;
 static NSBundle *sSFPMainBundle = nil;
-static CFAbsoluteTime sSFPLaunchTime = 0.0;
 static BOOL sSFPLeanCacheConfigured = NO;
 static int sSFPEngineNCPU = 1;
 static uint64_t sSFPEnginePhysMem = 0;
@@ -1829,179 +1828,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
 @end
 
 // ============================================================================
-// Server Mod Catalog Browser (v2.4.0 · Material 3 · iOS 8+)
-// ============================================================================
-@interface SFPModCatalogViewController : UIViewController {
-@private
-    UIVisualEffectView *_blurView;
-    UIView *_shadowHost;
-    UIView *_cardView;
-    UIScrollView *_scrollView;
-    UILabel *_statusLabel;
-    NSMutableArray *_downloadURLs;
-}
-@end
-
-@implementation SFPModCatalogViewController
-- (void)dealloc {
-    [_blurView release]; _blurView = nil;
-    [_shadowHost release]; _shadowHost = nil;
-    [_cardView release]; _cardView = nil;
-    [_scrollView release]; _scrollView = nil;
-    [_statusLabel release]; _statusLabel = nil;
-    [_downloadURLs release]; _downloadURLs = nil;
-    [super dealloc];
-}
-- (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    _downloadURLs = [[NSMutableArray alloc] init];
-    self.view.backgroundColor = [UIColor clearColor];
-    _blurView = [SFPMaterialAddFrostedBackdrop(self.view, self, @selector(onDone)) retain];
-
-    CGFloat bw = self.view.bounds.size.width;
-    CGFloat bh = self.view.bounds.size.height;
-    CGFloat w = MIN(MAX(300.0f, bw - 32.0f), 620.0f);
-    CGFloat h = MIN(MAX(280.0f, bh - 26.0f), 492.0f);
-    CGFloat x = MAX(10.0f, (bw - w) * 0.5f);
-    CGFloat y = MAX(10.0f, (bh - h) * 0.5f);
-
-    _shadowHost = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
-    _shadowHost.backgroundColor = [UIColor clearColor];
-    SFPMaterialApplyShadow(_shadowHost, 22.0f, 0.55f, SFP_M3_RADIUS_SHEET);
-    [self.view addSubview:_shadowHost];
-
-    _cardView = [SFPMaterialMakeCard(CGRectMake(0.0f, 0.0f, w, h), SFP_M3_SURFACE_HEX, SFP_M3_RADIUS_SHEET, 0.14f) retain];
-    [_shadowHost addSubview:_cardView];
-    UIView *card = _cardView;
-    SFPMaterialAddHeaderWash(card, w, 60.0f);
-
-    UILabel *hdr = [[[UILabel alloc] initWithFrame:CGRectMake(18.0f, 16.0f, w - 76.0f, 26.0f)] autorelease];
-    hdr.backgroundColor = [UIColor clearColor];
-    hdr.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_HEX, 1.0f);
-    hdr.font = [UIFont boldSystemFontOfSize:17.0f];
-    hdr.adjustsFontSizeToFitWidth = YES;
-    hdr.text = @"Server Mod & Plugin Catalog";
-    [card addSubview:hdr];
-
-    [card addSubview:SFPMaterialMakeButton(@"\u2715",
-                                           CGRectMake(w - 50.0f, 13.0f, 34.0f, 34.0f),
-                                           SFPMaterialRoleNeutralTonal,
-                                           17.0f,
-                                           self,
-                                           @selector(onDone),
-                                           0)];
-
-    _scrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0f, 64.0f, w, h - 68.0f)];
-    _scrollView.backgroundColor = [UIColor clearColor];
-    [card addSubview:_scrollView];
-
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, 14.0f, w - 32.0f, 28.0f)];
-    _statusLabel.backgroundColor = [UIColor clearColor];
-    _statusLabel.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_VAR_HEX, 1.0f);
-    _statusLabel.font = [UIFont systemFontOfSize:12.5f];
-    _statusLabel.textAlignment = NSTextAlignmentCenter;
-    _statusLabel.text = @"Fetching plugin catalog from Private Server...";
-    [_scrollView addSubview:_statusLabel];
-
-    [self loadCatalog];
-}
-- (void)loadCatalog {
-    SFPPrivateManager *pm = [SFPPrivateManager shared];
-    NSString *tok = [pm authToken] ?: @"";
-    NSString *path = tok.length
-        ? [NSString stringWithFormat:@"/private/plugins?platform=ios&token=%@", tok]
-        : @"/private/plugins?platform=ios";
-    [pm requestPath:path method:@"GET" body:nil completion:^(NSDictionary *json, NSError *err) {
-        if (err || !SFPJsonBool(json, @"ok")) {
-            _statusLabel.text = @"Could not reach /private/plugins. Check server connection.";
-            return;
-        }
-        NSArray *plugins = [json objectForKey:@"plugins"];
-        if (![plugins isKindOfClass:[NSArray class]] || [plugins count] == 0) {
-            _statusLabel.text = @"No iOS plugins published on server yet.";
-            return;
-        }
-        [_statusLabel removeFromSuperview];
-        [_downloadURLs removeAllObjects];
-
-        NSMutableSet *installedIds = [NSMutableSet set];
-        for (NSDictionary *loc in [pm loadedPluginsInfo]) {
-            NSString *lid = [loc objectForKey:@"plugin_id"];
-            if (lid.length > 0) [installedIds addObject:lid];
-        }
-
-        CGFloat w = _scrollView.bounds.size.width;
-        CGFloat pad = 16.0f;
-        CGFloat innerW = w - pad * 2.0f;
-        CGFloat cy = 6.0f;
-        for (NSDictionary *p in plugins) {
-            if (![p isKindOfClass:[NSDictionary class]]) continue;
-            NSString *pid = SFPJsonStr(p, @"plugin_id", @"");
-            NSString *name = SFPJsonStr(p, @"name", pid);
-            NSString *ver = SFPJsonStr(p, @"version", @SFP_TWEAK_VERSION);
-            NSString *reqRole = SFPJsonStr(p, @"required_role", @"player");
-            NSString *desc = SFPJsonStr(p, @"description", @"");
-            NSString *dlPath = SFPJsonStr(p, @"download_url", @"");
-            BOOL allowed = SFPJsonBool(p, @"allowed");
-            BOOL installed = [installedIds containsObject:pid];
-            NSInteger sizeKB = SFPJsonInt(p, @"size_bytes", 0) / 1024;
-
-            UIView *rowCard = SFPMaterialMakeCard(CGRectMake(pad, cy, innerW, 80.0f), SFP_M3_CONTAINER_HEX, SFP_M3_RADIUS_CARD, 0.08f);
-            UILabel *tLbl = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 8.0f, innerW - 122.0f, 19.0f)];
-            tLbl.backgroundColor = [UIColor clearColor];
-            tLbl.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_HEX, 1.0f);
-            tLbl.font = [UIFont boldSystemFontOfSize:13.0f];
-            tLbl.adjustsFontSizeToFitWidth = YES;
-            tLbl.text = [NSString stringWithFormat:@"%@ · v%@ (%ld KB)", name, ver, (long)MAX(1, sizeKB)];
-            [rowCard addSubview:tLbl];
-            [tLbl release];
-
-            UILabel *dLbl = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 29.0f, innerW - 122.0f, 44.0f)];
-            dLbl.backgroundColor = [UIColor clearColor];
-            dLbl.textColor = SFPColorFromHex(SFP_M3_ON_SURFACE_VAR_HEX, 1.0f);
-            dLbl.font = [UIFont systemFontOfSize:11.0f];
-            dLbl.numberOfLines = 3;
-            dLbl.text = [NSString stringWithFormat:@"Role: %@+ · %@", reqRole, desc];
-            [rowCard addSubview:dLbl];
-            [dLbl release];
-
-            NSInteger idx = (NSInteger)[_downloadURLs count];
-            NSString *fullUrl = (dlPath.length > 0) ? [NSString stringWithFormat:@"%@%@", [pm serverURL], dlPath] : @"";
-            [_downloadURLs addObject:fullUrl];
-
-            NSString *btnTitle = installed ? @"Installed" : (allowed ? @"Get .deb" : [NSString stringWithFormat:@"%@+", [reqRole uppercaseString]]);
-            SFPMaterialRole btnRole = installed ? SFPMaterialRoleSecondaryTonal : (allowed ? SFPMaterialRolePrimaryTonal : SFPMaterialRoleNeutralTonal);
-            [rowCard addSubview:SFPMaterialMakeButton(btnTitle,
-                                                      CGRectMake(innerW - 100.0f, 22.0f, 88.0f, 36.0f),
-                                                      btnRole,
-                                                      18.0f,
-                                                      self,
-                                                      @selector(onDownloadPlugin:),
-                                                      idx)];
-            [_scrollView addSubview:rowCard];
-            cy += 88.0f;
-        }
-        _scrollView.contentSize = CGSizeMake(w, cy + 8.0f);
-    }];
-}
-- (void)onDownloadPlugin:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || idx >= (NSInteger)[_downloadURLs count]) return;
-    NSString *urlStr = [_downloadURLs objectAtIndex:(NSUInteger)idx];
-    if (urlStr.length == 0) return;
-    NSURL *u = [NSURL URLWithString:urlStr];
-    if (u) {
-        [[UIApplication sharedApplication] openURL:u];
-    }
-}
-- (void)onDone {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-@end
-
-// ============================================================================
 // Native In-Game Control Panel (Material 3 · Core + Dynamic Addon Sections)
 // ============================================================================
 @interface SFPControlPanelViewController : UIViewController {
@@ -2016,7 +1842,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     UISwitch *_diagSwitch;
     CGFloat _rewardsContentH;
     CGFloat _accountContentH;
-    NSInteger _activeTab;
 
     UILabel *_avatarLabel;
     UILabel *_infoLabel;
@@ -2025,7 +1850,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
     UILabel *_serverValueLabel;
     UILabel *_rewardStatusLabel;
     UILabel *_verFootLabel;
-    NSMutableArray *_pluginButtonIds;
     BOOL _redeeming;
 }
 @end
@@ -2033,7 +1857,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
 @implementation SFPControlPanelViewController
 - (void)releaseViews {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [_pluginButtonIds release]; _pluginButtonIds = nil;
     [_blurView release]; _blurView = nil;
     [_shadowHost release]; _shadowHost = nil;
     [_cardView release]; _cardView = nil;
@@ -2095,7 +1918,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
 
 - (void)selectTab:(NSInteger)tabIdx {
     if (tabIdx < 0 || tabIdx > 1) tabIdx = 0;
-    _activeTab = tabIdx;
     for (NSUInteger i = 0; i < [_tabButtons count]; i++) {
         UIButton *tb = [_tabButtons objectAtIndex:i];
         BOOL sel = ((NSInteger)i == tabIdx);
@@ -2600,36 +2422,6 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
         }
     }];
 }
-- (void)onOpenModCatalog {
-    SFPModCatalogViewController *cat = [[SFPModCatalogViewController alloc] init];
-    cat.modalPresentationStyle = UIModalPresentationOverFullScreen;
-    cat.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-    [self presentViewController:cat animated:YES completion:nil];
-    [cat release];
-}
-
-- (void)onTogglePluginButton:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || idx >= (NSInteger)[_pluginButtonIds count]) return;
-    NSString *pid = [_pluginButtonIds objectAtIndex:(NSUInteger)idx];
-    SFPPrivateManager *m = [SFPPrivateManager shared];
-    BOOL next = ![m isPluginEnabled:pid];
-    [m setPluginId:pid enabled:next];
-    [sender setTitle:(next ? @"Enabled" : @"Disabled") forState:UIControlStateNormal];
-    SFPMaterialStyleButton(sender, next ? SFPMaterialRolePrimaryTonal : SFPMaterialRoleNeutralTonal, 17.0f);
-    if (_rewardStatusLabel) {
-        _rewardStatusLabel.text = [NSString stringWithFormat:@"Plugin %@ %@ (relaunch applies dylib changes).", pid, next ? @"enabled" : @"disabled"];
-    }
-}
-
-- (void)onResetPluginButton:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || idx >= (NSInteger)[_pluginButtonIds count]) return;
-    NSString *pid = [_pluginButtonIds objectAtIndex:(NSUInteger)idx];
-    [[SFPPrivateManager shared] resetPluginCrashStrike:pid];
-    SFPShowAlert(@"Plugin Quarantine Reset", [NSString stringWithFormat:@"%@ strikes cleared. Force-close and relaunch the game to load it.", pid]);
-}
-
 - (void)onLogout {
     [[SFPPrivateManager shared] logout];
     [self updateInfoText];
@@ -3688,7 +3480,6 @@ static BOOL sSFPDiagAskShowing = NO;
         });
     });
 }
-
 
 - (void)uploadNextCrashItemAtIndex:(NSUInteger)idx items:(NSArray *)items uploadedCount:(NSInteger)uploadedCount hadFailure:(BOOL)hadFailure {
     if (idx >= items.count) {
@@ -5648,7 +5439,6 @@ static void SFPPrivateCoreInitialize(void) {
         return;
     }
     setenv("SFP_PRIVATE_CORE_LOADED", "1", 1);
-    sSFPLaunchTime = CFAbsoluteTimeGetCurrent();
     SFPInitHardwareCaps();
 
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];

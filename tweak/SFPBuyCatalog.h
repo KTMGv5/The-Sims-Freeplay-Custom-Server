@@ -708,11 +708,3 @@ static void SFPBuyCatalogPostVisible(BOOL visible, int32_t gen) {
         [[SFPBuyCatalogView shared] setListVisible:visible gen:gen];
     });
 }
-
-// Main thread (Core panel switch -> SFPNativeBuyCatalogChanged). Takes effect on the next
-// category open; turning it off hides the overlay right away.
-static void SFPSetNativeBuyCatalogEnabled(BOOL on) {
-    sSFPBuyCatalogOn = on;
-    OSMemoryBarrier();
-    [[SFPBuyCatalogView shared] updateShown];
-}

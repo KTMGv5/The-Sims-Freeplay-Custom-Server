@@ -270,7 +270,6 @@ def _extract_token(
 
 
 _ROLE_RANK: dict[str, int] = {"player": 0, "dev": 1, "admin": 2}
-_SAFE_PLUGIN_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}\.(deb|dylib|apk)$")
 
 
 def _account_role(acct: dict[str, Any] | None) -> str:
@@ -296,6 +295,25 @@ def _dev_required_response(message: str = "Developer or Admin role required.") -
         status_code=403,
         content={"ok": False, "error": "dev_role_required", "message": message},
     )
+
+
+def _built_size(path: Path, unit: int) -> float | None:
+    """Size of a downloadable build in units of `unit` bytes, None if it is not there."""
+    try:
+        return round(path.stat().st_size / unit, 1)
+    except OSError:
+        return None
+
+
+def _html_page(request: Request, text: str) -> Response:
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            content=b"",
+            media_type="text/html",
+            headers={"Content-Length": str(len(text.encode("utf-8")))},
+        )
+    return HTMLResponse(content=text)
 
 
 # Public community server the clients connect to by default (tweak/SFPPrivateCore.m,
@@ -622,10 +640,9 @@ def create_private_router(
         if not _has_min_role(acct, "dev"):
             return _dev_required_response("Dev Lab telemetry requires Developer or Admin role.")
         payload = body.model_dump()
-        if acct is not None:
-            payload["account_id"] = payload.get("account_id") or int(acct["account_id"])
-            payload["member_id"] = payload.get("member_id") or acct.get("member_id")
-            payload["username"] = payload.get("username") or str(acct["username"])
+        payload["account_id"] = payload.get("account_id") or int(acct["account_id"])
+        payload["member_id"] = payload.get("member_id") or acct.get("member_id")
+        payload["username"] = payload.get("username") or str(acct["username"])
         dev_key = (
             body.device_id.strip()
             or (f"member:{payload['member_id']}" if payload.get("member_id") else "")
@@ -942,88 +959,47 @@ def create_private_router(
     @router.api_route("/tweak/", methods=["GET", "HEAD"], response_model=None)
     @router.api_route("/install", methods=["GET", "HEAD"], response_model=None)
     async def tweak_setup_page(request: Request, ui: str | None = None) -> Response:
-        core_deb_ready = False
-        core_deb_kb = 0.0
-        for cand in ("sfp-private-core.deb", "sfp-private.deb"):
-            try:
-                st = (cfg.tweak_dir / cand).stat()
-                core_deb_ready = True
-                core_deb_kb = round(st.st_size / 1024, 1)
-                break
-            except OSError:
-                pass
-        addons_deb_ready = False
-        addons_deb_kb = 0.0
-        try:
-            ast = (cfg.tweak_dir / "sfp-private-addons.deb").stat()
-            addons_deb_ready = True
-            addons_deb_kb = round(ast.st_size / 1024, 1)
-        except OSError:
-            pass
-        apk_ready = False
-        apk_mb = 0.0
-        try:
-            apk_st = (cfg.data_dir / "android" / "sfp-v119-private.apk").stat()
-            apk_ready = True
-            apk_mb = round(apk_st.st_size / (1024 * 1024), 1)
-        except OSError:
-            pass
+        kb, mb = 1024, 1024 * 1024
+        core_deb_kb = _built_size(cfg.tweak_dir / "sfp-private-core.deb", kb)
+        if core_deb_kb is None:
+            core_deb_kb = _built_size(cfg.tweak_dir / "sfp-private.deb", kb)
+        addons_deb_kb = _built_size(cfg.tweak_dir / "sfp-private-addons.deb", kb)
+        legacy_deb_kb = _built_size(cfg.tweak_dir / "sfp-private-ios5-7-legacy.deb", kb)
+        ipa_mb = _built_size(cfg.tweak_dir / "sfp-private-5261.ipa", mb)
+        lite_ipa_mb = _built_size(cfg.tweak_dir / "sfp-private-5261-lite.ipa", mb)
+        apk_mb = _built_size(cfg.data_dir / "android" / "sfp-v119-private.apk", mb)
         host_only = strip_host_port(request.headers.get("host") or "") or "your-server-ip"
         safe_host_html = html.escape(host_only, quote=True)
         repo_url = repo_url_for_host(request.headers.get("host", ""), PUBLIC_SERVER_HOST)
         safe_repo_html = html.escape(repo_url, quote=True)
         cydia_btn = (
             f'<a class="btn primary" href="{html.escape(cydia_share_url(repo_url), quote=True)}">Add to Cydia (auto updates)</a>'
-            if core_deb_ready
+            if core_deb_kb is not None
             else ""
         )
         core_deb_btn = (
             f'<a class="btn primary" href="/tweak/sfp-private-core.deb">1. Install Core (.deb · {core_deb_kb} KB)</a>'
-            if core_deb_ready
+            if core_deb_kb is not None
             else '<div class="warn">Core Tweak .deb not built yet — run <code>bash tweak/build.sh</code> on the server.</div>'
         )
         addons_deb_btn = (
             f'<a class="btn green" href="/tweak/sfp-private-addons.deb">2. Install Addons (.deb · {addons_deb_kb} KB)</a>'
-            if addons_deb_ready
+            if addons_deb_kb is not None
             else '<div class="warn">Addons .deb not built yet — run <code>bash tweak/build.sh</code> on the server.</div>'
         )
-        legacy_deb_ready = False
-        legacy_deb_kb = 0.0
-        try:
-            lst = (cfg.tweak_dir / "sfp-private-ios5-7-legacy.deb").stat()
-            legacy_deb_ready = True
-            legacy_deb_kb = round(lst.st_size / 1024, 1)
-        except OSError:
-            pass
         legacy_deb_btn = (
             f'<a class="btn slate" href="/tweak/sfp-private-ios5-7-legacy.deb">Legacy All-in-One Tweak (.deb · {legacy_deb_kb} KB · iOS 5.1.1–7.1.2)</a>'
-            if legacy_deb_ready
+            if legacy_deb_kb is not None
             else '<div class="warn">Legacy iOS 5–7 .deb not built yet — run <code>bash tweak/legacy/build_legacy.sh</code>.</div>'
         )
-        ipa_ready = False
-        ipa_mb = 0.0
-        try:
-            ipa_st = (cfg.tweak_dir / "sfp-private-5261.ipa").stat()
-            ipa_ready = True
-            ipa_mb = round(ipa_st.st_size / (1024 * 1024), 1)
-        except OSError:
-            pass
-        lite_ipa_ready = False
-        lite_ipa_mb = 0.0
-        try:
-            lite_st = (cfg.tweak_dir / "sfp-private-5261-lite.ipa").stat()
-            lite_ipa_ready = True
-            lite_ipa_mb = round(lite_st.st_size / (1024 * 1024), 1)
-        except OSError:
-            pass
         lite_ipa_btn = (
             f'<a class="btn slate" href="/tweak/sfp-private-5261-lite.ipa">Lite Modded IPA ({lite_ipa_mb} MB · low-memory devices)</a>'
-            if lite_ipa_ready
+            if lite_ipa_mb is not None
             else ""
         )
         ipa_btn = (
             f'<a class="btn slate" href="/tweak/sfp-private-5261.ipa">Full Modded IPA ({ipa_mb} MB)</a>'
-            if ipa_ready
+            if ipa_mb is not None
             else ""
         )
         ipa_btns = f"{lite_ipa_btn}\n        {ipa_btn}" if lite_ipa_btn else ipa_btn
@@ -1061,7 +1037,7 @@ def create_private_router(
         )
         apk_btn = (
             f'<a class="btn green" href="/tweak/sfp-v119-private.apk">Download Android APK ({apk_mb} MB)</a>'
-            if apk_ready
+            if apk_mb is not None
             else '<div class="warn">Android APK not placed in <code>data/android/sfp-v119-private.apk</code> yet.</div>'
         )
         page_html = f"""<!DOCTYPE html>
@@ -1180,15 +1156,7 @@ function pickSetupPlat(p) {{
 </body>
 </html>"""
         ua = request.headers.get("user-agent", "")
-        rendered = apply_ui_classes(page_html, ua, ui)
-        if request.method == "HEAD":
-            return Response(
-                status_code=200,
-                content=b"",
-                media_type="text/html",
-                headers={"Content-Length": str(len(rendered.encode("utf-8")))},
-            )
-        return HTMLResponse(content=rendered)
+        return _html_page(request, apply_ui_classes(page_html, ua, ui))
 
     @router.get("/private/plugins")
     async def list_private_plugins(
@@ -1228,20 +1196,12 @@ function pickSetupPlat(p) {{
     # ------------------------------------------------------------------
     @router.api_route("/community", methods=["GET", "HEAD"], response_model=None)
     async def community_hub_page(request: Request) -> Response:
-        html_str = render_community_hub_html(auth_enabled=cfg.admin_auth_enabled)
-        if request.method == "HEAD":
-            return Response(
-                status_code=200,
-                content=b"",
-                media_type="text/html",
-                headers={"Content-Length": str(len(html_str.encode("utf-8")))},
-            )
-        return HTMLResponse(content=html_str)
+        return _html_page(request, render_community_hub_html(auth_enabled=cfg.admin_auth_enabled))
 
     @router.get("/private/community/overview")
     async def private_community_overview() -> dict[str, Any]:
         active_ev = storage.get_active_community_event()
-        now = time.time() if "time" in globals() else __import__("time").time()
+        now = time.time()
         all_evs = storage.list_community_events(limit=20)
         upcoming = [e for e in all_evs if not e.get("active") and float(e.get("ends_at") or 0) > now]
         return {
@@ -1607,14 +1567,13 @@ function pickSetupPlat(p) {{
         acct = storage.get_private_account_by_token(tok)
         if acct is None:
             return _unauth_response()
-        import json as _json
 
         record = {
             "enabled": bool(body.enabled),
             "at": int(time.time()),
             "tweak_version": (body.tweak_version or "")[:32],
         }
-        storage.set_kv(f"diagnostics_consent:{int(acct['account_id'])}", _json.dumps(record))
+        storage.set_kv(f"diagnostics_consent:{int(acct['account_id'])}", json.dumps(record))
         removed = {"crash_reports": 0, "perf_logs": 0}
         if not body.enabled:
             removed = await asyncio.to_thread(

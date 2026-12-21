@@ -33,7 +33,7 @@ from sfp_server.cdn.game_tweaks import (
 )
 from sfp_server.cdn.homestore_opt import validate_v3_sbin_integrity
 from sfp_server.cdn.sbin import parse_sbin_chunks, serialize_sbin
-from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter, double_box, double_unbox
+from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter
 from sfp_server.cloudcell.save_compat import (
     ZBIN_MAGIC,
     ZBDS_MAGIC,
@@ -48,70 +48,10 @@ from sfp_server.cloudcell.sync import (
 )
 from sfp_server.config import ServerSettings
 from sfp_server.private.routes import PLAYTIME_REWARD_PACKS
+from tests.conftest import cc_sync, game_ipa_or_skip, game_segments, game_words, make_settings, pack_ot1_table
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BASE_SBINS_DIR = _REPO_ROOT / "data" / "base_sbins"
-
-
-def _make_settings(tmp_path: Path, **overrides) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        **overrides,
-    )
-
-
-def _cc_sync(
-    client: TestClient,
-    *,
-    member_id: int,
-    game_version: int,
-    subsyncs: list[tuple[int, int, int, bytes]],
-    client_strings: list[str],
-) -> tuple[int, list[bytes]]:
-    w = BinaryWriter()
-    w.write_u32(31)
-    w.write_u32(36)
-    w.write_u32(game_version)
-    w.write_u32(1)
-    for s in client_strings:
-        w.write_string(s)
-    w.write_u32(0)
-    w.write_u32(0)
-    w.write_u32(member_id)
-    for sid, ver, flag, payload in subsyncs:
-        w.write_u32(sid)
-        w.write_u32(ver)
-        w.write_u32(flag)
-        w.write_sub_blob(payload)
-
-    resp = client.post("/CC_Sync.php", content=double_box(w.to_bytes(), xor_seed=0x21))
-    assert resp.status_code == 200
-    r = BinaryReader(double_unbox(resp.content))
-    assert r.read_u32() == 1
-    _cfg_ver = r.read_u32()
-    out_mid = r.read_u32()
-    _b1 = r.read_bool()
-    _b2 = r.read_bool()
-    blobs = [r.read_sub_blob() for _ in subsyncs]
-    assert r.read_u32() == 0
-    assert r.eof()
-    return out_mid, blobs
-
-
-def _pack_ot1_table(fields: list[tuple[int, int, bytes]]) -> bytes:
-    """Build a valid `ot == 1` SBIN table (`(key_idx, ftype, val_bytes)`)."""
-    pos = 4
-    tbl = bytearray()
-    for k_idx, ft, val_bytes in fields:
-        voff = pos + 8
-        tbl.extend(struct.pack("<HHHH", k_idx, ft, voff, 0))
-        tbl.extend(val_bytes)
-        if (len(val_bytes) % 2) != 0:
-            tbl.append(0)
-        pos = len(tbl) + 4
-    return struct.pack("<HH", len(fields), pos) + bytes(tbl)
 
 
 def _build_minimal_v119_zbds_save(*, version: int = 6000) -> bytes:
@@ -137,7 +77,7 @@ def _build_minimal_v119_zbds_save(*, version: int = 6000) -> bytes:
     # oid 0: root
     add_obj(
         1,
-        _pack_ot1_table(
+        pack_ot1_table(
             [
                 (0, 5, struct.pack("<i", version)),
                 (1, 15, struct.pack("<I", 1)),
@@ -146,11 +86,11 @@ def _build_minimal_v119_zbds_save(*, version: int = 6000) -> bytes:
         ),
     )
     # oid 1: player_data
-    add_obj(1, _pack_ot1_table([(2, 5, struct.pack("<i", version))]))
+    add_obj(1, pack_ot1_table([(2, 5, struct.pack("<i", version))]))
     # oid 2: version_log pointer array (et = 0x000F, count = 1, entry_oid = 3)
     add_obj(2, struct.pack("<III", 0x000F, 1, 3))
     # oid 3: version_log[0]
-    add_obj(1, _pack_ot1_table([(0, 5, struct.pack("<i", version))]))
+    add_obj(1, pack_ot1_table([(0, 5, struct.pack("<i", version))]))
     while len(data) % 4 != 0:
         data.append(0)
 
@@ -219,22 +159,22 @@ def test_convert_v119_save_to_v5261_downgrades_versions_and_metadata() -> None:
 
 
 def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     ios_dev = ["com.ea.sims3deluxe.ipad.inc", "AA", "ID-IOS-1", "iOS", "iPad3,4", "8.4.1", ""]
     android_dev = ["com.ea.games.simsfreeplay_row", "BB", "ID-AND-1", "Android", "Pixel", "14", ""]
     ios_neighbor = ["com.ea.sims3deluxe.ipad.inc", "CC", "ID-IOS-2", "iOS", "iPad3,4", "8.4.1", ""]
 
     with TestClient(create_app(cfg)) as client:
-        mid_ios, _ = _cc_sync(client, member_id=0xFFFFFFFF, game_version=1665, subsyncs=[], client_strings=ios_dev)
-        mid_and, _ = _cc_sync(client, member_id=0xFFFFFFFF, game_version=6000, subsyncs=[], client_strings=android_dev)
-        mid_ios_nbr, _ = _cc_sync(client, member_id=0xFFFFFFFF, game_version=1665, subsyncs=[], client_strings=ios_neighbor)
+        mid_ios, _ = cc_sync(client, member_id=0xFFFFFFFF, game_version=1665, subsyncs=[], client_strings=ios_dev)
+        mid_and, _ = cc_sync(client, member_id=0xFFFFFFFF, game_version=6000, subsyncs=[], client_strings=android_dev)
+        mid_ios_nbr, _ = cc_sync(client, member_id=0xFFFFFFFF, game_version=1665, subsyncs=[], client_strings=ios_neighbor)
 
         # Android player uploads a ZBDS v119 save
         v119_save = _build_minimal_v119_zbds_save(version=6000)
         up_req = BinaryWriter()
         up_req.write_string(base64.b64encode(hashlib.md5(v119_save).digest()).decode("ascii"))
         up_req.write_string("")
-        _, [up_blob] = _cc_sync(
+        _, [up_blob] = cc_sync(
             client,
             member_id=mid_and,
             game_version=6000,
@@ -254,7 +194,7 @@ def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path
         #    stays on `/v119` (not falling back to `ios`) -> HEAD/GET returns 404.
         own_and_req = BinaryWriter()
         own_and_req.write_u32(0)
-        _, [own_and_view_blob] = _cc_sync(
+        _, [own_and_view_blob] = cc_sync(
             client,
             member_id=mid_ios_nbr,  # target == sender -> own save isolation
             game_version=6000,
@@ -270,7 +210,7 @@ def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path
         #    And iOS requesting own save for member with only v119 save stays on `/ios` (404).
         own_ios_req = BinaryWriter()
         own_ios_req.write_u32(0)
-        _, [own_ios_view_blob] = _cc_sync(
+        _, [own_ios_view_blob] = cc_sync(
             client,
             member_id=mid_and,  # target == sender -> own save isolation
             game_version=1665,
@@ -287,7 +227,7 @@ def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path
         visit_and_req = BinaryWriter()
         visit_and_req.write_u32(1)
         visit_and_req.write_u32(mid_and)
-        _, [visit_blob] = _cc_sync(
+        _, [visit_blob] = cc_sync(
             client,
             member_id=mid_ios,
             game_version=1665,
@@ -312,7 +252,7 @@ def test_cross_version_party_boat_download_isolation_and_fallback(tmp_path: Path
         visit_ios_req = BinaryWriter()
         visit_ios_req.write_u32(1)
         visit_ios_req.write_u32(mid_ios_nbr)
-        _, [visit_ios_blob] = _cc_sync(
+        _, [visit_ios_blob] = cc_sync(
             client,
             member_id=mid_and,
             game_version=6000,
@@ -371,7 +311,7 @@ def test_normalize_tweaks_and_reward_packs_and_admin_api(tmp_path: Path) -> None
         assert key in PLAYTIME_REWARD_PACKS
 
     # Admin /admin/game-tweaks GET & POST error when base_sbins missing + ES5 check on /admin
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         r_get = client.get("/admin/game-tweaks")
         assert r_get.status_code == 200
@@ -469,7 +409,7 @@ def test_real_v5261_sbin_patchers_preserve_v3_integrity() -> None:
 
 
 def test_world_weather_admin_and_private_endpoints(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         # 1. Default weather is disabled / revision 0
         r0 = client.get("/admin/weather")
@@ -616,7 +556,7 @@ def test_inject_load_dylib_and_patch_macho32() -> None:
         inject_load_dylib_and_patch_macho32(both, ADDONS_EMBED_NAME, patch_thumb_constants=False)
 
 
-def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
+def test_ios_core_and_addons_keep_their_own_jobs() -> None:
     tweak_dir = Path(__file__).resolve().parent.parent / "tweak"
     api_src = (tweak_dir / "SFPAddonAPI.h").read_text(encoding="utf-8")
     theme_src = (tweak_dir / "SFPTheme.h").read_text(encoding="utf-8")
@@ -627,7 +567,6 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
     assert '#ifndef SFP_TWEAK_VERSION' in api_src
     assert '#define SFP_ADDON_API_VERSION 4' in api_src
     assert "loadExternalPlugins" in core_src
-    assert "SFPModCatalogViewController" in core_src
     assert '#import "SFPTheme.h"' in core_src
     assert "UIBlurEffectStyleDark" in theme_src
     assert "SFPMaterialStyleButton(" in theme_src
@@ -674,16 +613,7 @@ def test_ios_tweak_native_perf_graph_and_gl_swap_hook() -> None:
 
 
 def test_modular_core_addons_deb_routes_and_status(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from sfp_server.app import create_app
-    from sfp_server.config import ServerSettings
-
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     cfg.tweak_dir.mkdir(parents=True, exist_ok=True)
     (cfg.tweak_dir / "sfp-private-core.deb").write_bytes(b"!<arch>\ncore-deb")
     (cfg.tweak_dir / "sfp-private-addons.deb").write_bytes(b"!<arch>\naddons-deb")
@@ -741,7 +671,7 @@ def test_strip_im3m3g_top_mip_and_lite_ipa_routes(tmp_path: Path) -> None:
     assert strip_im3m3g_top_mip(b"not-m3g", max_dim=128) == (b"not-m3g", 0, 0)
     assert strip_im3m3g_top_mip(stripped_im3, max_dim=128)[1:] == (0, 0)
 
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     cfg.tweak_dir.mkdir(parents=True, exist_ok=True)
     (cfg.tweak_dir / "sfp-private-5261-lite.ipa").write_bytes(b"PK\x03\x04lite-ipa-test")
     with TestClient(create_app(cfg)) as client:
@@ -770,7 +700,7 @@ def test_android_smali_no_private_static_helpers_for_inner_classes() -> None:
 
 
 def test_admin_status_and_ui_dashboard_updates(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         st = client.get("/admin/status")
         assert st.status_code == 200
@@ -818,7 +748,7 @@ def test_phase5_security_and_regression_guards(tmp_path: Path) -> None:
     assert _read_ot1_fields(b"\x00\x00\x00\x00", [1], ["root"], 0) == []
 
     # 2. HEAD routes return 200 with empty body & unauthenticated /private/* returns 401
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         for path in (
             "/ca.crt",
@@ -935,10 +865,6 @@ def test_legacy_ios5_tweak_build_and_download_route(tmp_path: Path) -> None:
     dummy_deb = b"!<arch>\nlegacy-deb-payload"
     (tweak_dir / "sfp-private-ios5-7-legacy.deb").write_bytes(dummy_deb)
 
-    from fastapi.testclient import TestClient
-    from sfp_server.app import create_app
-    from sfp_server.config import ServerSettings
-
     app = create_app(
         ServerSettings(
             data_dir=tmp_path,
@@ -967,12 +893,11 @@ def test_ios_tweak_ui_avoids_offscreen_render_passes() -> None:
     theme_src = (tweak_dir / "SFPTheme.h").read_text(encoding="utf-8")
     core_src = (tweak_dir / "SFPPrivateCore.m").read_text(encoding="utf-8")
     addons_src = (tweak_dir / "SFPPrivateAddons.m").read_text(encoding="utf-8")
-    plugin_srcs = [p.read_text(encoding="utf-8") for p in sorted((tweak_dir / "plugins").glob("*.m"))]
 
     # Shadows: one helper, always with a shadowPath
     assert "layer.shadowPath = " in theme_src
     assert "SFPMaterialSyncShadowPath(v, cornerRadius);" in theme_src
-    for src in (core_src, addons_src, *plugin_srcs):
+    for src in (core_src, addons_src):
         for line in src.splitlines():
             if "SFPMaterialApplyShadow(" in line:
                 assert line.count(",") >= 3, f"shadow without corner radius/path: {line.strip()}"
@@ -1032,8 +957,6 @@ def test_ios_json_requests_cannot_crash_on_nan_and_attachments_exported() -> Non
 
 
 def _tm_cap_words(src: str, name: str) -> list[int]:
-    import re
-
     block = src.split(f"static const uint32_t {name}[8] = {{", 1)[1].split("};", 1)[0]
     return [int(w, 16) for w in re.findall(r"0x([0-9a-fA-F]{8})U", block)]
 
@@ -1052,29 +975,8 @@ def test_ios_town_map_record_cap_patch_is_guarded() -> None:
 
 
 def test_ios_town_map_record_cap_matches_real_binary() -> None:
-    import os
-    import struct
-    import zipfile
-
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    # Map the unslid VM address to a file offset via LC_SEGMENT
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off, fileoff = 28, None
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, off)
-        if cmd == 1:
-            vmaddr, _vmsize, foff, fsize = struct.unpack_from("<IIII", data, off + 24)
-            if vmaddr <= 0x5B2EF0 < vmaddr + fsize:
-                fileoff = foff + 0x5B2EF0 - vmaddr
-        off += size
-    assert fileoff is not None
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
-    assert list(struct.unpack_from("<8I", data, fileoff)) == _tm_cap_words(addons_src, "kSFPTMCapOrig")
+    assert game_words(0x5B2EF0, 8) == _tm_cap_words(addons_src, "kSFPTMCapOrig")
 
 
 def test_ios_town_map_cap_also_trims_sites_for_other_readers() -> None:
@@ -1105,44 +1007,18 @@ def test_ios_rig_entry_copy_guard_resets_broken_strings_to_empty() -> None:
 
 
 def test_ios_skinned_mesh_guard_matches_real_binary() -> None:
-    import os
-    import re
-    import struct
-    import zipfile
-
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert "#define SFP_SKM_DTOR_ADDR     0x00cacc74UL" in addons_src
     assert "return sOrigSkinnedMeshDtor(mesh);" in addons_src
     # A bad bone vector is detached, never written into
     assert "w[SFP_SKM_BONES_OFF / 4] = 0;\n            w[SFP_SKM_BONES_OFF / 4 + 1] = 0;" in addons_src
 
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    segs = {}
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 28
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, off)
-        if cmd == 1:
-            segname = data[off + 8:off + 24].rstrip(b"\0").decode()
-            segs[segname] = struct.unpack_from("<IIII", data, off + 24)
-        off += size
-
-    def word(va: int) -> int:
-        for vmaddr, _vs, foff, fsize in segs.values():
-            if vmaddr <= va < vmaddr + fsize:
-                return struct.unpack_from("<I", data, foff + va - vmaddr)[0]
-        raise AssertionError(hex(va))
-
     m = re.search(r"SFPVerifyWords4\(slide \+ SFP_SKM_DTOR_ADDR, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U, (0x[0-9a-f]+)U\)", addons_src)
     assert m
-    assert [word(0xCACC74 + 4 * i) for i in range(4)] == [int(g, 16) for g in m.groups()]
+    assert game_words(0xCACC74) == [int(g, 16) for g in m.groups()]
     # m3g::SkinnedMesh vtable: slot 1 is the deleting dtor that calls 0xcacc74
-    assert word(0x124BC1C + 4) == 0xCACE00
+    assert game_words(0x124BC1C + 4, 1) == [0xCACE00]
+    _data, segs = game_segments(game_ipa_or_skip())
     text, data_seg = segs["__TEXT"], segs["__DATA"]
     assert text[0] + text[1] == int(re.search(r"SFP_GAME_TEXT_END\s+(0x[0-9A-Fa-f]+)UL", addons_src).group(1), 16)
     assert data_seg[0] + data_seg[1] == int(re.search(r"SFP_GAME_DATA_END\s+(0x[0-9A-Fa-f]+)UL", addons_src).group(1), 16)
@@ -1158,32 +1034,7 @@ def test_backport_pulls_missing_quest_icons_from_v119_base_pack() -> None:
         assert f'"hud_icons/parallel_goal_icon_{icon}.tif"' in src
 
 
-def _read_5261_words(vmaddr: int, count: int) -> list[int] | None:
-    import os
-    import struct
-    import zipfile
-
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        return None
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 28
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, off)
-        if cmd == 1:
-            seg_vm, _vmsize, foff, fsize = struct.unpack_from("<IIII", data, off + 24)
-            if seg_vm <= vmaddr < seg_vm + fsize:
-                return list(struct.unpack_from(f"<{count}I", data, foff + vmaddr - seg_vm))
-        off += size
-    return None
-
-
 def test_ios_addons_hook_prologues_match_real_binary() -> None:
-    import re
-
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     defines = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"#define (SFP_\w+_ADDR)\s+0x([0-9a-fA-F]+)UL", addons_src)}
     addr_vars = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"uintptr_t (addr\w+)\s*= slide \+ 0x([0-9a-fA-F]+)UL;", addons_src)}
@@ -1199,10 +1050,8 @@ def test_ios_addons_hook_prologues_match_real_binary() -> None:
     # town map fill, rig copy, game tick, weather dtor, 2 getters, sym hash, 3 scene helpers, model loader
     assert len(checks) == 15
     assert (0x0003A25C, [0xE92D40F0, 0xE28D700C, 0xE24DD010, 0xE1A06002]) in checks
-    if _read_5261_words(0x0003A25C, 1) is None:
-        pytest.skip("SFP_IPA_5261_PATH not set")
     for addr, words in checks:
-        assert _read_5261_words(addr, 4) == words, hex(addr)
+        assert game_words(addr) == words, hex(addr)
 
 
 def test_ios_town_map_sky_swap_falls_back_to_stock_sky() -> None:
@@ -1263,8 +1112,6 @@ def test_townmap_sky_variants_and_models() -> None:
 
 
 def test_ios_direct_server_mode_defaults_to_public_server() -> None:
-    import re
-
     root = Path(__file__).resolve().parent.parent
     core_src = (root / "tweak" / "SFPPrivateCore.m").read_text(encoding="utf-8")
     assert 'static NSString *const kSFPDefaultServerURL = @"http://fp.idobyte.com";' in core_src
@@ -1351,8 +1198,6 @@ def test_modded_ipa_minimum_os_follows_embedded_dylibs() -> None:
 
 def test_tweak_version_constants_follow_build_sh() -> None:
     """The HUD, panel and /private/world tweak_ver all read SFP_TWEAK_VERSION: it must track build.sh VER."""
-    import re
-
     tweak = Path(__file__).resolve().parent.parent / "tweak"
     build = (tweak / "build.sh").read_text(encoding="utf-8")
     ver = re.search(r'^VER="([^"]+)"', build, re.M).group(1)
@@ -1368,10 +1213,6 @@ def test_tweak_version_constants_follow_build_sh() -> None:
 
 
 def test_ios_anim_cursor_guard_matches_real_binary() -> None:
-    import os
-    import struct
-    import zipfile
-
     addons_src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert "#define SFP_ANIM_SAMPLE_ADDR 0x00e64ec4UL" in addons_src
     assert "SFPVerifyWords4(slide + SFP_ANIM_SAMPLE_ADDR, 0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24d4018U)" in addons_src
@@ -1379,72 +1220,38 @@ def test_ios_anim_cursor_guard_matches_real_binary() -> None:
     # Attachment slots are 0..3 (SFP_ATTACH_SLOTS = 4 in Core)
     assert "SFPCrashAttachSnapshot(4," not in addons_src
 
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    # __TEXT maps file offset 0 at vmaddr 0x4000
-    words = struct.unpack_from("<4I", data, 0x00E64EC4 - 0x4000)
-    assert words == (0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24D4018)
+    assert game_words(0x00E64EC4) == [0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24D4018]
 
 
 def test_ios_rig_teardown_guard_matches_real_binary() -> None:
-    import os
-    import struct
-    import zipfile
-
     src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert "#define SFP_RIG_DTOR_ADDR     0x00e62a00UL" in src
     assert "#define SFP_RIG_ENTRY_VT_SLOT 0x01210640UL" in src
     # A junk source entry is rebuilt and never copied
     assert 'if (sfp_rig_sanitize_entry((uint32_t *)entry, "copy", &flagged)) {\n        return;' in src
 
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    word = lambda va: struct.unpack_from("<I", data, va - 0x4000)[0]
-    assert [word(0x00E62A00 + 4 * i) for i in range(4)] == [0xE92D40F0, 0xE28D700C, 0xE1A04000, 0xE30C0C04]
+    assert game_words(0x00E62A00) == [0xE92D40F0, 0xE28D700C, 0xE1A04000, 0xE30C0C04]
     # The entry vtable slot points into __DATA,__const, and vf2 is the entry destructor 0xe57154
-    vt = word(0x01210640) + 8
+    vt = game_words(0x01210640, 1)[0] + 8
     assert 0x0121A480 <= vt < 0x012560BC
-    assert word(vt + 8) == 0x00E57154
+    assert game_words(vt + 8, 1) == [0x00E57154]
 
 
 def test_ios_anim_reset_guard_matches_real_binary() -> None:
-    import os
-    import struct
-    import zipfile
-
     src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPPrivateAddons.m").read_text(encoding="utf-8")
     assert "#define SFP_ANIM_RESET_ADDR 0x00e64a84UL" in src
     assert "uint32_t want98 = data + *(const uint32_t *)(src + 0x8c);" in src
     assert "sOrigAnimReset(cursor);" in src
 
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    word = lambda va: struct.unpack_from("<I", data, va - 0x4000)[0]
-    assert [word(0x00E64A84 + 4 * i) for i in range(4)] == [0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24DD008]
+    assert game_words(0x00E64A84) == [0xE92D40F0, 0xE28D700C, 0xE92D0D00, 0xE24DD008]
     # vf5 sets +0x98 = *(+0xa0)->+0xc + *(+0x8c): ldr r1,[r5,#0xa0] / ldr r0,[r5,#0x8c] / str r0,[r5,#0x98]
-    assert word(0x00E65B78) == 0xE59510A0
-    assert word(0x00E65B7C) == 0xE595008C
-    assert word(0x00E65B88) == 0xE5850098
+    assert game_words(0x00E65B78, 2) == [0xE59510A0, 0xE595008C]
+    assert game_words(0x00E65B88, 1) == [0xE5850098]
 
 
 def test_served_dlc_animations_use_the_5261_clip_layout() -> None:
-    import struct
-
     from sfp_server.cdn.buy_catalog import read_pack_entries
     from sfp_server.cdn.pack import parse_asset_list_bytes
-    from sfp_server.cdn.sbin import parse_sbin_chunks
 
     root = Path(__file__).resolve().parent.parent / "assets" / "fm-0036"
     lists = sorted(root.glob("datapush_dlc_*.txt"))

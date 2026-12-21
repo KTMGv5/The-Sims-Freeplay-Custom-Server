@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import logging
-import os
 import re
-import secrets
 import shutil
 from pathlib import Path
 from typing import Any
@@ -19,7 +16,7 @@ from fastapi import APIRouter, Request, Response
 from sfp_server.cloudcell.blob import BinaryBlobError
 from sfp_server.cloudcell.save_compat import read_or_build_ios_compat_save
 from sfp_server.cloudcell.sync import VISIT_SUFFIX, CloudcellSyncHandler
-from sfp_server.cloudcell.towns import TownLibrary, slot_lock
+from sfp_server.cloudcell.towns import TownLibrary, md5_pair, slot_lock, write_atomic
 from sfp_server.config import strip_host_port
 
 logger = logging.getLogger("sfp.cloudcell.routes")
@@ -54,6 +51,7 @@ def _direct_request_base_url(request: Request) -> str | None:
     scheme = raw_scheme if raw_scheme in ("http", "https") else "http"
     return f"{scheme}://{raw_host}"
 
+
 # Valid 1x1 transparent GIF for http://www.firemonkeys.com.au/_.gif
 TRANSPARENT_GIF_1X1 = (
     b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
@@ -64,6 +62,10 @@ TRANSPARENT_GIF_1X1 = (
 
 def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
     router = APIRouter(tags=["cloudcell"])
+
+    def _fail(request: Request, status: int, text: bytes) -> Response:
+        return Response(status_code=status, content=b"" if request.method == "HEAD" else text)
+
     towns = TownLibrary(sync_handler.storage, sync_handler.settings.data_dir)
 
     @router.post("/CC_Sync.php")
@@ -155,9 +157,7 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
         if len(body) > _MAX_SAVE_BYTES:
             return Response(status_code=413, content=b"save file too large")
 
-        digest = hashlib.md5(body)
-        md5_hex = digest.hexdigest()
-        md5_b64 = base64.b64encode(digest.digest()).decode("ascii")
+        md5_hex, md5_b64 = md5_pair(body)
 
         req_md5 = (request.headers.get("content-md5") or "").strip()
         if req_md5 and req_md5 != md5_b64:
@@ -171,8 +171,7 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
             return Response(status_code=400, content=b"BadDigest: Content-MD5 mismatch")
 
         saves_root = (sync_handler.settings.data_dir / "saves").resolve()
-        save_dir = (saves_root / str(member_id)).resolve()
-        save_path = (save_dir / f"{safe_slot}.sav").resolve()
+        save_path = (saves_root / str(member_id) / f"{safe_slot}.sav").resolve()
         if not save_path.is_relative_to(saves_root):
             return Response(status_code=400, content=b"invalid save path")
 
@@ -210,25 +209,12 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
                     towns.keep(member_id, body, "Uploaded while switching", auto=True, device_name=device_name, meta=extra_meta)
                     logger.info("CloudSave PUT member=%d slot=%s kept as a saved town: switch pending", member_id, safe_slot)
                     return
-                save_dir.mkdir(parents=True, exist_ok=True)
                 if save_path.is_file():
                     try:
                         shutil.copyfile(save_path, save_path.with_suffix(".sav.bak"))
                     except OSError:
                         pass
-                tmp_path = save_dir / f".{safe_slot}.sav.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-                try:
-                    with tmp_path.open("wb") as fh:
-                        fh.write(body)
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                    os.replace(tmp_path, save_path)
-                except Exception:
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
+                write_atomic(save_path, body)
                 sync_handler.storage.upsert_cloud_save(
                     member_id=member_id,
                     slot_key=safe_slot,
@@ -267,7 +253,7 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
     @router.api_route("/cloudsave/download/{member_id}/{slot_key}", methods=["GET", "HEAD"])
     async def download_cloud_save(request: Request, member_id: int, slot_key: str) -> Response:
         if member_id <= 0 or member_id >= 0x7FFFFFFF:
-            return Response(status_code=400, content=b"" if request.method == "HEAD" else b"invalid member_id")
+            return _fail(request, 400, b"invalid member_id")
         safe_slot = _SAFE_SLOT_RE.sub("_", slot_key.strip())[:64] or "ios"
         visit = safe_slot.endswith(VISIT_SUFFIX)
         safe_slot = safe_slot.removesuffix(VISIT_SUFFIX)
@@ -277,7 +263,7 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
             v119_save = await asyncio.to_thread(sync_handler.storage.get_cloud_save, member_id, "v119")
             if v119_save is None:
                 request.state.capture_note = f"CloudSave MISS member={member_id} slot=ios_compat"
-                return Response(status_code=404, content=b"" if request.method == "HEAD" else b"Not Found")
+                return _fail(request, 404, b"Not Found")
             try:
                 body_out, file_len, md5_hex, md5_b64, meta_db_b64 = await asyncio.to_thread(
                     read_or_build_ios_compat_save,
@@ -287,10 +273,10 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
                     load_bytes=(request.method != "HEAD"),
                 )
             except FileNotFoundError:
-                return Response(status_code=404, content=b"" if request.method == "HEAD" else b"Save file missing on disk")
+                return _fail(request, 404, b"Save file missing on disk")
             except Exception as exc:
                 logger.warning("Failed building ios_compat save for member=%d: %s", member_id, exc)
-                return Response(status_code=500, content=b"" if request.method == "HEAD" else b"Conversion Error")
+                return _fail(request, 500, b"Conversion Error")
             request.state.capture_note = (
                 f"CloudSave {request.method} member={member_id} slot=ios_compat bytes={file_len} md5={md5_hex[:8]}"
             )
@@ -309,14 +295,14 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
         save = await asyncio.to_thread(sync_handler.storage.get_cloud_save, member_id, safe_slot)
         if save is None:
             request.state.capture_note = f"CloudSave MISS member={member_id} slot={safe_slot}"
-            return Response(status_code=404, content=b"" if request.method == "HEAD" else b"Not Found")
+            return _fail(request, 404, b"Not Found")
 
         try:
             save_path = Path(save["file_path"]).resolve()
         except (ValueError, OSError):
-            return Response(status_code=404, content=b"" if request.method == "HEAD" else b"Invalid save path")
+            return _fail(request, 404, b"Invalid save path")
         if not save_path.is_relative_to(saves_root) or not save_path.is_file():
-            return Response(status_code=404, content=b"" if request.method == "HEAD" else b"Save file missing on disk")
+            return _fail(request, 404, b"Save file missing on disk")
 
         stored_meta: dict[str, Any] = {}
         try:
@@ -336,18 +322,14 @@ def create_cloudcell_router(sync_handler: CloudcellSyncHandler) -> APIRouter:
                     md5_b64 = ""
             else:
                 raw_head = await asyncio.to_thread(save_path.read_bytes)
-                digest = hashlib.md5(raw_head)
-                md5_hex = digest.hexdigest()
-                md5_b64 = base64.b64encode(digest.digest()).decode("ascii")
+                md5_hex, md5_b64 = md5_pair(raw_head)
             body_out = b""
         else:
             raw = await asyncio.to_thread(save_path.read_bytes)
             if not visit:
                 await asyncio.to_thread(towns.release, member_id, safe_slot)
             file_len = len(raw)
-            digest = hashlib.md5(raw)
-            md5_hex = digest.hexdigest()
-            md5_b64 = base64.b64encode(digest.digest()).decode("ascii")
+            md5_hex, md5_b64 = md5_pair(raw)
             body_out = raw
 
         headers: dict[str, str] = {

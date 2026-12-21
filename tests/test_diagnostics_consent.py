@@ -10,19 +10,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.private.diagnostics import delete_reports_for_user, prune_old_reports
+from tests.conftest import make_settings
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def _cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
 
 
 def _files(d: Path) -> list[Path]:
@@ -30,7 +21,7 @@ def _files(d: Path) -> list[Path]:
 
 
 def test_reports_without_consent_are_discarded(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         r = client.post("/private/crash-report", json={"device_model": "iPad2,4", "report": "SIGSEGV"}).json()
         assert r == {"ok": True, "duplicate": False, "discarded": "no_consent"}
@@ -45,7 +36,7 @@ def test_reports_without_consent_are_discarded(tmp_path: Path) -> None:
 
 
 def test_opting_out_deletes_only_that_players_reports(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     app = create_app(cfg)
     with TestClient(app) as client:
         toks = {}

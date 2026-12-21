@@ -465,35 +465,15 @@ class ServerStorage:
                 broken_accts = self._conn.execute(
                     "SELECT account_id, username, display_name FROM private_accounts WHERE member_id IS NULL OR member_id >= 2147483647"
                 ).fetchall()
-                if broken_accts:
-                    now = time.time()
-                    for ba in broken_accts:
-                        fixed_mid = self._allocate_next_member_id_locked(100001)
-                        user_lower = str(ba["username"]).lower()
-                        self._conn.execute(
-                            """
-                            INSERT INTO cloudcell_members
-                                (member_id, client_key, device_info, display_name, notes, created_at, last_seen)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                fixed_mid,
-                                f"private_account:{fixed_mid}:{user_lower}",
-                                f"private_account|{ba['username']}",
-                                ba["display_name"] or ba["username"],
-                                "Linked to Private Server Account",
-                                now,
-                                now,
-                            ),
-                        )
-                        self._conn.execute(
-                            "UPDATE private_accounts SET member_id = ? WHERE account_id = ?",
-                            (fixed_mid, int(ba["account_id"])),
-                        )
-                        self._conn.execute(
-                            "UPDATE cloudcell_members SET display_name = ? WHERE member_id = ? AND (display_name IS NULL OR display_name = '')",
-                            (ba["display_name"] or ba["username"], fixed_mid),
-                        )
+                for ba in broken_accts:
+                    fixed_mid = self._allocate_next_member_id_locked(100001)
+                    self._insert_account_member_locked(
+                        fixed_mid, str(ba["username"]), ba["display_name"] or ba["username"], time.time()
+                    )
+                    self._conn.execute(
+                        "UPDATE private_accounts SET member_id = ? WHERE account_id = ?",
+                        (fixed_mid, int(ba["account_id"])),
+                    )
                 if self._conn.backend == "sqlite":
                     cur = self._conn.execute(
                         "SELECT COALESCE(MAX(member_id), 100000) AS mx FROM cloudcell_members WHERE member_id < 2147483647"
@@ -591,7 +571,7 @@ class ServerStorage:
     def close(self) -> None:
         self._stop_event.set()
         self._traffic_wake.set()
-        if hasattr(self, "_traffic_thread") and self._traffic_thread.is_alive():
+        if self._traffic_thread.is_alive():
             self._traffic_thread.join(timeout=2.0)
         self.flush_traffic_log(force=True)
         with self._lock:
@@ -602,6 +582,16 @@ class ServerStorage:
     # ------------------------------------------------------------------
     # Synergy identity management
     # ------------------------------------------------------------------
+    @staticmethod
+    def _synergy_device_dict(row: Any) -> dict[str, str]:
+        return {
+            "device_key": row["device_key"],
+            "ea_device_id": row["ea_device_id"],
+            "ea_hardware_id": row["ea_hardware_id"],
+            "anon_uid": row["anon_uid"],
+            "anon_user_token": row["anon_user_token"],
+        }
+
     def get_or_create_synergy_device(
         self,
         device_key: str,
@@ -620,13 +610,7 @@ class ServerStorage:
                     "UPDATE synergy_devices SET last_seen = ? WHERE device_key = ?",
                     (now, norm_key),
                 )
-                return {
-                    "device_key": row["device_key"],
-                    "ea_device_id": row["ea_device_id"],
-                    "ea_hardware_id": row["ea_hardware_id"],
-                    "anon_uid": row["anon_uid"],
-                    "anon_user_token": row["anon_user_token"],
-                }
+                return self._synergy_device_dict(row)
 
             ea_device_id = preferred_device_id or f"sfp-{secrets.token_hex(12)}"
             # Nimble calls [hwId stringValue] and [uid stringValue], so both must be numeric > 0
@@ -665,13 +649,7 @@ class ServerStorage:
             ).fetchone()
             if row is None:
                 return None
-            return {
-                "device_key": row["device_key"],
-                "ea_device_id": row["ea_device_id"],
-                "ea_hardware_id": row["ea_hardware_id"],
-                "anon_uid": row["anon_uid"],
-                "anon_user_token": row["anon_user_token"],
-            }
+            return self._synergy_device_dict(row)
 
     def find_synergy_device_by_hw_id(self, ea_hardware_id: str) -> dict[str, str] | None:
         clean_hw = (ea_hardware_id or "").strip()
@@ -689,13 +667,7 @@ class ServerStorage:
                 "UPDATE synergy_devices SET last_seen = ? WHERE device_key = ?",
                 (now, row["device_key"]),
             )
-            return {
-                "device_key": row["device_key"],
-                "ea_device_id": row["ea_device_id"],
-                "ea_hardware_id": row["ea_hardware_id"],
-                "anon_uid": row["anon_uid"],
-                "anon_user_token": row["anon_user_token"],
-            }
+            return self._synergy_device_dict(row)
 
     # ------------------------------------------------------------------
     # Cloudcell member management
@@ -706,20 +678,57 @@ class ServerStorage:
             "SELECT COALESCE(MAX(member_id), ?) AS mx FROM cloudcell_members WHERE member_id < 2147483647",
             (default_member_id - 1,),
         ).fetchone()["mx"]
-        kv_row = self._conn.execute(
-            "SELECT value FROM server_kv WHERE key = 'next_member_id_seq'"
-        ).fetchone()
-        kv_raw = str(kv_row["value"]) if kv_row is not None else ""
+        kv_raw = self._get_kv_locked("next_member_id_seq") or ""
         kv_val = int(kv_raw) if (kv_raw.isascii() and kv_raw.isdigit() and int(kv_raw) < 0x7FFFFFFF) else 0
         next_id = max(default_member_id, int(cur_mx or 0) + 1, kv_val + 1)
+        self._set_kv_locked("next_member_id_seq", str(next_id))
+        return next_id
+
+    def _insert_account_member_locked(
+        self, member_id: int, username: str, display_name: str, now: float
+    ) -> None:
+        """Create the member row that belongs to a private account."""
         self._conn.execute(
             """
-            INSERT INTO server_kv (key, value) VALUES ('next_member_id_seq', ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            INSERT INTO cloudcell_members
+                (member_id, client_key, device_info, display_name, notes, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (str(next_id),),
+            (
+                member_id,
+                f"private_account:{member_id}:{username.lower()}",
+                f"private_account|{username}",
+                display_name,
+                "Linked to Private Server Account",
+                now,
+                now,
+            ),
         )
-        return next_id
+
+    def _touch_member_locked(self, member_id: int, device_info: str, now: float) -> None:
+        self._conn.execute(
+            """
+            UPDATE cloudcell_members
+            SET last_seen = ?, device_info = CASE WHEN ? != '' THEN ? ELSE device_info END
+            WHERE member_id = ?
+            """,
+            (now, device_info, device_info, member_id),
+        )
+
+    def _map_client_key_locked(
+        self, client_key: str, member_id: int, device_info: str, now: float
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO member_client_keys (client_key, member_id, device_info, last_seen)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(client_key) DO UPDATE SET
+                member_id = excluded.member_id,
+                device_info = excluded.device_info,
+                last_seen = excluded.last_seen
+            """,
+            (client_key, member_id, device_info, now),
+        )
 
     def get_or_create_member_id(
         self,
@@ -739,14 +748,7 @@ class ServerStorage:
                     (requested_member_id,),
                 ).fetchone()
                 if row is not None:
-                    self._conn.execute(
-                        """
-                        UPDATE cloudcell_members
-                        SET last_seen = ?, device_info = CASE WHEN ? != '' THEN ? ELSE device_info END
-                        WHERE member_id = ?
-                        """,
-                        (now, clean_dev, clean_dev, requested_member_id),
-                    )
+                    self._touch_member_locked(requested_member_id, clean_dev, now)
                     return int(row["member_id"])
                 # Honor existing client-supplied member_id if not yet registered
                 norm_req_key = f"mid:{requested_member_id}:{(client_key or '').strip()}"
@@ -794,14 +796,7 @@ class ServerStorage:
                 ).fetchone()
             if row is not None:
                 mid = int(row["member_id"])
-                self._conn.execute(
-                    """
-                    UPDATE cloudcell_members
-                    SET last_seen = ?, device_info = CASE WHEN ? != '' THEN ? ELSE device_info END
-                    WHERE member_id = ?
-                    """,
-                    (now, clean_dev, clean_dev, mid),
-                )
+                self._touch_member_locked(mid, clean_dev, now)
                 self._conn.execute(
                     """
                     INSERT INTO member_client_keys (client_key, member_id, device_info, last_seen)
@@ -820,17 +815,7 @@ class ServerStorage:
                 """,
                 (next_id, norm_key, clean_dev, now, now),
             )
-            self._conn.execute(
-                """
-                INSERT INTO member_client_keys (client_key, member_id, device_info, last_seen)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(client_key) DO UPDATE SET
-                    member_id = excluded.member_id,
-                    device_info = excluded.device_info,
-                    last_seen = excluded.last_seen
-                """,
-                (norm_key, next_id, clean_dev, now),
-            )
+            self._map_client_key_locked(norm_key, next_id, clean_dev, now)
             return next_id
 
     def bind_client_key_to_member(self, client_key: str, member_id: int) -> None:
@@ -874,17 +859,7 @@ class ServerStorage:
                     (now, dev_info, member_id),
                 )
             # Keep every authenticated device's client_key mapped to `member_id` in `member_client_keys`
-            self._conn.execute(
-                """
-                INSERT INTO member_client_keys (client_key, member_id, device_info, last_seen)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(client_key) DO UPDATE SET
-                    member_id = excluded.member_id,
-                    device_info = excluded.device_info,
-                    last_seen = excluded.last_seen
-                """,
-                (norm_key, member_id, dev_info, now),
-            )
+            self._map_client_key_locked(norm_key, member_id, dev_info, now)
 
     def award_cloud_save_bonus(
         self,
@@ -907,14 +882,10 @@ class ServerStorage:
             account_id = int(acct["account_id"])
             current_pts = int(acct["playtime_points"])
             kv_key = f"cloudsave_bonus_ts:{account_id}"
-            kv_row = self._conn.execute(
-                "SELECT value FROM server_kv WHERE key = ?",
-                (kv_key,),
-            ).fetchone()
-            if kv_row is not None and cooldown_sec > 0:
+            last_raw = self._get_kv_locked(kv_key)
+            if last_raw is not None and cooldown_sec > 0:
                 try:
-                    last_ts = float(kv_row["value"])
-                    if now - last_ts < cooldown_sec:
+                    if now - float(last_raw) < cooldown_sec:
                         return {
                             "awarded": False,
                             "points": 0,
@@ -924,17 +895,8 @@ class ServerStorage:
                 except ValueError:
                     pass
             new_balance = current_pts + max(0, int(bonus_points))
-            self._conn.execute(
-                "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
-                (new_balance, account_id),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO server_kv (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (kv_key, str(now)),
-            )
+            self._set_points_locked(account_id, new_balance)
+            self._set_kv_locked(kv_key, str(now))
             return {
                 "awarded": True,
                 "points": max(0, int(bonus_points)),
@@ -1029,6 +991,19 @@ class ServerStorage:
     # ------------------------------------------------------------------
     # Ad-Hoc Gifts (SubSync 10480 FetchAdHocGifts / 10481 AckAdHocGifts)
     # ------------------------------------------------------------------
+    def _insert_adhoc_gift_locked(
+        self, *, member_id: int, gift_type: int, reward_spec: str, title: str, message: str, now: float
+    ) -> Any:
+        return self._conn.execute(
+            """
+            INSERT INTO adhoc_gifts
+                (member_id, gift_type, reward_spec, title, message, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?)
+            RETURNING *
+            """,
+            (member_id, gift_type, reward_spec.strip(), title.strip(), message.strip(), now),
+        ).fetchone()
+
     def create_adhoc_gift(
         self,
         *,
@@ -1040,15 +1015,14 @@ class ServerStorage:
     ) -> dict[str, Any]:
         now = time.time()
         with self._lock, self._conn:
-            row = self._conn.execute(
-                """
-                INSERT INTO adhoc_gifts
-                    (member_id, gift_type, reward_spec, title, message, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
-                RETURNING *
-                """,
-                (member_id, gift_type, reward_spec.strip(), title.strip(), message.strip(), now),
-            ).fetchone()
+            row = self._insert_adhoc_gift_locked(
+                member_id=member_id,
+                gift_type=gift_type,
+                reward_spec=reward_spec,
+                title=title,
+                message=message,
+                now=now,
+            )
             return dict(row)
 
     def create_adhoc_gifts_bulk(
@@ -1088,27 +1062,20 @@ class ServerStorage:
         now = time.time()
         stale_cutoff = now - max(1.0, float(retry_unacked_after_sec))
         with self._lock, self._conn:
+            type_filter = ""
+            params: list[Any] = [member_id]
             if gift_type is not None and gift_type > 0:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM adhoc_gifts
-                    WHERE member_id = ?
-                      AND gift_type = ?
-                      AND (status = 'pending' OR (status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ?))
-                    ORDER BY id ASC
-                    """,
-                    (member_id, gift_type, stale_cutoff),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM adhoc_gifts
-                    WHERE member_id = ?
-                      AND (status = 'pending' OR (status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ?))
-                    ORDER BY id ASC
-                    """,
-                    (member_id, stale_cutoff),
-                ).fetchall()
+                type_filter = "AND gift_type = ?"
+                params.append(gift_type)
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM adhoc_gifts
+                WHERE member_id = ? {type_filter}
+                  AND (status = 'pending' OR (status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ?))
+                ORDER BY id ASC
+                """,
+                [*params, stale_cutoff],
+            ).fetchall()
             if rows:
                 ids = [int(r["id"]) for r in rows]
                 placeholders = ",".join("?" for _ in ids)
@@ -1185,41 +1152,6 @@ class ServerStorage:
             ).fetchone()
             return dict(row)
 
-    def pop_pending_in_game_message(self, member_id: int) -> dict[str, Any] | None:
-        now = time.time()
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                """
-                SELECT m.* FROM in_game_messages m
-                WHERE (
-                    m.member_id = ? AND m.status = 'pending'
-                ) OR (
-                    m.member_id IS NULL
-                    AND m.status = 'pending'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM in_game_message_deliveries d
-                        WHERE d.msg_id = m.id AND d.member_id = ?
-                    )
-                )
-                ORDER BY CASE WHEN m.member_id = ? THEN 0 ELSE 1 END, m.id ASC
-                LIMIT 1
-                """,
-                (member_id, member_id, member_id),
-            ).fetchone()
-            if row is None:
-                return None
-            if row["member_id"] is not None:
-                self._conn.execute(
-                    "UPDATE in_game_messages SET status = 'delivered', delivered_at = ? WHERE id = ?",
-                    (now, row["id"]),
-                )
-            else:
-                self._conn.execute(
-                    "INSERT INTO in_game_message_deliveries (msg_id, member_id, delivered_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                    (int(row["id"]), int(member_id), now),
-                )
-            return dict(row)
-
     def list_in_game_messages(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -1250,40 +1182,25 @@ class ServerStorage:
         mid = int(member_id) if (member_id is not None and int(member_id) > 0) else None
         delivery_key = mid if mid is not None else -int(account_id)
         with self._lock, self._conn:
-            if mid is not None:
-                row = self._conn.execute(
-                    """
-                    SELECT m.* FROM in_game_messages m
-                    WHERE (
-                        m.member_id = ? AND m.status = 'pending'
-                    ) OR (
-                        m.member_id IS NULL
-                        AND m.status = 'pending'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM in_game_message_deliveries d
-                            WHERE d.msg_id = m.id AND d.member_id = ?
-                        )
+            # Without a member id, `m.member_id = NULL` matches nothing: only broadcasts are left
+            row = self._conn.execute(
+                """
+                SELECT m.* FROM in_game_messages m
+                WHERE (
+                    m.member_id = ? AND m.status = 'pending'
+                ) OR (
+                    m.member_id IS NULL
+                    AND m.status = 'pending'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM in_game_message_deliveries d
+                        WHERE d.msg_id = m.id AND d.member_id = ?
                     )
-                    ORDER BY CASE WHEN m.member_id = ? THEN 0 ELSE 1 END, m.id ASC
-                    LIMIT 1
-                    """,
-                    (mid, delivery_key, mid),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    """
-                    SELECT m.* FROM in_game_messages m
-                    WHERE m.member_id IS NULL
-                      AND m.status = 'pending'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM in_game_message_deliveries d
-                          WHERE d.msg_id = m.id AND d.member_id = ?
-                      )
-                    ORDER BY m.id ASC
-                    LIMIT 1
-                    """,
-                    (delivery_key,),
-                ).fetchone()
+                )
+                ORDER BY CASE WHEN m.member_id = ? THEN 0 ELSE 1 END, m.id ASC
+                LIMIT 1
+                """,
+                (mid, delivery_key, mid),
+            ).fetchone()
             if row is None:
                 return None
             if row["member_id"] is not None:
@@ -1385,26 +1302,19 @@ class ServerStorage:
         member_id: int | None = None,
         slot_key: str | None = None,
     ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if member_id is not None:
+            clauses.append("member_id = ?")
+            params.append(member_id)
+        if slot_key is not None:
+            clauses.append("slot_key = ?")
+            params.append(slot_key)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
-            if member_id is not None and slot_key is not None:
-                rows = self._conn.execute(
-                    "SELECT * FROM cloud_saves WHERE member_id = ? AND slot_key = ? ORDER BY updated_at DESC",
-                    (member_id, slot_key),
-                ).fetchall()
-            elif member_id is not None:
-                rows = self._conn.execute(
-                    "SELECT * FROM cloud_saves WHERE member_id = ? ORDER BY updated_at DESC",
-                    (member_id,),
-                ).fetchall()
-            elif slot_key is not None:
-                rows = self._conn.execute(
-                    "SELECT * FROM cloud_saves WHERE slot_key = ? ORDER BY updated_at DESC",
-                    (slot_key,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM cloud_saves ORDER BY updated_at DESC"
-                ).fetchall()
+            rows = self._conn.execute(
+                f"SELECT * FROM cloud_saves {where} ORDER BY updated_at DESC", params
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def delete_cloud_save(self, save_id: int) -> dict[str, Any] | None:
@@ -1579,41 +1489,10 @@ class ServerStorage:
                         "UPDATE cloudcell_members SET client_key = 'stale:' || member_id || ':' || ? WHERE client_key = ?",
                         (user_lower, ckey),
                     )
-                    self._conn.execute(
-                        """
-                        INSERT INTO cloudcell_members
-                            (member_id, client_key, device_info, display_name, notes, created_at, last_seen)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            linked_mid,
-                            ckey,
-                            f"private_account|{clean_user}",
-                            disp,
-                            "Linked to Private Server Account",
-                            now,
-                            now,
-                        ),
-                    )
+                    self._insert_account_member_locked(linked_mid, clean_user, disp, now)
             else:
                 linked_mid = self._allocate_next_member_id_locked(100001)
-                ckey = f"private_account:{linked_mid}:{user_lower}"
-                self._conn.execute(
-                    """
-                    INSERT INTO cloudcell_members
-                        (member_id, client_key, device_info, display_name, notes, created_at, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        linked_mid,
-                        ckey,
-                        f"private_account|{clean_user}",
-                        disp,
-                        "Linked to Private Server Account",
-                        now,
-                        now,
-                    ),
-                )
+                self._insert_account_member_locked(linked_mid, clean_user, disp, now)
 
             row = self._conn.execute(
                 """
@@ -1983,13 +1862,6 @@ class ServerStorage:
             }
 
     # --- Playtime Store price overrides & purchases ---
-    def get_store_price_override(self, product_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM store_price_overrides WHERE product_id = ?", (product_id,)
-            ).fetchone()
-            return dict(row) if row is not None else None
-
     def lookup_store_override(self, product_id: str) -> dict[str, Any] | None:
         """Look up a price override matching either `pid`, `com.ea.mtx.<pid>`, or bare numeric suffix."""
         pid = (product_id or "").strip()
@@ -2054,6 +1926,74 @@ class ServerStorage:
             )
             return cur.rowcount > 0
 
+    def _check_can_pay_locked(self, account_id: int, cost: int) -> tuple[Any, dict[str, Any] | None]:
+        """Return `(account_row, None)`, or `(None, error)` if it is missing or cannot pay `cost`."""
+        acct = self._conn.execute(
+            "SELECT * FROM private_accounts WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        if acct is None:
+            return None, {"error": "account_not_found"}
+        balance = int(acct["playtime_points"])
+        if balance < cost:
+            return None, {
+                "error": "insufficient_points",
+                "balance": balance,
+                "required": cost,
+                "missing": cost - balance,
+            }
+        return acct, None
+
+    def _set_points_locked(self, account_id: int, points: int) -> None:
+        self._conn.execute(
+            "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
+            (points, account_id),
+        )
+
+    def _buy_locked(
+        self,
+        acct: Any,
+        *,
+        member_id: int | None,
+        product_id: str,
+        item_title: str,
+        cost: int,
+        verified: bool,
+        now: float,
+    ) -> dict[str, Any]:
+        """Deduct `cost` from `acct` and record the purchase."""
+        account_id = int(acct["account_id"])
+        new_balance = int(acct["playtime_points"]) - cost
+        receipt_token = f"sfp-pt-{secrets.token_hex(12)}"
+        self._set_points_locked(account_id, new_balance)
+        row = self._conn.execute(
+            """
+            INSERT INTO store_purchases (
+                account_id, member_id, product_id, item_title,
+                points_cost, receipt_token, status, created_at, verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (
+                account_id,
+                member_id,
+                product_id,
+                item_title or product_id,
+                cost,
+                receipt_token,
+                "verified" if verified else "purchased",
+                now,
+                now if verified else None,
+            ),
+        ).fetchone()
+        return {
+            "tx_id": int(row["id"]),
+            "receipt_token": receipt_token,
+            "product_id": product_id,
+            "item_title": item_title or product_id,
+            "cost": cost,
+            "balance": new_balance,
+        }
+
     def purchase_store_item(
         self,
         *,
@@ -2067,57 +2007,18 @@ class ServerStorage:
         cost = max(0, int(points_cost))
         now = time.time()
         with self._lock, self._conn:
-            acct = self._conn.execute(
-                "SELECT * FROM private_accounts WHERE account_id = ?", (account_id,)
-            ).fetchone()
-            if acct is None:
-                return False, {"error": "account_not_found"}
-            balance = int(acct["playtime_points"])
-            if balance < cost:
-                return False, {
-                    "error": "insufficient_points",
-                    "balance": balance,
-                    "required": cost,
-                    "missing": cost - balance,
-                }
-            new_balance = balance - cost
-            receipt_token = f"sfp-pt-{secrets.token_hex(12)}"
-            eff_member_id = member_id if member_id is not None else acct["member_id"]
-            self._conn.execute(
-                "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
-                (new_balance, account_id),
+            acct, error = self._check_can_pay_locked(account_id, cost)
+            if error is not None:
+                return False, error
+            return True, self._buy_locked(
+                acct,
+                member_id=member_id if member_id is not None else acct["member_id"],
+                product_id=product_id,
+                item_title=item_title,
+                cost=cost,
+                verified=auto_verify,
+                now=now,
             )
-            status = "verified" if auto_verify else "purchased"
-            verified_at = now if auto_verify else None
-            tx_row = self._conn.execute(
-                """
-                INSERT INTO store_purchases (
-                    account_id, member_id, product_id, item_title,
-                    points_cost, receipt_token, status, created_at, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    account_id,
-                    eff_member_id,
-                    product_id,
-                    item_title or product_id,
-                    cost,
-                    receipt_token,
-                    status,
-                    now,
-                    verified_at,
-                ),
-            ).fetchone()
-            tx_id = int(tx_row["id"])
-            return True, {
-                "tx_id": tx_id,
-                "receipt_token": receipt_token,
-                "product_id": product_id,
-                "item_title": item_title or product_id,
-                "cost": cost,
-                "balance": new_balance,
-            }
 
     def redeem_reward_pack(
         self,
@@ -2135,62 +2036,27 @@ class ServerStorage:
         cost = max(0, int(points_cost))
         now = time.time()
         with self._lock, self._conn:
-            acct = self._conn.execute(
-                "SELECT * FROM private_accounts WHERE account_id = ?", (account_id,)
-            ).fetchone()
-            if acct is None:
-                return False, {"error": "account_not_found"}
-            balance = int(acct["playtime_points"])
-            if balance < cost:
-                return False, {
-                    "error": "insufficient_points",
-                    "balance": balance,
-                    "required": cost,
-                    "missing": cost - balance,
-                }
-            new_balance = balance - cost
-            receipt_token = f"sfp-pt-{secrets.token_hex(12)}"
-            self._conn.execute(
-                "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
-                (new_balance, account_id),
+            acct, error = self._check_can_pay_locked(account_id, cost)
+            if error is not None:
+                return False, error
+            purchase = self._buy_locked(
+                acct,
+                member_id=member_id,
+                product_id=product_id,
+                item_title=item_title,
+                cost=cost,
+                verified=True,
+                now=now,
             )
-            p_row = self._conn.execute(
-                """
-                INSERT INTO store_purchases (
-                    account_id, member_id, product_id, item_title,
-                    points_cost, receipt_token, status, created_at, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'verified', ?, ?)
-                RETURNING id
-                """,
-                (
-                    account_id,
-                    member_id,
-                    product_id,
-                    item_title or product_id,
-                    cost,
-                    receipt_token,
-                    now,
-                    now,
-                ),
-            ).fetchone()
-            g_row = self._conn.execute(
-                """
-                INSERT INTO adhoc_gifts
-                    (member_id, gift_type, reward_spec, title, message, status, created_at)
-                VALUES (?, 1, ?, ?, ?, 'pending', ?)
-                RETURNING id
-                """,
-                (member_id, reward_spec.strip(), gift_title.strip(), message.strip(), now),
-            ).fetchone()
-            return True, {
-                "tx_id": int(p_row["id"]),
-                "gift_id": int(g_row["id"]),
-                "receipt_token": receipt_token,
-                "product_id": product_id,
-                "item_title": item_title or product_id,
-                "cost": cost,
-                "balance": new_balance,
-            }
+            gift = self._insert_adhoc_gift_locked(
+                member_id=member_id,
+                gift_type=1,
+                reward_spec=reward_spec,
+                title=gift_title,
+                message=message,
+                now=now,
+            )
+            return True, {**purchase, "gift_id": int(gift["id"])}
 
     def adjust_playtime_points(self, account_id: int, delta: int) -> dict[str, Any] | None:
         """Atomically credit or debit Playtime Points for `account_id`."""
@@ -2203,10 +2069,7 @@ class ServerStorage:
                 return None
             cur_pts = int(acct["playtime_points"])
             new_pts = max(0, cur_pts + int(delta))
-            self._conn.execute(
-                "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
-                (new_pts, int(account_id)),
-            )
+            self._set_points_locked(int(account_id), new_pts)
             return {
                 "account_id": int(acct["account_id"]),
                 "member_id": acct["member_id"],
@@ -2231,47 +2094,27 @@ class ServerStorage:
         cost = max(0, int(points_cost))
         now = time.time()
         with self._lock, self._conn:
-            acct = self._conn.execute(
-                "SELECT * FROM private_accounts WHERE account_id = ?", (int(sender_account_id),)
-            ).fetchone()
-            if acct is None:
-                return False, {"error": "account_not_found"}
-            balance = int(acct["playtime_points"])
-            if balance < cost:
-                return False, {
-                    "error": "insufficient_points",
-                    "balance": balance,
-                    "required": cost,
-                    "missing": cost - balance,
-                }
+            acct, error = self._check_can_pay_locked(int(sender_account_id), cost)
+            if error is not None:
+                return False, error
             target_mem = self._conn.execute(
                 "SELECT member_id, display_name FROM cloudcell_members WHERE member_id = ?",
                 (int(target_member_id),),
             ).fetchone()
             if target_mem is None:
                 return False, {"error": "recipient_not_found"}
-            new_balance = balance - cost
-            self._conn.execute(
-                "UPDATE private_accounts SET playtime_points = ? WHERE account_id = ?",
-                (new_balance, int(sender_account_id)),
+            new_balance = int(acct["playtime_points"]) - cost
+            self._set_points_locked(int(sender_account_id), new_balance)
+            gift = self._insert_adhoc_gift_locked(
+                member_id=int(target_member_id),
+                gift_type=1,
+                reward_spec=reward_spec,
+                title=gift_title,
+                message=message,
+                now=now,
             )
-            g_row = self._conn.execute(
-                """
-                INSERT INTO adhoc_gifts
-                    (member_id, gift_type, reward_spec, title, message, status, created_at)
-                VALUES (?, 1, ?, ?, ?, 'pending', ?)
-                RETURNING id
-                """,
-                (
-                    int(target_member_id),
-                    reward_spec.strip(),
-                    gift_title.strip(),
-                    message.strip(),
-                    now,
-                ),
-            ).fetchone()
             return True, {
-                "gift_id": int(g_row["id"]),
+                "gift_id": int(gift["id"]),
                 "target_member_id": int(target_member_id),
                 "target_name": str(target_mem["display_name"] or target_member_id),
                 "cost": cost,
@@ -2393,12 +2236,22 @@ class ServerStorage:
     # ------------------------------------------------------------------
     # Persistent key-value server settings (e.g. Playtime Economy rates)
     # ------------------------------------------------------------------
+    def _get_kv_locked(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM server_kv WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def _set_kv_locked(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO server_kv (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+
     def get_kv(self, key: str) -> str | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT value FROM server_kv WHERE key = ?", (str(key),)
-            ).fetchone()
-            return str(row["value"]) if row is not None else None
+            return self._get_kv_locked(str(key))
 
     def get_all_kv(self) -> dict[str, str]:
         with self._lock:
@@ -2407,13 +2260,7 @@ class ServerStorage:
 
     def set_kv(self, key: str, value: str) -> None:
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO server_kv (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (str(key), str(value)),
-            )
+            self._set_kv_locked(str(key), str(value))
 
     # ------------------------------------------------------------------
     # Traffic capture (async batched + auto-pruned + token-redacted)
@@ -2445,11 +2292,9 @@ class ServerStorage:
             note,
             redact_secret_json_fields(req_preview[:512]).hex() if req_preview else "",
         )
-        should_wake = False
         with self._traffic_lock:
             self._traffic_queue.append(entry)
-            if len(self._traffic_queue) >= 32:
-                should_wake = True
+            should_wake = len(self._traffic_queue) >= 32
         if should_wake:
             self._traffic_wake.set()
 
@@ -2460,9 +2305,6 @@ class ServerStorage:
                 "SELECT * FROM traffic_log ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
-
-    def _db_files_size_bytes(self) -> int:
-        return self._conn.db_size_bytes()
 
     def stats(self) -> dict[str, int]:
         self.flush_traffic_log()
@@ -2484,13 +2326,13 @@ class ServerStorage:
                 "cloud_saves": int(saves),
                 "private_accounts": int(accounts),
                 "store_purchases": int(purchases),
-                "db_size_bytes": self._db_files_size_bytes(),
+                "db_size_bytes": self._conn.db_size_bytes(),
             }
 
     def cleanup_database(self, *, clear_traffic: bool = True) -> dict[str, int]:
         """Prune orphaned relational rows, optionally clear traffic_log, and VACUUM/checkpoint."""
         self.flush_traffic_log(force=True)
-        size_before = self._db_files_size_bytes()
+        size_before = self._conn.db_size_bytes()
         with self._lock:
             with self._conn:
                 del_purchases = int(
@@ -2528,7 +2370,7 @@ class ServerStorage:
 
             self._conn.vacuum()
 
-        size_after = self._db_files_size_bytes()
+        size_after = self._conn.db_size_bytes()
         return {
             "deleted_traffic_rows": del_traffic,
             "deleted_orphan_purchases": del_purchases,

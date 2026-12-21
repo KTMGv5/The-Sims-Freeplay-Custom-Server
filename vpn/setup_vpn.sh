@@ -41,7 +41,7 @@ else
   fi
 fi
 
-# 2. Ensure data/vpn/config.json exists (generates secure defaults via our SQLite storage if missing)
+# 2. Ensure data/vpn/config.json exists (generates secure defaults via the server storage if missing)
 if [ ! -f "$CFG_JSON" ]; then
   echo "[2/5] Initializing default VPN configuration in SQLite & $CFG_JSON..."
   "$PROJECT_ROOT/.venv/bin/python" - <<PY

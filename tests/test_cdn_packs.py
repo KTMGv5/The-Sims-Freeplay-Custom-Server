@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -25,7 +26,7 @@ from sfp_server.cdn.sbin import (
     patch_sbin_community_event_buildables,
     serialize_sbin,
 )
-from sfp_server.config import ServerSettings
+from tests.conftest import make_settings, sbin_strings
 
 
 def test_djb2_asset_path_hash() -> None:
@@ -86,11 +87,7 @@ def test_build_parse_and_verify_pack(tmp_path: Path) -> None:
 
 
 def test_cdn_manifest_range_and_host_fallbacks(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-    )
+    cfg = make_settings(tmp_path)
     cfg.ensure_dirs()
 
     # Path traversal helper guard
@@ -187,8 +184,6 @@ def test_cdn_manifest_range_and_host_fallbacks(tmp_path: Path) -> None:
 
 
 def test_sbin_v3_empty_manifest_structure() -> None:
-    import struct
-
     raw = build_empty_manifest_sb()
     magic, version = struct.unpack_from("<4sI", raw, 0)
     assert magic == b"SBIN"
@@ -212,23 +207,7 @@ def test_sbin_v3_empty_manifest_structure() -> None:
     assert len(chunks["CDAT"]) % 4 == 0
 
 
-def _build_string_chunks(strs: list[str]) -> tuple[bytes, bytes]:
-    chdr = bytearray()
-    cdat = bytearray()
-    for s in strs:
-        enc = s.encode("utf-8")
-        off = len(cdat)
-        cdat.extend(enc)
-        cdat.append(0)
-        chdr.extend(off.to_bytes(4, "little") + len(enc).to_bytes(4, "little"))
-    while len(cdat) % 4:
-        cdat.append(0)
-    return bytes(chdr), bytes(cdat)
-
-
 def test_patch_sbin_community_event_buildables_in_place() -> None:
-    import struct
-
     strs = [
         "",
         "community_event_resources",
@@ -238,7 +217,7 @@ def test_patch_sbin_community_event_buildables_in_place() -> None:
         "_hud_construct_monument_build_ces",
         "_hud_construct_building_build",
     ]
-    chdr, cdat = _build_string_chunks(strs)
+    chdr, cdat = sbin_strings(strs)
 
     # Synthetic ot=1 dict with 3 entries using exact SBIN v3 <HHHH header layout:
     # entry 0 @4:  (k=1 community_event_resources, ft=0x0d, voff=12, fe=0) -> u16 4 (len 2, next @14)
@@ -276,8 +255,6 @@ def test_patch_sbin_community_event_buildables_in_place() -> None:
 
 
 def test_convert_sbin_event_buildable_costs_to_simoleons_in_place() -> None:
-    import struct
-
     strs = [
         "",
         "BuildableLot",
@@ -290,7 +267,7 @@ def test_convert_sbin_event_buildable_costs_to_simoleons_in_place() -> None:
         "EVENT_RESOURCE_1",
         "EVENT_RESOURCE_2",
     ]
-    chdr, cdat = _build_string_chunks(strs)
+    chdr, cdat = sbin_strings(strs)
 
     stru = struct.pack("<HHH", 1, 0, 2) + struct.pack("<HHH", 4, 2, 3)
     fiel = b"".join(

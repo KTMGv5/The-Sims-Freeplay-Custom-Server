@@ -97,7 +97,7 @@ final class SFPClientBridge {
         return staticString("sAuthToken");
     }
 
-    /** SFPPrivateClient.makeSectionLabel(ctx, text), or null if it can't be called. */
+    /** Calls a public static SFPPrivateClient method; null if it can't be called. */
     static Object call(String method, Class<?>[] types, Object... args) {
         try {
             Method m = client().getMethod(method, types);

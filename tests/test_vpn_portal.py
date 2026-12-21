@@ -3,7 +3,6 @@ and iOS 6.1.6 / iOS 8.4.1 `.mobileconfig` profile generator."""
 
 from __future__ import annotations
 
-import base64
 import json
 import plistlib
 from pathlib import Path
@@ -11,8 +10,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.vpn.routes import is_local_or_vpn_client
+from tests.conftest import make_settings
 
 
 def test_local_and_vpn_ip_guard() -> None:
@@ -31,12 +30,7 @@ def test_local_and_vpn_ip_guard() -> None:
 
 
 def test_vpn_portal_config_users_and_ios_mobileconfig(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
 
     with TestClient(create_app(cfg)) as client:
         # 1. Portal HTML & linked buttons from /admin and /tweak

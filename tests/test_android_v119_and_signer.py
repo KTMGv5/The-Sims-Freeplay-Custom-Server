@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import subprocess
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -19,65 +18,18 @@ from sfp_server.cloudcell.sync import (
     SUBSYNC_GET_DOWNLOAD_URLS,
     SUBSYNC_GET_UPLOAD_URL,
 )
-from sfp_server.config import ServerSettings
 from tools.apk_signer import (
     ensure_signing_keypair,
     sign_apk_v1_v2,
     verify_apk_v2_signature,
 )
+from tests.conftest import cc_sync, make_settings
 
-
-def _cc_sync(
-    client: TestClient,
-    *,
-    member_id: int,
-    game_version: int,
-    subsyncs: list[tuple[int, int, int, bytes]],
-    auth_records: list[tuple[int, list[str]]] | None = None,
-    headers: dict[str, str] | None = None,
-) -> tuple[int, list[bytes]]:
-    w = BinaryWriter()
-    w.write_u32(31)
-    w.write_u32(36)
-    w.write_u32(game_version)
-    w.write_u32(1)
-    for s in ["com.ea.games.simsfreeplay_na", "AA", "ID-AND", "Android", "Pixel", "14", ""]:
-        w.write_string(s)
-    w.write_u32(0)
-    recs = auth_records or []
-    w.write_u32(len(recs))
-    for atype, flds in recs:
-        w.write_u32(atype)
-        for idx in range(4):
-            w.write_string(flds[idx] if idx < len(flds) else "")
-    w.write_u32(member_id)
-    for sid, ver, flag, payload in subsyncs:
-        w.write_u32(sid)
-        w.write_u32(ver)
-        w.write_u32(flag)
-        w.write_sub_blob(payload)
-
-    resp = client.post("/CC_Sync.php", content=double_box(w.to_bytes(), xor_seed=0x21), headers=headers or {})
-    assert resp.status_code == 200
-    r = BinaryReader(double_unbox(resp.content))
-    assert r.read_u32() == 1
-    _cfg_ver = r.read_u32()
-    out_mid = r.read_u32()
-    _b1 = r.read_bool()
-    _b2 = r.read_bool()
-    blobs = [r.read_sub_blob() for _ in subsyncs]
-    assert r.read_u32() == 0
-    assert r.eof()
-    return out_mid, blobs
+_ANDROID_DEVICE = ["com.ea.games.simsfreeplay_na", "AA", "ID-AND", "Android", "Pixel", "14", ""]
 
 
 def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
 
     with TestClient(create_app(cfg)) as client:
         # Register a private account so Android & iOS share the same Cloudcell member_id
@@ -92,8 +44,9 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
         req_up = BinaryWriter()
         req_up.write_string("AAAA")
         req_up.write_string("U0JJTg==")
-        mid_ios, [up_ios] = _cc_sync(
+        mid_ios, [up_ios] = cc_sync(
             client,
+            client_strings=_ANDROID_DEVICE,
             member_id=0xFFFFFFFF,
             game_version=1665,
             subsyncs=[(SUBSYNC_GET_UPLOAD_URL, 1, 0, req_up.to_bytes())],
@@ -108,8 +61,9 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
         ).status_code == 200
 
         # 2. Modern v119 (ver=11900) connecting directly via LAN IP Host -> uses "v119" slot & LAN Host
-        mid_119, [up_119] = _cc_sync(
+        mid_119, [up_119] = cc_sync(
             client,
+            client_strings=_ANDROID_DEVICE,
             member_id=0xFFFFFFFF,
             game_version=11900,
             subsyncs=[(SUBSYNC_GET_UPLOAD_URL, 1, 0, req_up.to_bytes())],
@@ -127,8 +81,9 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
         # 3. Downloading from v5.26.1 NEVER sees the v119 save, and v119 sees its own v119 save
         req_dl = BinaryWriter()
         req_dl.write_u32(0)
-        _, [dl_ios] = _cc_sync(
+        _, [dl_ios] = cc_sync(
             client,
+            client_strings=_ANDROID_DEVICE,
             member_id=mid_ios,
             game_version=1665,
             subsyncs=[(SUBSYNC_GET_DOWNLOAD_URLS, 1, 0, req_dl.to_bytes())],
@@ -139,8 +94,9 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
         ios_pairs = [(r_ios.read_string(), r_ios.read_string()) for _ in range(4)]
         assert ios_pairs[2][1] == f"http://cdn.skum.eamobile.com/cloudsave/download/{mid_ios}/ios"
 
-        _, [dl_119] = _cc_sync(
+        _, [dl_119] = cc_sync(
             client,
+            client_strings=_ANDROID_DEVICE,
             member_id=mid_119,
             game_version=11900,
             subsyncs=[(SUBSYNC_GET_DOWNLOAD_URLS, 1, 0, req_dl.to_bytes())],
@@ -161,8 +117,9 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
         bulk.write_u32(1)
         bulk.write_u32(len(sub_bytes))
         bulk.write_bytes(sub_bytes)
-        _, [bulk_resp] = _cc_sync(
+        _, [bulk_resp] = cc_sync(
             client,
+            client_strings=_ANDROID_DEVICE,
             member_id=mid_119,
             game_version=11900,
             subsyncs=[(SUBSYNC_BULK_REQUEST, 1, 0, bulk.to_bytes())],
@@ -175,12 +132,7 @@ def test_cloud_save_version_isolation_and_direct_host_urls(tmp_path: Path) -> No
 
 
 def test_sfp_live_cdn_routes_and_glu_stub(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     cfg.ensure_dirs()
     live_file = cfg.assets_dir / "sfp-live" / "updates" / "datapush_manifest.sb"
     live_file.parent.mkdir(parents=True, exist_ok=True)
@@ -282,12 +234,7 @@ def test_patch_network_security_enables_cleartext_in_manifest(tmp_path: Path) ->
 
 
 def test_cloudcell_proto40_and_android_synergy_endpoints(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
 
     with TestClient(create_app(cfg)) as client:
         assert client.head("/cc_status").status_code == 200
@@ -411,13 +358,7 @@ def test_cloudcell_proto40_and_android_synergy_endpoints(tmp_path: Path) -> None
 
 
 def test_device_member_binding_cloudsave_bonus_and_v119_mtx_skus(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-        playtime_starter_points=100,
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain", playtime_starter_points=100)
     mtx_sb = cfg.assets_dir / "v119_test" / "cache" / "published" / "data" / "mtx.sb"
     mtx_sb.parent.mkdir(parents=True, exist_ok=True)
     mtx_sb.write_bytes(b"SBIN\x04\x00\x00\x00\x00com.ea.mtx.500099901\x00com.ea.mtx.500099902\x00")
@@ -534,13 +475,7 @@ def test_device_member_binding_cloudsave_bonus_and_v119_mtx_skus(tmp_path: Path)
 
 
 def test_android_store_skus_and_offerwall_gift_filter(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-        playtime_starter_points=300,
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain", playtime_starter_points=300)
     mtx_sb = cfg.assets_dir / "v119_gp" / "cache" / "published" / "data" / "mtx.sb"
     mtx_sb.parent.mkdir(parents=True, exist_ok=True)
     mtx_sb.write_bytes(b"SBIN\x04\x00\x00\x00\x00com.ea.mtx.500088801\x00862680\x00862681\x00")
@@ -679,12 +614,7 @@ def test_android_google_play_login_callback_not_cancelled_and_head_headers(tmp_p
     assert "sSessionChanged:Z" in mode0_branch
     assert "GooglePlayWorker;->c(" in mode0_branch
 
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         reg = client.post(
             "/private/register",

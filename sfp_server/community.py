@@ -344,55 +344,54 @@ def touch_architect_manifest_if_present(cfg: ServerSettings) -> None:
 
 def render_community_hub_html(*, auth_enabled: bool = True) -> str:
     """Return strict-ES5 Material 3 Dark Community Hub portal (`/community`)."""
-    back_tweak = '<a class="pill-btn" href="/tweak">Device Setup</a>'
-    return f"""<!DOCTYPE html>
+    return """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>SimTown Community Hub</title>
 <style>
-  * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-  body {{ margin: 0; padding: 18px; background: #0c0f14; color: #f1f5f9; line-height: 1.45; }}
-  .wrap {{ max-width: 1060px; margin: 0 auto; }}
-  .hdr {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }}
-  h1 {{ margin: 0; font-size: 22px; color: #34d399; }}
-  .sub {{ font-size: 12.5px; color: #9ba7b8; }}
-  .pill-btn {{
+  * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { margin: 0; padding: 18px; background: #0c0f14; color: #f1f5f9; line-height: 1.45; }
+  .wrap { max-width: 1060px; margin: 0 auto; }
+  .hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 22px; color: #34d399; }
+  .sub { font-size: 12.5px; color: #9ba7b8; }
+  .pill-btn {
     display: inline-block; padding: 8px 14px; border-radius: 20px; border: 1px solid rgba(255,255,255,0.14);
     background: #181d25; color: #f1f5f9; font-size: 12.5px; font-weight: 700; text-decoration: none; cursor: pointer;
-  }}
-  .pill-btn.primary {{ background: #34d399; color: #052e1e; border-color: #34d399; }}
-  .hero {{
+  }
+  .pill-btn.primary { background: #34d399; color: #052e1e; border-color: #34d399; }
+  .hero {
     border-radius: 20px; padding: 18px 20px; margin-bottom: 18px;
     background: linear-gradient(135deg, rgba(19,53,41,0.85), rgba(19,43,61,0.85));
     border: 1px solid rgba(52,211,153,0.3);
-  }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }}
-  .card {{
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card {
     background: #111419; border: 1px solid rgba(255,255,255,0.10); border-radius: 18px; padding: 16px; margin-bottom: 16px;
-  }}
-  .card h2 {{ margin: 0 0 10px; font-size: 16px; color: #8cd4fa; }}
-  .badge {{
+  }
+  .card h2 { margin: 0 0 10px; font-size: 16px; color: #8cd4fa; }
+  .badge {
     display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700;
     background: #133529; color: #7ee8b8; margin-left: 6px;
-  }}
-  .badge.gold {{ background: #332711; color: #fde08d; }}
-  .row-item {{
+  }
+  .badge.gold { background: #332711; color: #fde08d; }
+  .row-item {
     padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,0.07);
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  }}
-  .row-item:last-child {{ border-bottom: 0; }}
-  .muted {{ color: #9ba7b8; font-size: 12px; }}
-  input, select {{
+  }
+  .row-item:last-child { border-bottom: 0; }
+  .muted { color: #9ba7b8; font-size: 12px; }
+  input, select {
     width: 100%; height: 38px; padding: 0 11px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14);
     background: #212833; color: #f1f5f9; font-size: 13px; margin-bottom: 9px;
-  }}
-  .toast {{
+  }
+  .toast {
     display: none; position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
     background: #1e2430; color: #f1f5f9; padding: 10px 18px; border-radius: 22px;
     border: 1px solid #34d399; font-size: 13px; z-index: 999;
-  }}
+  }
 </style>
 </head>
 <body>
@@ -403,7 +402,7 @@ def render_community_hub_html(*, auth_enabled: bool = True) -> str:
       <div class="sub">Cross-Platform Events, Achievements, Titles &amp; Architect Showcase (iOS &amp; Android)</div>
     </div>
     <div>
-      {back_tweak}
+      <a class="pill-btn" href="/tweak">Device Setup</a>
       <button type="button" class="pill-btn primary" onclick="loadCommunity()">Refresh</button>
     </div>
   </div>
@@ -463,180 +462,180 @@ def render_community_hub_html(*, auth_enabled: bool = True) -> str:
 <script>
 var hubToken = window.localStorage ? (localStorage.getItem("sfp_hub_token") || "") : "";
 
-function escH(s) {{
+function escH(s) {
   return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}}
+}
 
-function showToast(msg) {{
+function showToast(msg) {
   var t = document.getElementById("hub-toast");
   t.textContent = msg;
   t.style.display = "block";
-  setTimeout(function() {{ t.style.display = "none"; }}, 2600);
-}}
+  setTimeout(function() { t.style.display = "none"; }, 2600);
+}
 
-function hubReq(method, url, body, cb) {{
+function hubReq(method, url, body, cb) {
   var xhr = new XMLHttpRequest();
   xhr.open(method, url, true);
   xhr.setRequestHeader("Accept", "application/json");
   if (hubToken) xhr.setRequestHeader("Authorization", "Bearer " + hubToken);
   if (body) xhr.setRequestHeader("Content-Type", "application/json");
-  xhr.onreadystatechange = function() {{
+  xhr.onreadystatechange = function() {
     if (xhr.readyState !== 4) return;
     var data = null;
-    try {{ data = JSON.parse(xhr.responseText || "{{}}"); }} catch (e) {{}}
+    try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
     cb(xhr.status, data);
-  }};
+  };
   xhr.send(body ? JSON.stringify(body) : null);
-}}
+}
 
-function loadCommunity() {{
-  hubReq("GET", "/private/community/overview", null, function(st, data) {{
+function loadCommunity() {
+  hubReq("GET", "/private/community/overview", null, function(st, data) {
     if (st !== 200 || !data) return;
     var ev = data.active_event;
     var mult = data.pt_multiplier || 1.0;
-    if (ev) {{
+    if (ev) {
       document.getElementById("event-title").innerHTML = escH(ev.title) + ' <span class="badge gold">' + escH(mult) + 'x PT</span>';
       document.getElementById("event-desc").textContent = (ev.description || ev.announcement || "Active Event") + " · Weather: " + (ev.weather || "auto");
-    }} else {{
+    } else {
       document.getElementById("event-title").innerHTML = 'Standard SimTown Mode <span class="badge">1.0x PT</span>';
       document.getElementById("event-desc").textContent = "No special weekend festival running right now. Check back soon or ask an Admin!";
-    }}
+    }
 
     var tlb = data.town_leaderboard || [];
     var tHtml = "";
-    for (var i = 0; i < tlb.length; i++) {{
+    for (var i = 0; i < tlb.length; i++) {
       var row = tlb[i];
       var ttl = row.active_title ? ('<span class="badge gold">' + escH(row.active_title) + "</span>") : "";
       tHtml += '<div class="row-item"><div><b>#' + (i + 1) + " " + escH(row.display_name) + "</b>" + ttl + '</div>'
         + '<div class="muted">' + Number(row.town_value || 0).toLocaleString() + " §</div></div>";
-    }}
+    }
     document.getElementById("town-lb").innerHTML = tHtml || '<span class="muted">No towns synced yet.</span>';
 
     var plb = data.playtime_leaderboard || [];
     var pHtml = "";
-    for (var j = 0; j < plb.length; j++) {{
+    for (var j = 0; j < plb.length; j++) {
       var pr = plb[j];
       var mins = Math.floor((pr.playtime_seconds || 0) / 60);
       var pttl = pr.active_title ? ('<span class="badge">' + escH(pr.active_title) + "</span>") : "";
       pHtml += '<div class="row-item"><div><b>#' + (j + 1) + " " + escH(pr.display_name || pr.username) + "</b>" + pttl + '</div>'
         + '<div class="muted">' + mins + "m · " + (pr.achievements_count || 0) + " ach</div></div>";
-    }}
+    }
     document.getElementById("playtime-lb").innerHTML = pHtml || '<span class="muted">No players registered yet.</span>';
 
     var arch = data.architect_homes || [];
     var aHtml = "";
-    for (var k = 0; k < arch.length; k++) {{
+    for (var k = 0; k < arch.length; k++) {
       var h = arch[k];
       var feat = (h.status === "featured") ? '<span class="badge gold">FEATURED</span>' : '<span class="badge">APPROVED</span>';
       aHtml += '<div class="row-item"><div><b>' + escH(h.lot_name) + "</b>" + feat
         + '<div class="muted">by ' + escH(h.builder_name) + " · " + escH(h.style_tag) + (h.description ? (" — " + escH(h.description)) : "") + "</div></div>"
         + '<div><button type="button" class="pill-btn" onclick="voteLot(' + h.id + ')">Vote (' + (h.votes || 0) + ")</button></div></div>";
-    }}
+    }
     document.getElementById("arch-list").innerHTML = aHtml || '<span class="muted">No approved showcase lots yet — sign in to submit yours!</span>';
-  }});
+  });
   if (hubToken) loadProfile();
-}}
+}
 
-function loadProfile() {{
-  hubReq("GET", "/private/achievements", null, function(st, data) {{
-    if (st !== 200 || !data || !data.ok) {{
+function loadProfile() {
+  hubReq("GET", "/private/achievements", null, function(st, data) {
+    if (st !== 200 || !data || !data.ok) {
       hubToken = "";
       if (window.localStorage) localStorage.removeItem("sfp_hub_token");
       document.getElementById("auth-box").style.display = "block";
       document.getElementById("profile-box").style.display = "none";
       document.getElementById("arch-submit-box").style.display = "none";
       return;
-    }}
+    }
     document.getElementById("auth-box").style.display = "none";
     document.getElementById("profile-box").style.display = "block";
     document.getElementById("arch-submit-box").style.display = "block";
 
-    var acct = data.account || {{}};
+    var acct = data.account || {};
     document.getElementById("profile-summary").textContent = (acct.display_name || acct.username || "Player")
       + " (@" + (acct.username || "") + ") · " + (acct.playtime_points || 0) + " PT · Title: " + (acct.active_title || "None");
 
     var sel = document.getElementById("title-select");
     var opts = '<option value="">(No Title Equipped)</option>';
     var titles = data.unlocked_titles || [];
-    for (var i = 0; i < titles.length; i++) {{
+    for (var i = 0; i < titles.length; i++) {
       var t = titles[i];
       opts += '<option value="' + escH(t) + '"' + (acct.active_title === t ? " selected" : "") + ">" + escH(t) + "</option>";
-    }}
+    }
     sel.innerHTML = opts;
 
     var cat = data.catalog || [];
     var cHtml = "";
-    for (var j = 0; j < cat.length; j++) {{
+    for (var j = 0; j < cat.length; j++) {
       var a = cat[j];
       var badge = a.unlocked ? '<span class="badge">UNLOCKED +' + a.reward_pt + ' PT</span>' : '<span class="badge gold">+' + a.reward_pt + ' PT</span>';
       cHtml += '<div class="row-item"><div><b>' + escH(a.name) + "</b>" + badge + '<div class="muted">' + escH(a.description) + "</div></div>"
         + '<div class="muted">Title: ' + escH(a.title) + "</div></div>";
-    }}
+    }
     document.getElementById("ach-list").innerHTML = cHtml;
-  }});
-}}
+  });
+}
 
-function hubLogin() {{
+function hubLogin() {
   var u = document.getElementById("hub-user").value;
   var p = document.getElementById("hub-pass").value;
-  hubReq("POST", "/private/login", {{ username: u, password: p }}, function(st, data) {{
-    if (st === 200 && data && data.ok && data.account) {{
+  hubReq("POST", "/private/login", { username: u, password: p }, function(st, data) {
+    if (st === 200 && data && data.ok && data.account) {
       hubToken = data.account.auth_token || "";
       if (window.localStorage) localStorage.setItem("sfp_hub_token", hubToken);
       showToast("Signed in as " + data.account.username);
       loadCommunity();
-    }} else {{
+    } else {
       showToast((data && data.message) || "Invalid login");
-    }}
-  }});
-}}
+    }
+  });
+}
 
-function hubLogout() {{
+function hubLogout() {
   hubToken = "";
   if (window.localStorage) localStorage.removeItem("sfp_hub_token");
   document.getElementById("auth-box").style.display = "block";
   document.getElementById("profile-box").style.display = "none";
   document.getElementById("arch-submit-box").style.display = "none";
-}}
+}
 
-function equipSelectedTitle() {{
+function equipSelectedTitle() {
   var val = document.getElementById("title-select").value;
-  hubReq("POST", "/private/achievements/title", {{ title: val }}, function(st, data) {{
-    if (st === 200 && data && data.ok) {{
+  hubReq("POST", "/private/achievements/title", { title: val }, function(st, data) {
+    if (st === 200 && data && data.ok) {
       showToast("Equipped title: " + (val || "None"));
       loadCommunity();
-    }} else {{
+    } else {
       showToast((data && data.detail) || "Could not equip title");
-    }}
-  }});
-}}
+    }
+  });
+}
 
-function submitArchitectLot() {{
+function submitArchitectLot() {
   var lot = document.getElementById("sub-lot").value;
   var style = document.getElementById("sub-style").value;
   var desc = document.getElementById("sub-desc").value;
-  hubReq("POST", "/private/architect/submit", {{ lot_name: lot, style_tag: style, description: desc }}, function(st, data) {{
-    if (st === 200 && data && data.ok) {{
+  hubReq("POST", "/private/architect/submit", { lot_name: lot, style_tag: style, description: desc }, function(st, data) {
+    if (st === 200 && data && data.ok) {
       document.getElementById("sub-lot").value = "";
       document.getElementById("sub-desc").value = "";
       showToast("Submitted lot for Admin review!");
       loadCommunity();
-    }} else {{
+    } else {
       showToast((data && data.detail) || "Sign in first to submit");
-    }}
-  }});
-}}
+    }
+  });
+}
 
-function voteLot(id) {{
-  hubReq("POST", "/private/architect/" + id + "/vote", {{}}, function(st, data) {{
-    if (st === 200 && data && data.ok) {{
+function voteLot(id) {
+  hubReq("POST", "/private/architect/" + id + "/vote", {}, function(st, data) {
+    if (st === 200 && data && data.ok) {
       showToast(data.added ? "Vote recorded!" : "You already voted for this lot");
       loadCommunity();
-    }} else {{
+    } else {
       showToast((data && (data.detail || data.message)) || "Sign in first to vote");
-    }}
-  }});
-}}
+    }
+  });
+}
 
 loadCommunity();
 </script>

@@ -78,7 +78,6 @@
 #define SFP_PHONE_OFF_IN_INV    0x8eU          // u8: browsing the inventory
 #define SFP_PHONE_OFF_MASK      0x94U          // uint32[2]: category on the items page
 
-
 typedef void (*SFPBuyPopulateFn)(void *list, uint32_t *mask, int flag);
 typedef void (*SFPBuyEnumFn)(void **out, void *catalog, uint32_t *mask, void *sorter, int opts);
 typedef void *(*SFPBuyListDtorFn)(void *list);
@@ -128,6 +127,8 @@ static BOOL sSFPBuyCapturing = NO;
 static BOOL sSFPBuyEnumRan = NO;
 static NSMutableArray *sSFPBuyCaptured = nil;
 
+// The fast catalog is the buy UI now (no switch). The stock list still takes over when the
+// prologue checks fail (another game build) or a tab has no enumerator (event items).
 static volatile BOOL sSFPBuyCatalogOn = NO;
 static void *volatile sSFPBuyList = NULL;      // game thread writes; tick reads
 static volatile int32_t sSFPBuyGen = 0;
@@ -222,12 +223,6 @@ static void SFPBuyChainString(void *list, char *out, size_t cap) {
 }
 #endif
 static void SFPBuyCatalogPostVisible(BOOL visible, int32_t gen);
-
-// The fast catalog is the buy UI now (no switch). The stock list still takes over when the
-// prologue checks fail (another game build) or a tab has no enumerator (event items).
-static BOOL SFPBuyCatalogEnabledPref(void) {
-    return YES;
-}
 
 // On screen = the list and every ancestor have their visible flag set, except the list's
 // Scrollable container: the game hides that ~90 ms after populate because the list has no
@@ -765,7 +760,7 @@ static int SFPInstallBuyThumbHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) 
 
 // Returns the number of hooks installed (0 when the binary does not match).
 static int SFPInstallBuyCatalogHooks(uintptr_t slide, SFPMSHookFunctionFn hookFn) {
-    sSFPBuyCatalogOn = SFPBuyCatalogEnabledPref();
+    sSFPBuyCatalogOn = YES;
     sSFPBuySlide = slide;
     BOOL ok =
         SFPVerifyWords4(slide + SFP_BUY_POPULATE_ADDR,  0xe92d40f0U, 0xe28d700cU, 0xe92d0d00U, 0xe24dd0e8U) &&

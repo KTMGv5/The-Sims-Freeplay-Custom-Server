@@ -53,11 +53,7 @@ _COMPAT_MEMBER_LOCKS: dict[int, threading.Lock] = {}
 
 def _compat_lock_for_member(member_id: int) -> threading.Lock:
     with _COMPAT_LOCKS_GUARD:
-        lock = _COMPAT_MEMBER_LOCKS.get(member_id)
-        if lock is None:
-            lock = threading.Lock()
-            _COMPAT_MEMBER_LOCKS[member_id] = lock
-        return lock
+        return _COMPAT_MEMBER_LOCKS.setdefault(member_id, threading.Lock())
 
 
 def decompress_cloud_save(raw: bytes) -> bytes:
@@ -263,7 +259,7 @@ def _read_or_build_ios_compat_save_locked(
     v119_save_row: dict[str, Any],
     *,
     load_bytes: bool,
-) -> tuple[Path, bytes, int, str, str, str]:
+) -> tuple[bytes, int, str, str, str]:
     resolved_root = saves_root.resolve()
     save_dir = (resolved_root / str(member_id)).resolve()
     compat_path = save_dir / "ios_compat.sav"
@@ -277,7 +273,6 @@ def _read_or_build_ios_compat_save_locked(
                 body = compat_path.read_bytes() if load_bytes else b""
                 size_val = len(body) if load_bytes else compat_path.stat().st_size
                 return (
-                    compat_path,
                     body,
                     size_val,
                     str(cached["md5_hex"]),
@@ -338,7 +333,7 @@ def _read_or_build_ios_compat_save_locked(
                 except OSError:
                     pass
 
-    return compat_path, (zbin_bytes if load_bytes else b""), len(zbin_bytes), md5_hex, md5_b64, meta_db_b64
+    return (zbin_bytes if load_bytes else b""), len(zbin_bytes), md5_hex, md5_b64, meta_db_b64
 
 
 def read_or_build_ios_compat_save(
@@ -350,20 +345,4 @@ def read_or_build_ios_compat_save(
 ) -> tuple[bytes, int, str, str, str]:
     """Thread-safe atomic cache lookup/build returning `(bytes, size, md5_hex, md5_b64, meta_db)`."""
     with _compat_lock_for_member(member_id):
-        _p, body, sz, md5_hex, md5_b64, meta_db = _read_or_build_ios_compat_save_locked(
-            saves_root, member_id, v119_save_row, load_bytes=load_bytes
-        )
-        return body, sz, md5_hex, md5_b64, meta_db
-
-
-def get_or_build_ios_compat_save(
-    saves_root: Path,
-    member_id: int,
-    v119_save_row: dict[str, Any],
-) -> tuple[Path, str, str, str]:
-    """Return `(compat_sav_path, md5_hex, md5_b64, x_amz_meta_db_b64)` cached for `v119_save_row`."""
-    with _compat_lock_for_member(member_id):
-        compat_path, _body, _sz, md5_hex, md5_b64, meta_db_b64 = _read_or_build_ios_compat_save_locked(
-            saves_root, member_id, v119_save_row, load_bytes=False
-        )
-        return compat_path, md5_hex, md5_b64, meta_db_b64
+        return _read_or_build_ios_compat_save_locked(saves_root, member_id, v119_save_row, load_bytes=load_bytes)

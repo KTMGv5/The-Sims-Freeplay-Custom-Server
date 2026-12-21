@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
+import re
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
 
+from sfp_server.app import create_app
 from sfp_server.cdn.buy_catalog import BuyCatalogCache
+from sfp_server.config import ServerSettings
+from tests.conftest import game_words
 
 _CDN = Path(__file__).resolve().parent.parent / "assets" / "fm-0036"
 
@@ -35,8 +42,6 @@ def test_buy_catalog_includes_build_mode_surfaces() -> None:
 
 
 def test_surface_thumbnail_crops_like_the_game() -> None:
-    from PIL import Image
-
     from sfp_server.cdn.buy_thumbs import surface_thumbnail
 
     img = Image.new("RGBA", (256, 256), (255, 0, 0, 255))
@@ -54,11 +59,6 @@ def test_surface_thumbnail_crops_like_the_game() -> None:
     reason="surface textures not present",
 )
 def test_buy_thumb_route_serves_surface_png(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-
-    from sfp_server.app import create_app
-    from sfp_server.config import ServerSettings
-
     cfg = ServerSettings(data_dir=tmp_path / "data", assets_dir=_CDN.parent, certs_dir=tmp_path / "certs")
     with TestClient(create_app(cfg)) as client:
         r = client.get("/private/buy-thumb/WALL_WALLPAPER_04.png")
@@ -71,11 +71,6 @@ def test_buy_thumb_route_serves_surface_png(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not (_CDN / "datapush_dlc_events.txt").is_file(), reason="live DataPush pack not present")
 def test_buy_catalog_route_serves_gzip_and_304(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-
-    from sfp_server.app import create_app
-    from sfp_server.config import ServerSettings
-
     cfg = ServerSettings(data_dir=tmp_path / "data", assets_dir=_CDN.parent, certs_dir=tmp_path / "certs")
     with TestClient(create_app(cfg)) as client:
         r = client.get("/private/buy-catalog")
@@ -86,11 +81,6 @@ def test_buy_catalog_route_serves_gzip_and_304(tmp_path: Path) -> None:
 
 
 def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
-    import os
-    import re
-    import struct
-    import zipfile
-
     src = (Path(__file__).resolve().parent.parent / "tweak" / "SFPBuyCatalogGame.h").read_text(encoding="utf-8")
     defines = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"#define (SFP_(?:BUY|THUMB)_\w+_ADDR)\s+0x([0-9a-fA-F]+)UL", src)}
     checks = [
@@ -122,23 +112,8 @@ def test_ios_buy_catalog_hook_prologues_match_real_binary() -> None:
     for gone in ("UICollectionViewCell", "CAGradientLayer", "SFPPerfGraphView", "SFPDevLabViewController"):
         assert gone not in legacy_src and gone not in lite_src
 
-    ipa = os.environ.get("SFP_IPA_5261_PATH")
-    if not ipa or not Path(ipa).is_file():
-        pytest.skip("SFP_IPA_5261_PATH not set")
-    with zipfile.ZipFile(ipa) as zf:
-        name = next(n for n in zf.namelist() if n.endswith(".app/SIMS3_UNIVERSAL"))
-        data = zf.read(name)
-    segs = []
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 28
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, off)
-        if cmd == 1:
-            segs.append(struct.unpack_from("<IIII", data, off + 24))
-        off += size
     for addr, words in checks:
-        seg = next(s for s in segs if s[0] <= addr < s[0] + s[3])
-        assert list(struct.unpack_from("<4I", data, seg[2] + addr - seg[0])) == words, hex(addr)
+        assert game_words(addr) == words, hex(addr)
 
 
 _THUMB_PACK = (
@@ -148,9 +123,6 @@ _THUMB_PACK = (
 
 @pytest.mark.skipif(not _THUMB_PACK.is_file(), reason="thumbnail texture packs not present")
 def test_object_icons_come_from_texture_packs_right_side_up(tmp_path: Path) -> None:
-    from PIL import Image
-    import io
-
     from sfp_server.cdn.buy_thumbs import ObjectIcons, SurfaceThumbs
 
     icons = ObjectIcons(_CDN.parent)
@@ -181,10 +153,6 @@ def test_placeholder_names_become_readable() -> None:
 
 @pytest.mark.skipif(not (_CDN / "datapush_dlc_models.txt").is_file(), reason="DLC model pack not present")
 def test_server_draws_objects_the_game_cannot(tmp_path: Path) -> None:
-    import io
-
-    from PIL import Image
-
     from sfp_server.cdn.buy_thumbs import ObjectIcons, SurfaceThumbs
 
     icons = ObjectIcons(_CDN.parent)

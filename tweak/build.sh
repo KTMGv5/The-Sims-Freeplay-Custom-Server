@@ -82,7 +82,7 @@ Package: com.sfp.private.core
 Name: Sims FreePlay Private Core
 Version: $VER
 Architecture: iphoneos-arm
-Description: Stable Core for The Sims FreePlay v5.26.1 Private Server (iOS 8.0+): Private Login, RBAC, In-Game Mod Catalog, Dynamic Plugin Loader, Playtime Store, Party Boat neighbors, DataPush Full-DLC unlock, Crash Reporter, and Addon Host API v4.
+Description: Stable Core for The Sims FreePlay v5.26.1 Private Server (iOS 8.0+): Private Login, RBAC, Dynamic Plugin Loader, Playtime Store, Party Boat neighbors, DataPush Full-DLC unlock, Crash Reporter, and Addon Host API v4.
 Maintainer: SFP Private Server
 Author: SFP Private Server
 Section: Tweaks

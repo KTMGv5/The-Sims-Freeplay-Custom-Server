@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from sfp_server.cdn.sbin import _OT1_FIELD_SIZES, parse_sbin_chunks, serialize_sbin
+from sfp_server.cdn.sbin import _OT1_FIELD_SIZES, _chunk_strings, _pack_strings, parse_sbin_chunks, serialize_sbin
 
 _M3G_MAGIC = (b"\xabIM4M3G\xbb\r\n\x1a\n", b"\xabIM3M3G\xbb\r\n\x1a\n")
 _TEX_REF_RE = re.compile(rb"[A-Za-z0-9_./-]{3,}\.(?:m3g|sba)")
@@ -114,11 +114,7 @@ class SbinDoc:
             if req not in ch:
                 raise ValueError(f"Missing required SBIN chunk {req!r}")
         self.chunks = chunks
-        self.chunk_map = ch
-        self.strs: list[str] = [
-            ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-            for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-        ]
+        self.strs: list[str] = _chunk_strings(ch)
         self.str_to_idx: dict[str, int] = {s: i for i, s in enumerate(self.strs)}
         self.ohdr: list[int] = [
             val for (val,) in struct.iter_unpack("<I", ch[b"OHDR"])
@@ -432,18 +428,7 @@ class _SbinV3AppendBuilder:
         if rem:
             self.data.extend(b"\x00" * (4 - rem))
 
-        cdat_buf = bytearray()
-        chdr_buf = bytearray()
-        for s in self.strs:
-            raw = s.encode("utf-8")
-            off = len(cdat_buf)
-            cdat_buf.extend(raw)
-            cdat_buf.append(0)
-            chdr_buf.extend(struct.pack("<II", off, len(raw)))
-        crem = len(cdat_buf) % 4
-        if crem:
-            cdat_buf.extend(b"\x00" * (4 - crem))
-
+        chdr_bytes, cdat_bytes = _pack_strings(self.strs)
         ohdr_bytes = b"".join(struct.pack("<I", val) for val in self.ohdr)
         out_chunks: list[tuple[bytes, bytes]] = []
         for chunk in self.doc.chunks:
@@ -452,9 +437,9 @@ class _SbinV3AppendBuilder:
             elif chunk.tag == b"DATA":
                 out_chunks.append((b"DATA", bytes(self.data)))
             elif chunk.tag == b"CHDR":
-                out_chunks.append((b"CHDR", bytes(chdr_buf)))
+                out_chunks.append((b"CHDR", chdr_bytes))
             elif chunk.tag == b"CDAT":
-                out_chunks.append((b"CDAT", bytes(cdat_buf)))
+                out_chunks.append((b"CDAT", cdat_bytes))
             else:
                 out_chunks.append((chunk.tag, chunk.payload))
         return serialize_sbin(3, out_chunks)
@@ -1096,16 +1081,16 @@ def _index_files_ci(root: Path) -> dict[str, Path]:
     return idx
 
 
-def _resolve_surface_tex_path(tex_name: str, v119_tex_idx: dict[str, Path], ipa_tex_idx: dict[str, Path]) -> tuple[str, Path | None, str | None]:
-    """Return `(ipa_tex_field, sba_source_path, target_m3g_name)` for a v119 surface texture."""
+def _resolve_surface_tex_path(tex_name: str, v119_tex_idx: dict[str, Path], ipa_tex_idx: dict[str, Path]) -> tuple[Path | None, str | None]:
+    """Return `(sba_source_path, target_m3g_name)` for a v119 surface texture."""
     low = tex_name.lower()
     for prefix_cand in (f"texture_{low}", low):
         if f"{prefix_cand}.m3g" in ipa_tex_idx:
-            return tex_name, None, None
+            return None, None
         sba = v119_tex_idx.get(f"{prefix_cand}.sba")
         if sba is not None:
-            return tex_name, sba, f"{prefix_cand}.m3g"
-    return tex_name, None, None
+            return sba, f"{prefix_cand}.m3g"
+    return None, None
 
 
 def _round_robin_pick(
@@ -1206,7 +1191,7 @@ def select_compatible_v119_surfaces(
         tex_raw = row.get("texture", "")
         if not tex_raw:
             continue
-        _tfield, sba_path, m3g_name = _resolve_surface_tex_path(tex_raw, v119_tex_idx, ipa_tex_idx)
+        sba_path, m3g_name = _resolve_surface_tex_path(tex_raw, v119_tex_idx, ipa_tex_idx)
         if sba_path is None and f"{tex_raw.lower()}.m3g" not in ipa_tex_idx and f"texture_{tex_raw.lower()}.m3g" not in ipa_tex_idx:
             continue
 
@@ -1553,7 +1538,7 @@ def select_compatible_v119_objects(
     m3g_refs_cache: dict[Path, list[str]] = {}
     by_cat: dict[str, list[tuple[dict[str, Any], dict[str, Any], dict[str, Path], dict[str, Path]]]] = {}
 
-    for tid, (rec, rec_doc) in o4_nodes.items():
+    for tid, (rec, _rec_doc) in o4_nodes.items():
         if tid in o3_map or rec.get("abstract") or rec.get("add_to_dev_blacklist"):
             continue
         econ = oe4_map.get(tid)
@@ -1775,7 +1760,6 @@ def select_compatible_v119_objects(
             "quality": max(1, min(3, int(econ.get("quality", 1)))),
         }
         by_cat.setdefault(primary_cat, []).append((obj_out, econ_out, need_models, need_tex))
-        _ = rec_doc
 
     chosen = _pick_with_pins(
         by_cat,

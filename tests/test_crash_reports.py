@@ -8,19 +8,11 @@ import time
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
-
-
-def _make_cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-    )
+from tests.conftest import make_settings
 
 
 def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         assert cfg.crashes_dir.is_dir()
 
@@ -109,7 +101,7 @@ def test_crash_report_upload_dedup_auth_and_limits(tmp_path: Path) -> None:
 
 
 def test_admin_crashes_list_get_download_and_delete(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         r1 = client.post(
             "/private/crash-report",

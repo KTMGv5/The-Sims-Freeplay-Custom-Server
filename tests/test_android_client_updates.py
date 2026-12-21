@@ -12,20 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.storage import login_prehash
+from tests.conftest import make_settings
 
 REPO = Path(__file__).resolve().parent.parent
 CLIENT = REPO / "android-tweak" / "smali" / "com" / "sfp" / "privateclient"
-
-
-def _cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
 
 
 @pytest.mark.skipif(shutil.which("javac") is None or shutil.which("java") is None, reason="needs a JDK")
@@ -89,7 +80,7 @@ def test_crash_reports_need_consent() -> None:
 
 
 def test_server_serves_the_android_client(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         assert client.get("/private/android/client").json()["ok"] is False
         assert client.get("/private/android/client.dex").status_code == 404

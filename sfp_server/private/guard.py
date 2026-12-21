@@ -92,6 +92,23 @@ def _ar_members(raw: bytes):
         pos = start + size + (size & 1)
 
 
+def read_deb_control(raw: bytes) -> str:
+    """The control file of a .deb ("" if it has none)."""
+    for name, data in _ar_members(raw):
+        if not name.startswith("control.tar"):
+            continue
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if member.name.lstrip("./") == "control" and member.isfile():
+                        fh = tf.extractfile(member)
+                        return fh.read().decode("utf-8", "replace") if fh else ""
+        except (tarfile.TarError, EOFError, OSError, ValueError):
+            return ""
+        return ""
+    return ""
+
+
 _DEB_VERSION_CACHE: dict[str, tuple[float, int, str]] = {}
 _DEB_VERSION_LOCK = threading.Lock()
 
@@ -109,20 +126,10 @@ def read_deb_version(path: Path) -> str:
             return hit[2]
     version = ""
     try:
-        raw = path.read_bytes()
-        for name, data in _ar_members(raw) or ():
-            if not name.startswith("control.tar"):
-                continue
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
-                for member in tf.getmembers():
-                    if member.name.lstrip("./") == "control" and member.isfile():
-                        fh = tf.extractfile(member)
-                        text = fh.read().decode("utf-8", "replace") if fh else ""
-                        m = re.search(r"^Version:\s*(\S+)", text, re.M)
-                        version = m.group(1) if m else ""
-            break
-    except (OSError, tarfile.TarError, EOFError, ValueError):
-        version = ""
+        m = re.search(r"^Version:\s*(\S+)", read_deb_control(path.read_bytes()), re.M)
+        version = m.group(1) if m else ""
+    except OSError:
+        pass
     with _DEB_VERSION_LOCK:
         _DEB_VERSION_CACHE[key] = (st.st_mtime, st.st_size, version)
     return version
@@ -131,10 +138,9 @@ def read_deb_version(path: Path) -> str:
 class UpdateNotifier:
     """Tracks reported tweak versions and builds the "update available" announcement."""
 
-    def __init__(self, core_deb: Path, *, repeat_sec: float = 12 * 3600, setup_url: str = "") -> None:
+    def __init__(self, core_deb: Path, *, repeat_sec: float = 12 * 3600) -> None:
         self.core_deb = core_deb
         self.repeat_sec = float(repeat_sec)
-        self.setup_url = setup_url
         self._lock = threading.Lock()
         self._reported: dict[int, str] = {}
         self._last_shown: dict[int, float] = {}
@@ -170,10 +176,9 @@ class UpdateNotifier:
             if now - last < self.repeat_sec:
                 return None
             self._last_shown[int(account_id)] = now
-        where = setup_url or self.setup_url
         body = (
             f"SFP Private {latest} is out. Install the new Core and Addons"
-            + (f" from {where}" if where else " from your server's /tweak page")
+            + (f" from {setup_url}" if setup_url else " from your server's /tweak page")
             + ", then restart the game."
         )
         # A fresh id each time so the tweak (which hides ids it has already shown) displays it

@@ -63,12 +63,13 @@ def summarize(raw: bytes) -> dict[str, Any]:
     return {k: info[k] for k in _SUMMARY_KEYS if k in info}
 
 
-def _md5(raw: bytes) -> tuple[str, str]:
+def md5_pair(raw: bytes) -> tuple[str, str]:
+    """`(hex, base64)`: the ETag and Content-MD5 forms."""
     d = hashlib.md5(raw)
     return d.hexdigest(), base64.b64encode(d.digest()).decode("ascii")
 
 
-def _write(path: Path, raw: bytes) -> None:
+def write_atomic(path: Path, raw: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
@@ -103,7 +104,7 @@ class TownLibrary:
         The game reads `x-amz-meta-db` first and ignores a save without it. It holds the file's MD5,
         so metadata from before an edit or conversion can't be reused.
         """
-        md5_hex, md5_b64 = _md5(raw)
+        md5_hex, md5_b64 = md5_pair(raw)
         meta = dict(meta or {})
         if not _meta_matches(meta, md5_b64):
             meta = {"x-amz-meta-db": build_meta_db_b64(
@@ -112,7 +113,7 @@ class TownLibrary:
         with slot_lock(member_id, slot):
             if path.is_file():
                 shutil.copyfile(path, path.with_suffix(".sav.bak"))
-            _write(path, raw)
+            write_atomic(path, raw)
             if slot == "v119":
                 (path.parent / "ios_compat.sav").unlink(missing_ok=True)
             if hold:
@@ -132,7 +133,7 @@ class TownLibrary:
         meta: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Add a copy. The same file is never stored twice."""
-        md5_hex, _ = _md5(raw)
+        md5_hex, _ = md5_pair(raw)
         with slot_lock(member_id, "towns"):
             rows = self.storage.list_saved_towns(member_id)
             same = next((r for r in rows if r["md5_hex"] == md5_hex), None)
@@ -141,7 +142,7 @@ class TownLibrary:
             if not auto:
                 self._check_room(rows)
             file_name = f"{int(time.time())}_{secrets.token_hex(4)}.sav"
-            _write(self._path(member_id, file_name), raw)
+            write_atomic(self._path(member_id, file_name), raw)
             row = self.storage.add_saved_town(
                 member_id=member_id, name=name, game=game_of(raw), file_name=file_name, size_bytes=len(raw),
                 md5_hex=md5_hex, auto=auto, device_name=device_name, summary=summarize(raw), meta=meta or {},

@@ -7,19 +7,14 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import ServerSettings
 from sfp_server.scheduler import scan_plugins_on_disk
+from tests.conftest import make_settings
 
 _RETIRED = ("quicktown", "freecam", "atmosphere", "buildqol", "soundpack")
 
 
 def test_plugin_registry_is_addons_plus_drop_ins_and_prunes_retired(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     cfg.ensure_dirs()
     (cfg.tweak_dir / "sfp-private-addons.deb").write_bytes(b"!<arch>\naddons")
     # A database from an older server still lists the retired 2.4 plugin suite
@@ -85,12 +80,7 @@ def test_ios_tweak_is_core_plus_slim_addons_only() -> None:
 
 
 def test_setup_page_points_players_at_the_public_server(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     cfg.ensure_dirs()
     (cfg.tweak_dir / "sfp-private-core.deb").write_bytes(b"!<arch>\ncore")
     (cfg.tweak_dir / "sfp-private-addons.deb").write_bytes(b"!<arch>\naddons")

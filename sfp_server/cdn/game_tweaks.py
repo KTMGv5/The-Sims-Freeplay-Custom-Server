@@ -837,8 +837,7 @@ def patch_branding_strings_sb(raw_v3: bytes, *, custom_branding: bool = True) ->
         if k_idx < len(new_strs) and v_idx < len(new_strs):
             sid = new_strs[k_idx]
             if sid in ticker_map and ref_counts.get(v_idx, 0) == 1:
-                if new_strs[v_idx] != ticker_map[sid]:
-                    new_strs[v_idx] = ticker_map[sid]
+                new_strs[v_idx] = ticker_map[sid]
                 updated += 1
 
     out_bytes = _rebuild_chunks_with_strings(raw_v3, new_strs)

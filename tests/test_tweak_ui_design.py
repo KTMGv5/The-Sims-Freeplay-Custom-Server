@@ -2,14 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
 import pytest
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
 _audit = pytest.importorskip("tools.audit_tweak_ui")
 parse_theme_tokens = _audit.parse_theme_tokens

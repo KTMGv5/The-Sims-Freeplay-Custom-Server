@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import struct
-from pathlib import Path
 
-import pytest
 
 from sfp_server.cdn.backport import SbinDoc, merge_objects_v3, merge_surfaces_v3
 from sfp_server.cdn.homestore_opt import (
@@ -15,7 +13,7 @@ from sfp_server.cdn.homestore_opt import (
     normalize_style_stem,
     validate_v3_sbin_integrity,
 )
-from sfp_server.cdn.sbin import _pack_chunk, build_datapush_manifest_sb, serialize_sbin
+from sfp_server.cdn.sbin import _pack_chunk
 
 
 def _make_aligned_sbin_v3(

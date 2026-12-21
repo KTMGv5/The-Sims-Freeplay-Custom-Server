@@ -12,16 +12,14 @@ import pytest
 
 from sfp_server.app import create_app
 from sfp_server.community import ACHIEVEMENT_CATALOG, evaluate_achievements, sync_active_community_events
-from sfp_server.config import ServerSettings
 from sfp_server.scheduler import claim_daily_reward
 from sfp_server.storage import ServerStorage
+from tests.conftest import make_settings
 
 
 def test_community_events_multiplier_weather_and_expiry(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
+    cfg = make_settings(
+        tmp_path,
         routing_mode="multi_domain",
         playtime_points_per_minute=10,
         playtime_starter_points=100,
@@ -92,10 +90,8 @@ def test_community_events_multiplier_weather_and_expiry(tmp_path: Path) -> None:
 
 
 def test_achievements_titles_architect_showcase_and_stealth_hub(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
+    cfg = make_settings(
+        tmp_path,
         routing_mode="multi_domain",
         playtime_starter_points=250,
         admin_auth_enabled=True,

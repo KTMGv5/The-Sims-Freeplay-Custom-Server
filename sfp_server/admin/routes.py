@@ -7,7 +7,6 @@ import json
 import math
 import os
 import re
-import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -355,6 +354,11 @@ def _enrich_member(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "parsed": parsed}
 
 
+def _built_file(path: Path, unit: int) -> tuple[bool, float]:
+    """`(exists, size in units of `unit` bytes)` of a downloadable build."""
+    return (True, round(path.stat().st_size / unit, 1)) if path.is_file() else (False, 0.0)
+
+
 def create_admin_router(
     cfg: ServerSettings,
     storage: ServerStorage,
@@ -362,6 +366,23 @@ def create_admin_router(
 ) -> APIRouter:
     router = APIRouter(tags=["admin"], dependencies=[Depends(require_local_access)])
     bridge = dev_bridge or DevBridge()
+
+    def _base_sbins_ready() -> bool:
+        return all((cfg.data_dir / "base_sbins" / fn).is_file() for fn in BASE_TWEAK_FILES)
+
+    def _manifest_push_id() -> Any:
+        manifest_path = cfg.assets_dir / "fm-0036" / "manifest_400"
+        if not manifest_path.is_file():
+            return None
+        try:
+            return _read_manifest_meta(manifest_path)[0]
+        except Exception:
+            return None
+
+    def _crash_files() -> list[Path]:
+        if not cfg.crashes_dir.is_dir():
+            return []
+        return [p for p in cfg.crashes_dir.iterdir() if p.is_file() and _SAFE_CRASH_ID_RE.match(p.name)]
 
     @router.get("/admin", response_class=HTMLResponse)
     @router.get("/admin/", response_class=HTMLResponse)
@@ -376,12 +397,6 @@ def create_admin_router(
         fm_dir = cfg.assets_dir / "fm-0036"
         packs = sorted(p.name for p in fm_dir.glob("*.bin")) if fm_dir.exists() else []
         manifests = sorted(p.name for p in fm_dir.glob("manifest_*")) if fm_dir.exists() else []
-        crash_reports_count = 0
-        if cfg.crashes_dir.is_dir():
-            crash_reports_count = sum(
-                1 for p in cfg.crashes_dir.iterdir()
-                if p.is_file() and _SAFE_CRASH_ID_RE.match(p.name)
-            )
         stock_status = [
             {
                 **entry,
@@ -389,21 +404,13 @@ def create_admin_router(
             }
             for entry in STOCK_5261_PACKS
         ]
-        ipa_path = cfg.tweak_dir / "sfp-private-5261.ipa"
-        lite_ipa_path = cfg.tweak_dir / "sfp-private-5261-lite.ipa"
-        deb_path = cfg.tweak_dir / "sfp-private.deb"
-        core_deb_path = cfg.tweak_dir / "sfp-private-core.deb"
-        addons_deb_path = cfg.tweak_dir / "sfp-private-addons.deb"
-        apk_path = cfg.data_dir / "android" / "sfp-v119-private.apk"
-        base_dir = cfg.data_dir / "base_sbins"
-        base_sbins_ready = all((base_dir / fn).is_file() for fn in BASE_TWEAK_FILES)
-        manifest_push_id = None
-        manifest_path = fm_dir / "manifest_400"
-        if manifest_path.is_file():
-            try:
-                manifest_push_id, _ = _read_manifest_meta(manifest_path)
-            except Exception:
-                manifest_push_id = None
+        kb, mb = 1024, 1024 * 1024
+        deb_ready, deb_kb = _built_file(cfg.tweak_dir / "sfp-private.deb", kb)
+        core_deb_ready, core_deb_kb = _built_file(cfg.tweak_dir / "sfp-private-core.deb", kb)
+        addons_deb_ready, addons_deb_kb = _built_file(cfg.tweak_dir / "sfp-private-addons.deb", kb)
+        ipa_ready, ipa_mb = _built_file(cfg.tweak_dir / "sfp-private-5261.ipa", mb)
+        lite_ipa_ready, lite_ipa_mb = _built_file(cfg.tweak_dir / "sfp-private-5261-lite.ipa", mb)
+        apk_ready, apk_mb = _built_file(cfg.data_dir / "android" / "sfp-v119-private.apk", mb)
         sfp_live_dir = cfg.assets_dir / "sfp-live"
         sfp_live_architect_rounds = 0
         android_weather_push_id = None
@@ -422,7 +429,6 @@ def create_admin_router(
                         android_weather_push_id = json.loads(rep1190.read_text(encoding="utf-8")).get("data_push_id")
                     except (OSError, ValueError, TypeError):
                         android_weather_push_id = None
-        world_weather = get_world_weather(storage)
         return {
             "status": "ok",
             "version": __version__,
@@ -434,11 +440,11 @@ def create_admin_router(
             "target_app_version": cfg.app_version,
             "target_bundle_id": cfg.bundle_id,
             "manifest_version": cfg.manifest_version,
-            "manifest_data_push_id": manifest_push_id,
+            "manifest_data_push_id": _manifest_push_id(),
             "sfp_live_architect_rounds": sfp_live_architect_rounds,
             "android_weather_push_ready": android_weather_push_ready,
             "android_weather_push_id": android_weather_push_id,
-            "base_sbins_ready": base_sbins_ready,
+            "base_sbins_ready": _base_sbins_ready(),
             "routing_mode": cfg.routing_mode,
             "public_base_url": cfg.public_base_url,
             "app_upgrade_mode": cfg.app_upgrade_mode,
@@ -448,20 +454,20 @@ def create_admin_router(
             "playtime_points_per_minute": cfg.playtime_points_per_minute,
             "playtime_points_per_usd": cfg.playtime_points_per_usd,
             "playtime_starter_points": cfg.playtime_starter_points,
-            "world_weather": world_weather,
-            "tweak_deb_ready": deb_path.is_file(),
-            "tweak_deb_kb": round(deb_path.stat().st_size / 1024, 1) if deb_path.is_file() else 0.0,
-            "tweak_core_deb_ready": core_deb_path.is_file(),
-            "tweak_core_deb_kb": round(core_deb_path.stat().st_size / 1024, 1) if core_deb_path.is_file() else 0.0,
-            "tweak_addons_deb_ready": addons_deb_path.is_file(),
-            "tweak_addons_deb_kb": round(addons_deb_path.stat().st_size / 1024, 1) if addons_deb_path.is_file() else 0.0,
-            "modded_ipa_ready": ipa_path.is_file(),
-            "modded_ipa_mb": round(ipa_path.stat().st_size / (1024 * 1024), 1) if ipa_path.is_file() else 0.0,
-            "lite_ipa_ready": lite_ipa_path.is_file(),
-            "lite_ipa_mb": round(lite_ipa_path.stat().st_size / (1024 * 1024), 1) if lite_ipa_path.is_file() else 0.0,
-            "android_apk_ready": apk_path.is_file(),
-            "android_apk_mb": round(apk_path.stat().st_size / (1024 * 1024), 1) if apk_path.is_file() else 0.0,
-            "crash_reports_count": crash_reports_count,
+            "world_weather": get_world_weather(storage),
+            "tweak_deb_ready": deb_ready,
+            "tweak_deb_kb": deb_kb,
+            "tweak_core_deb_ready": core_deb_ready,
+            "tweak_core_deb_kb": core_deb_kb,
+            "tweak_addons_deb_ready": addons_deb_ready,
+            "tweak_addons_deb_kb": addons_deb_kb,
+            "modded_ipa_ready": ipa_ready,
+            "modded_ipa_mb": ipa_mb,
+            "lite_ipa_ready": lite_ipa_ready,
+            "lite_ipa_mb": lite_ipa_mb,
+            "android_apk_ready": apk_ready,
+            "android_apk_mb": apk_mb,
+            "crash_reports_count": len(_crash_files()),
             "assets_dir": str(cfg.assets_dir),
             "installed_packs": packs,
             "installed_manifests": manifests,
@@ -988,7 +994,7 @@ def create_admin_router(
     # Auto-submitted Client Crash Reports (/private/crash-report)
     # ------------------------------------------------------------------
     def _resolve_crash_path(crash_id: str) -> Path:
-        if not _SAFE_CRASH_ID_RE.match(crash_id) or crash_id in (".", ".."):
+        if not _SAFE_CRASH_ID_RE.match(crash_id):
             raise HTTPException(status_code=400, detail="Invalid crash report ID")
         crashes_root = cfg.crashes_dir.resolve()
         try:
@@ -1006,40 +1012,35 @@ def create_admin_router(
         capped = max(1, min(int(limit), 200))
         crashes_root = cfg.crashes_dir
         items: list[dict[str, Any]] = []
-        total_count = 0
-        if crashes_root.is_dir():
-            files: list[tuple[float, Path]] = []
-            for p in crashes_root.iterdir():
-                if p.is_file() and _SAFE_CRASH_ID_RE.match(p.name):
-                    try:
-                        st = p.stat()
-                        files.append((st.st_mtime, p))
-                    except OSError:
-                        continue
-            total_count = len(files)
-            files.sort(key=lambda pair: pair[0], reverse=True)
-            for mtime, p in files[:capped]:
-                try:
-                    st = p.stat()
-                    with p.open("r", encoding="utf-8", errors="replace") as fh:
-                        preview_lines: list[str] = []
-                        for line in fh:
-                            stripped = line.rstrip("\r\n")
-                            if stripped:
-                                preview_lines.append(stripped)
-                                if len(preview_lines) >= 8:
-                                    break
-                    items.append(
-                        {
-                            "id": p.name,
-                            "size_bytes": st.st_size,
-                            "modified_at": mtime,
-                            "preview": "\n".join(preview_lines),
-                        }
-                    )
-                except OSError:
-                    continue
-        return {"crashes": items, "total": total_count, "crashes_dir": str(crashes_root)}
+        files: list[tuple[float, Path]] = []
+        for p in _crash_files():
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        files.sort(key=lambda pair: pair[0], reverse=True)
+        for mtime, p in files[:capped]:
+            try:
+                st = p.stat()
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    preview_lines: list[str] = []
+                    for line in fh:
+                        stripped = line.rstrip("\r\n")
+                        if stripped:
+                            preview_lines.append(stripped)
+                            if len(preview_lines) >= 8:
+                                break
+                items.append(
+                    {
+                        "id": p.name,
+                        "size_bytes": st.st_size,
+                        "modified_at": mtime,
+                        "preview": "\n".join(preview_lines),
+                    }
+                )
+            except OSError:
+                continue
+        return {"crashes": items, "total": len(files), "crashes_dir": str(crashes_root)}
 
     @router.api_route("/admin/crashes/{crash_id}", methods=["GET", "HEAD"])
     async def get_crash_report(request: Request, crash_id: str, download: bool = False) -> Response:
@@ -1069,7 +1070,7 @@ def create_admin_router(
             clean = clean[:-5]
         elif clean.endswith(".txt"):
             clean = clean[:-4]
-        if not _SAFE_PERF_ID_RE.match(clean) or clean in (".", ".."):
+        if not _SAFE_PERF_ID_RE.match(clean):
             raise HTTPException(status_code=400, detail="Invalid perf log ID")
         perf_root = cfg.perf_logs_dir.resolve()
         target_json = (perf_root / f"{clean}.json").resolve()
@@ -1143,12 +1144,11 @@ def create_admin_router(
         if not target.is_file():
             target = cfg.perf_logs_dir / f"{clean}.json"
             ext = "json"
+        media = "application/json; charset=utf-8" if ext == "json" else "text/plain; charset=utf-8"
         if download:
-            media = "application/json; charset=utf-8" if ext == "json" else "text/plain; charset=utf-8"
             return FileResponse(path=target, filename=f"{clean}.{ext}", media_type=media)
         content = target.read_text(encoding="utf-8", errors="replace")
         if request.method == "HEAD":
-            media = "application/json; charset=utf-8" if ext == "json" else "text/plain; charset=utf-8"
             return Response(content="", headers={"Content-Length": str(len(content.encode("utf-8")))}, media_type=media)
         if ext == "json":
             return JSONResponse(content=json.loads(content))
@@ -1175,27 +1175,19 @@ def create_admin_router(
                         pass
         return {"deleted": removed}
 
-    @router.get("/admin/game-tweaks")
-    async def get_game_tweaks() -> dict[str, Any]:
-        kv = storage.get_all_kv()
-        raw_cfg: dict[str, Any] = dict(DEFAULT_TWEAKS_CONFIG)
-        saved_json = kv.get("game_tweaks_config")
+    def _saved_tweaks_config() -> dict[str, Any]:
+        saved_json = storage.get_all_kv().get("game_tweaks_config")
         if saved_json:
             try:
                 parsed = json.loads(saved_json)
                 if isinstance(parsed, dict):
-                    raw_cfg = normalize_tweaks_config(parsed)
+                    return normalize_tweaks_config(parsed)
             except ValueError:
                 pass
-        base_dir = cfg.data_dir / "base_sbins"
-        base_ready = all((base_dir / fn).is_file() for fn in BASE_TWEAK_FILES)
-        manifest_path = cfg.assets_dir / "fm-0036" / "manifest_400"
-        manifest_push_id = None
-        if manifest_path.is_file():
-            try:
-                manifest_push_id, _ = _read_manifest_meta(manifest_path)
-            except Exception:
-                manifest_push_id = None
+        return dict(DEFAULT_TWEAKS_CONFIG)
+
+    @router.get("/admin/game-tweaks")
+    async def get_game_tweaks() -> dict[str, Any]:
         report: dict[str, Any] | None = None
         report_path = cfg.assets_dir / "fm-0036" / "game_tweaks_report.json"
         if report_path.is_file():
@@ -1204,26 +1196,17 @@ def create_admin_router(
             except ValueError:
                 report = None
         return {
-            "config": raw_cfg,
+            "config": _saved_tweaks_config(),
             "presets": GAME_TWEAK_PRESETS,
-            "base_sbins_ready": base_ready,
-            "manifest_data_push_id": manifest_push_id,
+            "base_sbins_ready": _base_sbins_ready(),
+            "manifest_data_push_id": _manifest_push_id(),
             "report": report,
         }
 
     @router.post("/admin/game-tweaks")
     async def update_game_tweaks(body: GameTweaksUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
-        kv = storage.get_all_kv()
-        current_cfg = dict(DEFAULT_TWEAKS_CONFIG)
-        saved_json = kv.get("game_tweaks_config")
-        if saved_json:
-            try:
-                parsed = json.loads(saved_json)
-                if isinstance(parsed, dict):
-                    current_cfg = normalize_tweaks_config(parsed)
-            except ValueError:
-                pass
+        current_cfg = _saved_tweaks_config()
         req_preset = str(updates.get("preset") or "").strip().lower()
         cur_preset = str(current_cfg.get("preset") or "").strip().lower()
         if req_preset in GAME_TWEAK_PRESETS and (req_preset != cur_preset or set(updates.keys()) == {"preset"}):
@@ -1296,14 +1279,13 @@ def create_admin_router(
         opts = body or DbCleanupRequest()
         result = storage.cleanup_database(clear_traffic=opts.clear_traffic)
         deleted_crashes = 0
-        if opts.clear_crashes and cfg.crashes_dir.is_dir():
-            for p in list(cfg.crashes_dir.iterdir()):
-                if p.is_file() and _SAFE_CRASH_ID_RE.match(p.name):
-                    try:
-                        p.unlink(missing_ok=True)
-                        deleted_crashes += 1
-                    except OSError:
-                        continue
+        if opts.clear_crashes:
+            for p in _crash_files():
+                try:
+                    p.unlink(missing_ok=True)
+                    deleted_crashes += 1
+                except OSError:
+                    continue
         result["deleted_crashes"] = deleted_crashes
         return {"status": "ok", **result}
 

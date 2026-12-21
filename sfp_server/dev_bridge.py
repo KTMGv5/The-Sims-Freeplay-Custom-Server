@@ -48,7 +48,7 @@ class DevBridge:
         self._alias_groups: dict[str, set[str]] = {}
 
     def _register_aliases_locked(self, keys: list[str]) -> set[str]:
-        merged: set[str] = set(k for k in keys if k)
+        merged = {k for k in keys if k}
         for k in list(merged):
             existing = self._alias_groups.get(k)
             if existing:
@@ -185,23 +185,18 @@ class DevBridge:
                     if key_set & cmd["_delivered_to"]:
                         continue
                     cmd["_delivered_to"].update(key_set)
-                    out.append(
-                        {
-                            "id": cmd["id"],
-                            "type": cmd["type"],
-                            "payload": copy.deepcopy(cmd["payload"]),
-                        }
-                    )
                 elif tgt in key_set and cmd["status"] == "pending":
                     cmd["status"] = "delivered"
                     cmd["_delivered_to"].add(consumer_id)
-                    out.append(
-                        {
-                            "id": cmd["id"],
-                            "type": cmd["type"],
-                            "payload": copy.deepcopy(cmd["payload"]),
-                        }
-                    )
+                else:
+                    continue
+                out.append(
+                    {
+                        "id": cmd["id"],
+                        "type": cmd["type"],
+                        "payload": copy.deepcopy(cmd["payload"]),
+                    }
+                )
         return out
 
     def list_recent_commands(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -251,7 +246,7 @@ class DevBridge:
             matching = [
                 r
                 for r in sorted(self._rules.values(), key=lambda item: int(item["id"]))
-                if r.get("enabled") and (path == r["path_prefix"] or path.startswith(r["path_prefix"]))
+                if r["enabled"] and path.startswith(r["path_prefix"])
             ]
         out = payload
         for rule in matching:

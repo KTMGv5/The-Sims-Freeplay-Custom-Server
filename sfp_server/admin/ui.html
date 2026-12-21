@@ -762,7 +762,7 @@
         </div>
       </div>
       <p class="muted" style="font-size:12px;margin:0 0 12px">
-        Whenever an iOS or Android client reports a crash on launch or runtime, fatal logs are saved to <code>data/crashes/</code>.
+        Crash reports from players who agreed to share diagnostics are saved to <code>data/crashes/</code>.
       </p>
       <div class="table-wrap">
         <table>
@@ -789,7 +789,7 @@
         </div>
       </div>
       <p class="muted" style="font-size:12px;margin:0 0 12px">
-        Always-on iOS profiler sends frame timing percentiles (p95/p99/max), CPU work vs GPU present split, GL draw calls, texture uploads, and main-thread stalls to <code>data/perf_logs/</code>.
+        The iOS profiler of players who agreed to share diagnostics sends frame timing percentiles (p95/p99/max), CPU work vs GPU present split, GL draw calls, texture uploads, and main-thread stalls to <code>data/perf_logs/</code>.
       </p>
       <div class="table-wrap">
         <table>
@@ -935,7 +935,7 @@
       <div class="card-header">
         <h2>Client Distribution (Modded IPA, iOS Tweak &amp; Android APK)</h2>
         <div class="card-header-actions">
-          <a class="btn sm ghost" href="/tweak">Open Device Setup Page</a>
+          <a class="btn sm" href="/tweak">Open Device Setup Page</a>
         </div>
       </div>
       <p class="muted" style="font-size:12px;margin-top:6px">
@@ -950,10 +950,10 @@
         &nbsp; Base SBINs: <span class="pill" id="dist-sbins-badge">-</span>
       </div>
       <div class="btn-row" style="margin-top:10px">
-        <a class="btn primary sm" href="/tweak/sfp-private-core.deb" id="dist-core-deb-btn">Download Core .deb (iOS 8+)</a>
-        <a class="btn success sm" href="/tweak/sfp-private-addons.deb" id="dist-addons-deb-btn">Download Addons .deb (Weather / 60FPS / Dev Lab)</a>
-        <a class="btn ghost sm" href="/tweak/sfp-private-5261-lite.ipa" id="dist-lite-ipa-btn">Download Lite IPA (Stripped)</a>
-        <a class="btn ghost sm" href="/tweak/sfp-private-5261.ipa">Download Full Modded IPA (v5.26.1)</a>
+        <a class="btn primary sm" href="/tweak/sfp-private-core.deb">Download Core .deb (iOS 8+)</a>
+        <a class="btn success sm" href="/tweak/sfp-private-addons.deb">Download Addons .deb (Crash Fixes / Weather)</a>
+        <a class="btn sm" href="/tweak/sfp-private-5261-lite.ipa" id="dist-lite-ipa-btn">Download Lite IPA (Stripped)</a>
+        <a class="btn sm" href="/tweak/sfp-private-5261.ipa">Download Full Modded IPA (v5.26.1)</a>
         <a class="btn success sm" href="/tweak/sfp-v119-private.apk" id="dist-apk-btn">Download Android APK (v119)</a>
       </div>
     </div>
@@ -1050,11 +1050,11 @@
             <option value="auto">Automatic (Game Default)</option>
           </select>
           <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="ghost sm" id="ww-btn-sunny" onclick="pickWorldWeather('sunny')">Sunny</button>
-            <button type="button" class="ghost sm" id="ww-btn-snow" onclick="pickWorldWeather('snow')">Snow</button>
-            <button type="button" class="ghost sm" id="ww-btn-snow_xmas" onclick="pickWorldWeather('snow_xmas')">Xmas Snow</button>
-            <button type="button" class="ghost sm" id="ww-btn-stormy" onclick="pickWorldWeather('stormy')">Storm</button>
-            <button type="button" class="ghost sm" id="ww-btn-auto" onclick="pickWorldWeather('auto')">Auto</button>
+            <button type="button" class="sm" id="ww-btn-sunny" onclick="pickWorldWeather('sunny')">Sunny</button>
+            <button type="button" class="sm" id="ww-btn-snow" onclick="pickWorldWeather('snow')">Snow</button>
+            <button type="button" class="sm" id="ww-btn-snow_xmas" onclick="pickWorldWeather('snow_xmas')">Xmas Snow</button>
+            <button type="button" class="sm" id="ww-btn-stormy" onclick="pickWorldWeather('stormy')">Storm</button>
+            <button type="button" class="sm" id="ww-btn-auto" onclick="pickWorldWeather('auto')">Auto</button>
           </div>
         </div>
         <div class="col">
@@ -1066,10 +1066,10 @@
             <option value="auto">Automatic (Game Default)</option>
           </select>
           <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="ghost sm" id="ww-tod-daynight" onclick="pickWorldTod('daynight')">Cycle</button>
-            <button type="button" class="ghost sm" id="ww-tod-day" onclick="pickWorldTod('day')">Day</button>
-            <button type="button" class="ghost sm" id="ww-tod-night" onclick="pickWorldTod('night')">Night</button>
-            <button type="button" class="ghost sm" id="ww-tod-auto" onclick="pickWorldTod('auto')">Auto</button>
+            <button type="button" class="sm" id="ww-tod-daynight" onclick="pickWorldTod('daynight')">Cycle</button>
+            <button type="button" class="sm" id="ww-tod-day" onclick="pickWorldTod('day')">Day</button>
+            <button type="button" class="sm" id="ww-tod-night" onclick="pickWorldTod('night')">Night</button>
+            <button type="button" class="sm" id="ww-tod-auto" onclick="pickWorldTod('auto')">Auto</button>
           </div>
         </div>
       </div>
@@ -1139,10 +1139,10 @@
         <code>datapush_dlc_events.txt</code> and bumps <code>manifest_400</code>. Relaunch the game to apply.
       </p>
       <div class="btn-row" style="margin-top:12px">
-        <button type="button" class="ghost" onclick="loadPresetTweaks('classic')">Classic Stock</button>
-        <button type="button" class="ghost" onclick="loadPresetTweaks('fast_fun')">Private Edition</button>
-        <button type="button" class="ghost" onclick="loadPresetTweaks('sandbox')">Creative Sandbox</button>
-        <button type="button" class="ghost" onclick="loadPresetTweaks('hardcore')">Hardcore Retro</button>
+        <button type="button" onclick="loadPresetTweaks('classic')">Classic Stock</button>
+        <button type="button" onclick="loadPresetTweaks('fast_fun')">Private Edition</button>
+        <button type="button" onclick="loadPresetTweaks('sandbox')">Creative Sandbox</button>
+        <button type="button" onclick="loadPresetTweaks('hardcore')">Hardcore Retro</button>
       </div>
       <input type="hidden" id="tw-preset" value="fast_fun" />
       <div class="split-2" style="margin-top:14px">
@@ -1630,7 +1630,7 @@
 <!-- SEND NATIVE ANNOUNCEMENT MODAL -->
 <div class="modal-backdrop" id="msg-modal" role="dialog" aria-modal="true">
   <div class="modal">
-    <h3 id="mm-heading">Send Native In-Game Popup (iOS &amp; Android)</h3>
+    <h3>Send Native In-Game Popup (iOS &amp; Android)</h3>
     <div style="margin-bottom:12px">
       <label>Target Member ID (leave blank to broadcast to all players)</label>
       <input id="mm-member" type="number" placeholder="e.g. 100001 or blank" />
@@ -1804,7 +1804,6 @@ var state = {
   gifts: [],
   messages: [],
   saves: [],
-  crashes: [],
   purchases: [],
   traffic: [],
   editMemberId: null,
@@ -1864,6 +1863,12 @@ function fmtUtcIso(sec) {
   return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()) + " "
     + pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()) + ":" + pad2(d.getUTCSeconds()) + "Z";
 }
+
+function trimmed(s) { return String(s || "").replace(/^\s+|\s+$/g, ""); }
+
+function searchText(id) { return trimmed(document.getElementById(id).value).toLowerCase(); }
+
+function intOrZero(id) { return parseInt(document.getElementById(id).value || "0", 10) || 0; }
 
 function toast(msg, isErr) {
   var el = document.getElementById("toast");
@@ -1989,9 +1994,16 @@ function updateLiveClockDisplay() {
 
 setInterval(updateLiveClockDisplay, 1000);
 
-function loadStatus(done) {
+function renderWeatherStat(ww) {
+  document.getElementById("stat-weather").textContent =
+    ww.enabled ? (fmtWeatherLabel(ww.weather) + " · " + fmtTodLabel(ww.time_of_day)) : "Local Auto";
+  document.getElementById("stat-weather-sub").textContent =
+    (ww.enabled ? "Sync ACTIVE" : "Server off") + " (rev " + (ww.revision || 0) + ")";
+}
+
+function loadStatus() {
   api("/admin/status", function(err, s) {
-    if (err) { if (done) done(err); return; }
+    if (err) return;
     state.status = s;
     document.getElementById("hdr-mode").textContent = (s.routing_mode || "live").toUpperCase();
     var dbPill = document.getElementById("hdr-db-pill");
@@ -2025,11 +2037,7 @@ function loadStatus(done) {
     var pushEl = document.getElementById("stat-push-id");
     if (pushEl) pushEl.textContent = s.manifest_data_push_id != null ? ("push " + s.manifest_data_push_id) : "push -";
 
-    var ww = s.world_weather || {};
-    var wwEl = document.getElementById("stat-weather");
-    var wwSub = document.getElementById("stat-weather-sub");
-    if (wwEl) wwEl.textContent = ww.enabled ? (fmtWeatherLabel(ww.weather) + " · " + fmtTodLabel(ww.time_of_day)) : "Local Auto";
-    if (wwSub) wwSub.textContent = ww.enabled ? ("Sync ACTIVE (rev " + (ww.revision || 0) + ")") : ("Server off (rev " + (ww.revision || 0) + ")");
+    renderWeatherStat(s.world_weather || {});
 
     function setDistBadge(id, ready, label) {
       var el = document.getElementById(id);
@@ -2086,7 +2094,6 @@ function loadStatus(done) {
         + "</tr>";
     }
     document.getElementById("packs-tbody").innerHTML = rows;
-    if (done) done(null);
   });
 }
 
@@ -2118,9 +2125,8 @@ function memberPlatformTag(m) {
 function renderUsers() {
   var mtb = document.getElementById("members-tbody");
   var countEl = document.getElementById("users-count-lbl");
-  var qEl = document.getElementById("user-search");
   var fEl = document.getElementById("user-plat-filter");
-  var q = qEl ? String(qEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var q = searchText("user-search");
   var filt = fEl ? String(fEl.value || "all") : "all";
   var nowSec = Math.floor(new Date().getTime() / 1000);
   var filtered = [];
@@ -2486,7 +2492,6 @@ function loadCrashes() {
   api("/admin/crashes?limit=50", function(err, data) {
     if (err) return;
     var list = (data && data.crashes) || [];
-    state.crashes = list;
     var totalCount = (data && data.total != null) ? data.total : list.length;
     document.getElementById("stat-crashes").textContent = String(totalCount);
     document.getElementById("badge-crashes").textContent = String(totalCount);
@@ -2515,20 +2520,25 @@ function loadCrashes() {
   });
 }
 
-function viewCrash(crashId) {
-  document.getElementById("cr-modal-title").textContent = "Crash Report: " + crashId;
-  document.getElementById("cr-modal-dl").href = "/admin/crashes/" + encodeURIComponent(crashId) + "?download=1";
+function openReport(title, url, downloadUrl, what) {
+  document.getElementById("cr-modal-title").textContent = title;
+  document.getElementById("cr-modal-dl").href = downloadUrl;
   document.getElementById("crash-modal-body").textContent = "Loading...";
   state.currentCrashText = "";
   openModal("crash-modal");
-  apiText("/admin/crashes/" + encodeURIComponent(crashId), function(err, text) {
+  apiText(url, function(err, text) {
     if (err) {
-      document.getElementById("crash-modal-body").textContent = "Error loading report: " + err.message;
+      document.getElementById("crash-modal-body").textContent = "Error loading " + what + ": " + err.message;
       return;
     }
     state.currentCrashText = text;
     document.getElementById("crash-modal-body").textContent = text;
   });
+}
+
+function viewCrash(crashId) {
+  var url = "/admin/crashes/" + encodeURIComponent(crashId);
+  openReport("Crash Report: " + crashId, url, url + "?download=1", "report");
 }
 
 function copyCurrentCrash() {
@@ -2585,19 +2595,8 @@ function loadPerfLogs() {
 }
 
 function viewPerfLog(logId) {
-  document.getElementById("cr-modal-title").textContent = "Perf Log: " + logId;
-  document.getElementById("cr-modal-dl").href = "/admin/perf-logs/" + encodeURIComponent(logId) + "?format=txt&download=1";
-  document.getElementById("crash-modal-body").textContent = "Loading...";
-  state.currentCrashText = "";
-  openModal("crash-modal");
-  apiText("/admin/perf-logs/" + encodeURIComponent(logId) + "?format=txt", function(err, text) {
-    if (err) {
-      document.getElementById("crash-modal-body").textContent = "Error loading perf log: " + err.message;
-      return;
-    }
-    state.currentCrashText = text;
-    document.getElementById("crash-modal-body").textContent = text;
-  });
+  var url = "/admin/perf-logs/" + encodeURIComponent(logId) + "?format=txt";
+  openReport("Perf Log: " + logId, url, url + "&download=1", "perf log");
 }
 
 function deletePerfLog(logId) {
@@ -2650,10 +2649,9 @@ function copyCurrentTraffic() {
 function renderTraffic() {
   var tb = document.getElementById("traffic-tbody");
   var cntEl = document.getElementById("traffic-count-lbl");
-  var qEl = document.getElementById("traffic-search");
   var stEl = document.getElementById("traffic-status");
   var hnEl = document.getElementById("traffic-hide-noise");
-  var q = qEl ? String(qEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var q = searchText("traffic-search");
   var st = stEl ? String(stEl.value || "all") : "all";
   var hideNoise = !!(hnEl && hnEl.checked);
   if (!state.traffic.length) {
@@ -2702,8 +2700,7 @@ function loadTraffic() {
 function renderPurchases() {
   var ptb = document.getElementById("purchases-tbody");
   if (!ptb) return;
-  var qEl = document.getElementById("purchase-search");
-  var q = qEl ? String(qEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var q = searchText("purchase-search");
   var purchases = state.purchases || [];
   if (!purchases.length) {
     ptb.innerHTML = '<tr><td colspan="6" class="empty">No Playtime Store purchases yet.</td></tr>';
@@ -2751,7 +2748,7 @@ function searchStoreCatalog() {
   var inp = document.getElementById("ov-catalog-q");
   var box = document.getElementById("ov-catalog-results");
   if (!inp || !box) return;
-  var q = String(inp.value || "").replace(/^\s+|\s+$/g, "");
+  var q = trimmed(inp.value);
   api("/admin/store/catalog?limit=30&q=" + encodeURIComponent(q), function(err, data) {
     if (err || !data) return;
     var items = data.items || [];
@@ -2931,9 +2928,9 @@ function savePlaytimeConfig() {
 }
 
 function saveStoreOverride() {
-  var sku = document.getElementById("ov-sku").value.replace(/^\s+|\s+$/g, "");
+  var sku = trimmed(document.getElementById("ov-sku").value);
   var pts = parseInt(document.getElementById("ov-pts").value || "0", 10);
-  var title = document.getElementById("ov-title").value.replace(/^\s+|\s+$/g, "");
+  var title = trimmed(document.getElementById("ov-title").value);
   if (!sku) return toast("Enter a SKU (e.g. com.ea.mtx.844998)", true);
   api("/admin/store/overrides", {
     method: "POST",
@@ -3082,12 +3079,12 @@ function applyGiftPreset(sim, lp, sp, vip, cakes) {
 
 function submitGift() {
   var payload = {
-    simoleons: parseInt(document.getElementById("gm-simoleons").value || "0", 10) || 0,
-    lifepoints: parseInt(document.getElementById("gm-lp").value || "0", 10) || 0,
-    socialpoints: parseInt(document.getElementById("gm-sp").value || "0", 10) || 0,
-    vippoints: parseInt(document.getElementById("gm-vip").value || "0", 10) || 0,
-    rainbowcakes: parseInt(document.getElementById("gm-cakes").value || "0", 10) || 0,
-    town_value: parseInt(document.getElementById("gm-tv").value || "0", 10) || 0,
+    simoleons: intOrZero("gm-simoleons"),
+    lifepoints: intOrZero("gm-lp"),
+    socialpoints: intOrZero("gm-sp"),
+    vippoints: intOrZero("gm-vip"),
+    rainbowcakes: intOrZero("gm-cakes"),
+    town_value: intOrZero("gm-tv"),
     custom_spec: document.getElementById("gm-custom").value || "",
     title: document.getElementById("gm-title").value || "Private Server Gift",
     message: document.getElementById("gm-message").value || "Enjoy your rewards!"
@@ -3111,10 +3108,10 @@ function fillQuickGift(sim, lp, sp, vip) {
 function submitQuickGift() {
   var targetMid = String(document.getElementById("qg-target").value || "");
   var payload = {
-    simoleons: parseInt(document.getElementById("qg-simoleons").value || "0", 10) || 0,
-    lifepoints: parseInt(document.getElementById("qg-lp").value || "0", 10) || 0,
-    socialpoints: parseInt(document.getElementById("qg-sp").value || "0", 10) || 0,
-    vippoints: parseInt(document.getElementById("qg-vip").value || "0", 10) || 0,
+    simoleons: intOrZero("qg-simoleons"),
+    lifepoints: intOrZero("qg-lp"),
+    socialpoints: intOrZero("qg-sp"),
+    vippoints: intOrZero("qg-vip"),
     rainbowcakes: 0,
     town_value: 0,
     custom_spec: "",
@@ -3151,7 +3148,7 @@ function openMsgModal(memberId) {
 }
 
 function submitMsg() {
-  var rawMid = document.getElementById("mm-member").value.replace(/^\s+|\s+$/g, "");
+  var rawMid = trimmed(document.getElementById("mm-member").value);
   if (rawMid.charAt(0) === "#") rawMid = rawMid.slice(1);
   var parsedMid = null;
   if (rawMid) {
@@ -3235,7 +3232,7 @@ function shiftClock(deltaSec) {
 }
 
 function freezeCustomDt() {
-  var val = (document.getElementById("custom-dt").value || "").replace(/^\s+|\s+$/g, "");
+  var val = trimmed(document.getElementById("custom-dt").value);
   if (!val) return toast("Pick a date/time first", true);
   var m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(val);
   var ts = m
@@ -3354,12 +3351,12 @@ function renderWorldWeatherState(ww) {
   var weatherList = ["sunny", "snow", "snow_xmas", "stormy", "auto"];
   for (var i = 0; i < weatherList.length; i++) {
     var wb = document.getElementById("ww-btn-" + weatherList[i]);
-    if (wb) wb.className = (ww.weather === weatherList[i] && ww.enabled) ? "primary sm" : "ghost sm";
+    if (wb) wb.className = (ww.weather === weatherList[i] && ww.enabled) ? "primary sm" : "sm";
   }
   var todList = ["daynight", "day", "night", "auto"];
   for (var j = 0; j < todList.length; j++) {
     var tb = document.getElementById("ww-tod-" + todList[j]);
-    if (tb) tb.className = (ww.time_of_day === todList[j] && ww.enabled) ? "primary sm" : "ghost sm";
+    if (tb) tb.className = (ww.time_of_day === todList[j] && ww.enabled) ? "primary sm" : "sm";
   }
   var dpInfo = (ww.android_datapush && ww.android_datapush.data_push_id) ? (" · Android push #" + ww.android_datapush.data_push_id) : "";
   if (lbl) {
@@ -3367,10 +3364,7 @@ function renderWorldWeatherState(ww) {
       ? ("LIVE: " + fmtWeatherLabel(ww.weather) + " · " + fmtTodLabel(ww.time_of_day) + " (rev #" + ww.revision + dpInfo + ")")
       : ("OFF (local control · rev #" + ww.revision + dpInfo + ")");
   }
-  var wwEl = document.getElementById("stat-weather");
-  var wwSub = document.getElementById("stat-weather-sub");
-  if (wwEl) wwEl.textContent = ww.enabled ? (fmtWeatherLabel(ww.weather) + " · " + fmtTodLabel(ww.time_of_day)) : "Local Auto";
-  if (wwSub) wwSub.textContent = ww.enabled ? ("Sync ACTIVE (rev " + (ww.revision || 0) + ")") : ("Server off (rev " + (ww.revision || 0) + ")");
+  renderWeatherStat(ww);
 }
 
 function renderStoreTheme(d) {
@@ -3533,8 +3527,7 @@ function renderDevInspector() {
 
   var vCnt = document.getElementById("dev-vars-count");
   if (vCnt) vCnt.textContent = String(vars.length);
-  var vqEl = document.getElementById("dev-var-search");
-  var vq = vqEl ? String(vqEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var vq = searchText("dev-var-search");
   var vtb = document.getElementById("dev-vars-tbody");
   if (vtb) {
     var vrows = "";
@@ -3567,8 +3560,7 @@ function renderDevInspector() {
 
   var aCnt = document.getElementById("dev-actions-count");
   if (aCnt) aCnt.textContent = String(acts.length);
-  var aqEl = document.getElementById("dev-action-search");
-  var aq = aqEl ? String(aqEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var aq = searchText("dev-action-search");
   var atb = document.getElementById("dev-actions-tbody");
   if (atb) {
     var arows = "";
@@ -3638,10 +3630,9 @@ function renderDevIO() {
   var tb = document.getElementById("dev-io-tbody");
   if (!tb) return;
   var srcEl = document.getElementById("dev-io-source");
-  var qEl = document.getElementById("dev-io-search");
   var cntEl = document.getElementById("dev-io-count");
   var src = srcEl ? String(srcEl.value || "client") : "client";
-  var q = qEl ? String(qEl.value || "").toLowerCase().replace(/^\s+|\s+$/g, "") : "";
+  var q = searchText("dev-io-search");
   var list = (src === "server") ? (state.devServerTraffic || []) : (state.devClientIO || []);
   state.renderedDevIO = list;
   if (!list.length) {
@@ -3712,7 +3703,7 @@ function renderDevRules() {
 }
 
 function addDevRule() {
-  var p = String(document.getElementById("dev-rule-path").value || "").replace(/^\s+|\s+$/g, "");
+  var p = trimmed(document.getElementById("dev-rule-path").value);
   var rawPatch = String(document.getElementById("dev-rule-patch").value || "");
   var note = String(document.getElementById("dev-rule-note").value || "");
   var parsed = null;
@@ -3938,7 +3929,6 @@ function setAccountRole(accountId, role) {
 function loadAuthInfo() {
   api("/admin/auth/me", function(err, data) {
     if (err || !data) return;
-    state.authInfo = data;
     var pill = document.getElementById("auth-status-pill");
     if (pill) {
       pill.textContent = data.auth_enabled ? ("LOCKED (" + (data.username || "admin") + ")") : "OPEN LOCAL MODE";

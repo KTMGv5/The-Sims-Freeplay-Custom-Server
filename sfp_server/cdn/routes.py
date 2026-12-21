@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import email.utils
 import mimetypes
-import os
 import re
 from pathlib import Path
 
@@ -90,18 +89,16 @@ def _serve_file_with_range(
         raw_range = range_header.strip()
         # RFC 9110 §14.1.2: fall back to full 200 representation on unsupported multi-range specs
         if "," not in raw_range:
+            unsatisfiable = Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
+            )
             m = _RANGE_RE.match(raw_range)
             if not m:
-                return Response(
-                    status_code=416,
-                    headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
-                )
+                return unsatisfiable
             start_s, end_s = m.group(1), m.group(2)
             if not start_s and not end_s:
-                return Response(
-                    status_code=416,
-                    headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
-                )
+                return unsatisfiable
             if start_s and end_s:
                 start, end = int(start_s), int(end_s)
             elif start_s:
@@ -109,17 +106,11 @@ def _serve_file_with_range(
             else:
                 suffix = int(end_s)
                 if suffix == 0:
-                    return Response(
-                        status_code=416,
-                        headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
-                    )
+                    return unsatisfiable
                 start, end = max(0, file_size - suffix), file_size - 1
 
             if start >= file_size or end < start:
-                return Response(
-                    status_code=416,
-                    headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
-                )
+                return unsatisfiable
             end = min(end, file_size - 1)
             length = end - start + 1
 
@@ -158,23 +149,11 @@ def create_cdn_router(settings: ServerSettings) -> APIRouter:
     adc_root = (settings.assets_dir / "adc").resolve()
     sfp_live_root = (settings.assets_dir / "sfp-live").resolve()
 
-    def _fm_root() -> Path:
-        return fm_root
-
-    def _skum_root() -> Path:
-        return skum_root
-
-    def _adc_root() -> Path:
-        return adc_root
-
-    def _sfp_live_root() -> Path:
-        return sfp_live_root
-
     @router.api_route("/sfp/live/{asset_path:path}", methods=["GET", "HEAD"])
     @router.api_route("/sfp/stage/{asset_path:path}", methods=["GET", "HEAD"])
     async def serve_sfp_live(request: Request, asset_path: str) -> Response:
         # Modern DataPush CDN endpoint used by v119+ (firemonkeys.akamaized.net/sfp/live).
-        target = _safe_join(_sfp_live_root(), asset_path)
+        target = _safe_join(sfp_live_root, asset_path)
         if target is None:
             return Response(status_code=400, content=b"Invalid path")
         if target.is_file():
@@ -191,7 +170,7 @@ def create_cdn_router(settings: ServerSettings) -> APIRouter:
         # - manifest_400 / manifest_400_<lang> (404 cleanly tells client "no datapush update")
         # - manifest_house_template_400
         # - <32-char-md5>.bin DLC asset packs with HTTP Range (206) support
-        target = _safe_join(_fm_root(), asset_path)
+        target = _safe_join(fm_root, asset_path)
         if target is None:
             return Response(status_code=400, content=b"Invalid path")
         if target.is_file():
@@ -203,14 +182,14 @@ def create_cdn_router(settings: ServerSettings) -> APIRouter:
 
     @router.api_route("/skumasset/gameasset/{asset_path:path}", methods=["GET", "HEAD"])
     async def serve_skum_gameasset(request: Request, asset_path: str) -> Response:
-        target = _safe_join(_skum_root(), asset_path)
+        target = _safe_join(skum_root, asset_path)
         if target is None:
             return Response(status_code=400, content=b"Invalid path")
         if target.is_file():
             request.state.capture_note = f"CDN skumasset HIT {asset_path}"
             return _serve_file_with_range(request, target)
         # Fallback: check fm-0036 folder as well
-        alt = _safe_join(_fm_root(), asset_path)
+        alt = _safe_join(fm_root, asset_path)
         if alt is not None and alt.is_file():
             request.state.capture_note = f"CDN skumasset->fm-0036 HIT {asset_path}"
             return _serve_file_with_range(request, alt)
@@ -238,7 +217,7 @@ def create_cdn_router(settings: ServerSettings) -> APIRouter:
 
     @router.api_route("/adc/{asset_path:path}", methods=["GET", "HEAD"])
     async def serve_adc(request: Request, asset_path: str) -> Response:
-        target = _safe_join(_adc_root(), asset_path)
+        target = _safe_join(adc_root, asset_path)
         if target is None:
             return Response(status_code=400, content=b"Invalid path")
         if target.is_file():

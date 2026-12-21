@@ -30,20 +30,7 @@ from sfp_server.scheduler import (
     set_weather_schedule,
 )
 from sfp_server.storage import ServerStorage
-
-
-def _pack_ot1_table(fields: list[tuple[int, int, bytes]]) -> bytes:
-    """Build a valid `ot == 1` SBIN table (`(key_idx, ftype, val_bytes)`)."""
-    pos = 4
-    tbl = bytearray()
-    for k_idx, ft, val_bytes in fields:
-        voff = pos + 8
-        tbl.extend(struct.pack("<HHHH", k_idx, ft, voff, 0))
-        tbl.extend(val_bytes)
-        if (len(val_bytes) % 2) != 0:
-            tbl.append(0)
-        pos = len(tbl) + 4
-    return struct.pack("<HH", len(fields), pos) + bytes(tbl)
+from tests.conftest import pack_ot1_table
 
 
 def _build_editable_save(
@@ -99,7 +86,7 @@ def _build_editable_save(
     # oid 0: root
     add_obj(
         1,
-        _pack_ot1_table(
+        pack_ot1_table(
             [
                 (0, 15, struct.pack("<I", 1)),
                 (3, 15, struct.pack("<I", 4)),
@@ -110,7 +97,7 @@ def _build_editable_save(
     # oid 1: player_data
     add_obj(
         1,
-        _pack_ot1_table(
+        pack_ot1_table(
             [
                 (5, 5, struct.pack("<I", xor_key)),
                 (6, 5, enc(simoleons)),
@@ -126,7 +113,7 @@ def _build_editable_save(
     # oid 2: metascore
     add_obj(
         1,
-        _pack_ot1_table(
+        pack_ot1_table(
             [
                 (11, 5, enc(level)),
                 (12, 5, enc(xp)),
@@ -137,7 +124,7 @@ def _build_editable_save(
     # oid 3: vip_status
     add_obj(
         1,
-        _pack_ot1_table(
+        pack_ot1_table(
             [
                 (14, 5, enc(vip_points)),
                 (15, 5, enc(vip_level)),

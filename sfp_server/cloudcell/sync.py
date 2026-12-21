@@ -6,9 +6,7 @@ Request & response wire layouts verified from `CC_SyncManager_Class`
 
 from __future__ import annotations
 
-import base64
 import logging
-import re
 from dataclasses import dataclass, field
 
 from sfp_server.cloudcell.blob import (
@@ -16,7 +14,6 @@ from sfp_server.cloudcell.blob import (
     BinaryReader,
     BinaryWriter,
     double_box,
-    double_unbox,
     unbox_data,
 )
 from sfp_server.config import ServerSettings
@@ -55,12 +52,11 @@ SUBSYNC_EVENT_COUNTERS = 10663  # 0x29a7 (all_event_counters)
 SUBSYNC_PURCHASE_LOG = 10704  # 0x29d0 (post-purchase transaction receipt telemetry)
 SUBSYNC_10769 = 10769  # 0x2a11 (v119 empty string vector -> u32(0))
 
-_SAFE_SLOT_RE = re.compile(r"[^a-zA-Z0-9._-]")
-
 
 def _cloud_save_slot_for_version(game_version: int) -> str:
     """Isolate Cloud Save slots between v5.26.1 (`<= 2000` -> `ios`) and v119+ (`v119`)."""
     return "ios" if game_version <= 2000 else "v119"
+
 
 SUBSYNC_NAMES: dict[int, str] = {
     SUBSYNC_ACHIEVEMENT_REFRESH: "ACHIEVEMENT_REFRESH",
@@ -95,9 +91,16 @@ SUBSYNC_NAMES: dict[int, str] = {
     10661: "CLOUDCELL_10661",
     10662: "CLOUDCELL_10662",
     SUBSYNC_EVENT_COUNTERS: "EVENT_COUNTERS",
-    10704: "CLOUDCELL_10704",
+    SUBSYNC_PURCHASE_LOG: "CLOUDCELL_10704",
     SUBSYNC_10769: "CLOUDCELL_10769",
 }
+
+
+def _account_id_from_gc_id(gc_id: str) -> int:
+    """`G:sfp_<id>` or `sfp_<id>` -> account id; 0 for anything else."""
+    digits = gc_id.removeprefix("G:").removeprefix("sfp_") if gc_id.startswith(("G:sfp_", "sfp_")) else ""
+    aid = int(digits) if digits.isascii() and digits.isdigit() else 0
+    return aid if aid < (1 << 63) else 0
 
 
 @dataclass
@@ -304,13 +307,11 @@ class CloudcellSyncHandler:
                 self.storage.link_private_account_member(linked_account_id, member_id)
             self.storage.bind_client_key_to_member(client_key, member_id)
 
-        batch_subsync_ids = {sub.subsync_type for sub in req.subsyncs}
         responses: list[bytes] = []
         for sub in req.subsyncs:
             resp_blob = self._dispatch_subsync(
                 sub,
                 member_id=member_id,
-                batch_subsync_ids=batch_subsync_ids,
                 game_version=req.game_version,
                 protocol_version=req.protocol_version,
                 request_base_url=request_base_url,
@@ -325,12 +326,18 @@ class CloudcellSyncHandler:
         )
         return wire, req, member_id
 
+    def _cloud_save_base_url(self, request_base_url: str | None) -> str:
+        if request_base_url:
+            return request_base_url.rstrip("/")
+        if self.settings.routing_mode == "single_host":
+            return self.settings.public_base_url.rstrip("/")
+        return "http://cdn.skum.eamobile.com"
+
     def _dispatch_subsync(
         self,
         sub: SubSyncRequest,
         *,
         member_id: int,
-        batch_subsync_ids: set[int] | None = None,
         game_version: int = 1665,
         protocol_version: int = 31,
         request_base_url: str | None = None,
@@ -501,12 +508,7 @@ class CloudcellSyncHandler:
         # cannot accidentally overwrite or downgrade-corrupt legacy iOS towns.
         if sid == SUBSYNC_GET_UPLOAD_URL:
             slot_key = _cloud_save_slot_for_version(game_version)
-            if request_base_url:
-                base = request_base_url.rstrip("/")
-            elif self.settings.routing_mode == "single_host":
-                base = self.settings.public_base_url.rstrip("/")
-            else:
-                base = "http://cdn.skum.eamobile.com"
+            base = self._cloud_save_base_url(request_base_url)
             upload_url = f"{base}/cloudsave/upload/{member_id}/{slot_key}"
             w.write_string(upload_url)
             logger.info("SubSyncGetUploadUrl (10509) member=%d ver=%d -> %s", member_id, game_version, upload_url)
@@ -565,12 +567,7 @@ class CloudcellSyncHandler:
             # A visit must not look like the owner fetching the town they just switched to
             if target_member_id != member_id and active_slot in ("ios", "v119"):
                 active_slot += VISIT_SUFFIX
-            if request_base_url:
-                base = request_base_url.rstrip("/")
-            elif self.settings.routing_mode == "single_host":
-                base = self.settings.public_base_url.rstrip("/")
-            else:
-                base = "http://cdn.skum.eamobile.com"
+            base = self._cloud_save_base_url(request_base_url)
             w.write_u32(4)
             for platform_idx in range(4):
                 slot = active_slot if platform_idx == 2 else f"legacy_p{platform_idx}"
@@ -638,21 +635,10 @@ class CloudcellSyncHandler:
                             if n_ids > 500:
                                 raise BinaryBlobError(f"LookUpFriends n_ids {n_ids} > 500")
                             fids = [ir.read_string().strip() for _j in range(n_ids)]
-                            parsed_aids: list[int] = []
-                            for fid in fids:
-                                suf = fid[6:] if fid.startswith("G:sfp_") else (fid[4:] if fid.startswith("sfp_") else "")
-                                if suf.isascii() and suf.isdigit():
-                                    aid = int(suf)
-                                    if 0 < aid < (1 << 63):
-                                        parsed_aids.append(aid)
-                            aid_to_mid = self.storage.lookup_private_accounts_by_ids(parsed_aids)
-                            for fid in fids:
-                                suf = fid[6:] if fid.startswith("G:sfp_") else (fid[4:] if fid.startswith("sfp_") else "")
-                                mid_raw = (
-                                    aid_to_mid.get(int(suf), 0)
-                                    if (suf.isascii() and suf.isdigit() and int(suf) < (1 << 63))
-                                    else 0
-                                )
+                            aids = [_account_id_from_gc_id(fid) for fid in fids]
+                            aid_to_mid = self.storage.lookup_private_accounts_by_ids([a for a in aids if a])
+                            for aid in aids:
+                                mid_raw = aid_to_mid.get(aid, 0)
                                 mid_val = mid_raw if 0 < mid_raw < 0x7FFFFFFF else 0
                                 sub_w.write_u32(mid_val)
                         else:

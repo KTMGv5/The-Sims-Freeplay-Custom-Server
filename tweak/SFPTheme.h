@@ -3,9 +3,7 @@
  * & UIKit Helpers (iOS 8.0+ / armv7 / MRC -fno-objc-arc).
  *
  * IMPORTANT: Header-only (`#define`, `typedef enum`, `static inline`).
- * Contains NO @interface or @implementation declarations so `SFPPrivateCore.dylib`
- * and `SFPPrivateAddons.dylib` share identical tokens with zero ObjC runtime
- * duplicate-class collisions and zero dyld link coupling.
+ * Contains NO @interface or @implementation declarations. Used by `SFPPrivateCore.dylib`.
  */
 
 #ifndef SFP_THEME_H
@@ -17,7 +15,7 @@
 #import <stdint.h>
 
 // ============================================================================
-// Material 3 Tonal Dark Palette Tokens (parseable by tools/audit_tweak_ui.py)
+// Material 3 Tonal Dark Palette Tokens
 // ============================================================================
 #define SFP_M3_SURFACE_HEX             0x111419UL
 #define SFP_M3_CONTAINER_HEX           0x181D25UL
@@ -42,9 +40,6 @@
 #define SFP_M3_VIOLET_TONAL_HEX        0x281D3DUL
 #define SFP_M3_ON_VIOLET_TONAL_HEX     0xD4BBFFUL
 
-#define SFP_M3_TEAL_TONAL_HEX          0x123438UL
-#define SFP_M3_ON_TEAL_TONAL_HEX       0x6EE7E7UL
-
 #define SFP_M3_ERROR_TONAL_HEX         0x3B1A1FUL
 #define SFP_M3_ON_ERROR_TONAL_HEX      0xFCA5A5UL
 
@@ -68,7 +63,6 @@ typedef enum {
     SFPMaterialRoleSecondaryTonal,
     SFPMaterialRoleTertiaryTonal,
     SFPMaterialRoleVioletTonal,
-    SFPMaterialRoleTealTonal,
     SFPMaterialRoleNeutralTonal,
     SFPMaterialRoleDestructiveTonal,
     SFPMaterialRoleTextGhost
@@ -131,25 +125,6 @@ static inline NSString *SFPMaterialColorKey(UIColor *color) {
         }
     }
     return [NSString stringWithFormat:@"%.3f,%.3f,%.3f,%.3f", (double)r, (double)g, (double)b, (double)a];
-}
-
-static inline UIImage *SFPMaterialImageWithColor(UIColor *color) {
-    NSString *key = [@"solid|" stringByAppendingString:SFPMaterialColorKey(color)];
-    NSMutableDictionary *cache = SFPMaterialImageCache();
-    UIImage *hit = [cache objectForKey:key];
-    if (hit) return hit;
-
-    CGRect rect = CGRectMake(0.0f, 0.0f, 1.0f, 1.0f);
-    UIGraphicsBeginImageContextWithOptions(rect.size, NO, 0.0f);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (ctx && color) {
-        CGContextSetFillColorWithColor(ctx, color.CGColor);
-        CGContextFillRect(ctx, rect);
-    }
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    if (img) [cache setObject:img forKey:key];
-    return img;
 }
 
 // Resizable rounded-rect image (fill + optional 1pt inner border), cached by
@@ -235,12 +210,6 @@ static inline void SFPMaterialStyleButton(UIButton *b, SFPMaterialRole role, CGF
             fgHex = SFP_M3_ON_VIOLET_TONAL_HEX;
             bdHex = SFP_M3_ON_VIOLET_TONAL_HEX;
             bdAlpha = 0.22f;
-            break;
-        case SFPMaterialRoleTealTonal:
-            bgHex = SFP_M3_TEAL_TONAL_HEX;
-            fgHex = SFP_M3_ON_TEAL_TONAL_HEX;
-            bdHex = SFP_M3_ON_TEAL_TONAL_HEX;
-            bdAlpha = 0.24f;
             break;
         case SFPMaterialRoleDestructiveTonal:
             bgHex = SFP_M3_ERROR_TONAL_HEX;

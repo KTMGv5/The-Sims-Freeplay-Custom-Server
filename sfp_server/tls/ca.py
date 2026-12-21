@@ -160,9 +160,7 @@ class CertificateAuthority:
             if leaf.issuer != self._ca_cert.subject:
                 return False
             leaf.verify_directly_issued_by(self._ca_cert)
-            if leaf.not_valid_after_utc <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=7):
-                return False
-            return True
+            return leaf.not_valid_after_utc > dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=7)
         except Exception:
             return False
 

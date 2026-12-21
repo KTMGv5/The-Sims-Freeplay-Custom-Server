@@ -8,63 +8,19 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter, double_box, double_unbox
+from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter
 from sfp_server.cloudcell.sync import (
     SUBSYNC_BULK_REQUEST,
     SUBSYNC_FETCH_ADHOC_GIFTS,
     SUBSYNC_GET_UPLOAD_URL,
     SUBSYNC_STORE_RECEIPT,
 )
-from sfp_server.config import ServerSettings
-
-
-def _cc_sync_with_auth(
-    client: TestClient,
-    *,
-    member_id: int,
-    auth_records: list[tuple[int, list[str]]],
-    subsyncs: list[tuple[int, int, int, bytes]],
-    client_strings: list[str],
-) -> tuple[int, list[bytes]]:
-    w = BinaryWriter()
-    w.write_u32(31)
-    w.write_u32(36)
-    w.write_u32(1665)
-    w.write_u32(1)
-    for s in client_strings:
-        w.write_string(s)
-    w.write_u32(0)
-    w.write_u32(len(auth_records))
-    for atype, fields in auth_records:
-        w.write_u32(atype)
-        for f in fields:
-            w.write_string(f)
-    w.write_u32(member_id)
-    for sid, ver, flag, payload in subsyncs:
-        w.write_u32(sid)
-        w.write_u32(ver)
-        w.write_u32(flag)
-        w.write_sub_blob(payload)
-
-    resp = client.post("/CC_Sync.php", content=double_box(w.to_bytes(), xor_seed=0x33))
-    assert resp.status_code == 200
-    r = BinaryReader(double_unbox(resp.content))
-    assert r.read_u32() == 1
-    _cfg = r.read_u32()
-    out_mid = r.read_u32()
-    _b1 = r.read_bool()
-    _b2 = r.read_bool()
-    blobs = [r.read_sub_blob() for _ in subsyncs]
-    assert r.read_u32() == 0
-    assert r.eof()
-    return out_mid, blobs
+from tests.conftest import cc_sync, make_settings
 
 
 def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
-    cfg = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
+    cfg = make_settings(
+        tmp_path,
         routing_mode="multi_domain",
         playtime_points_per_minute=10,
         playtime_points_per_usd=50,
@@ -162,7 +118,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         req89.write_u32(0)
 
         ipad_strings = ["com.ea.sims3deluxe.ipad.inc", "AA:BB", "IDFV-1", "iOS", "iPad3,4", "8.4.1", ""]
-        out_mid, [blob89] = _cc_sync_with_auth(
+        out_mid, [blob89] = cc_sync(
             client,
             member_id=0xFFFFFFFF,
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -186,7 +142,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         forged.write_string("not-a-valid-receipt")
         forged.write_u32(0)
         forged.write_u32(0)
-        _, [blob_bad] = _cc_sync_with_auth(
+        _, [blob_bad] = cc_sync(
             client,
             member_id=out_mid,
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -203,7 +159,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         up_req = BinaryWriter()
         up_req.write_string("ios")
         up_req.write_string("savegame.sav")
-        roamed_mid, [up_blob] = _cc_sync_with_auth(
+        roamed_mid, [up_blob] = cc_sync(
             client,
             member_id=0xFFFFFFFF,
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -274,7 +230,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         req89_ios6.write_string(ios6_nsdata_desc)
         req89_ios6.write_u32(0)
         req89_ios6.write_u32(0)
-        _, [blob89_ios6] = _cc_sync_with_auth(
+        _, [blob89_ios6] = cc_sync(
             client,
             member_id=out_mid,
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -296,7 +252,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
             "ee75000002000000050000002b0000001f0000005346505f476574467269656e64734c6561646572626f61"
             "72645f436c6173730000000088130000"
         )
-        boat_mid, [boat_resp] = _cc_sync_with_auth(
+        boat_mid, [boat_resp] = cc_sync(
             client,
             member_id=acct1["member_id"],
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -331,7 +287,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         lu_bulk.write_u32(1)
         lu_bulk.write_u32(len(lu_bytes))
         lu_bulk.write_bytes(lu_bytes)
-        _, [lu_resp] = _cc_sync_with_auth(
+        _, [lu_resp] = cc_sync(
             client,
             member_id=acct1["member_id"],
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -367,7 +323,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         assert red["ok"] is True
         assert red["cost"] == 150
         assert red["balance"] == 360  # 510 - 150
-        _, [gift_blob] = _cc_sync_with_auth(
+        _, [gift_blob] = cc_sync(
             client,
             member_id=acct1["member_id"],
             auth_records=[(3, [gc1, "Alice's Town", "", ""])],
@@ -406,7 +362,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
 
         # 15. Linked device re-syncing with member_id=0xFFFFFFFF reattaches to its
         # existing linked Private Account member_id instead of spawning a duplicate row
-        resync_mid, _ = _cc_sync_with_auth(
+        resync_mid, _ = cc_sync(
             client,
             member_id=0xFFFFFFFF,
             auth_records=[],
@@ -416,12 +372,7 @@ def test_private_accounts_playtime_store_and_subsync_89(tmp_path: Path) -> None:
         assert resync_mid == acct1["member_id"]
 
     # Recreate fresh app against the same data_dir and verify rates persisted from SQLite server_kv
-    cfg_restart = ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        routing_mode="multi_domain",
-    )
+    cfg_restart = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg_restart)) as client2:
         st2 = client2.get("/admin/status").json()
         assert st2["playtime_points_per_minute"] == 25

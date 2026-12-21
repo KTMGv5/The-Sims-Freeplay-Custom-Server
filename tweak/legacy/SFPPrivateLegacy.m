@@ -1,5 +1,5 @@
 /*
- * SFPPrivate.m — Clean-room iOS 5.1.1+ / armv7 tweak for The Sims FreePlay v5.26.1 Private Server.
+ * SFPPrivateLegacy.m — Clean-room iOS 5.1.1+ / armv7 tweak for The Sims FreePlay v5.26.1 Private Server.
  *
  * Features:
  *   1. Private Server Login (swizzles GKLocalPlayer & GKPlayer):
@@ -124,7 +124,6 @@ static CFAbsoluteTime sSFPLaunchTime = 0.0;
 static BOOL sSFPIsLegacyIOS6 = NO;
 static CADisplayLink *sSFPTrackedDisplayLink = nil;
 static volatile BOOL sSFP60FPSEnabled = NO;
-static volatile int32_t sSFPCachedVramMode = -1;
 static volatile int32_t sSFPCachedTurboMode = -1;
 static volatile int32_t sSFPCachedRenderScale = -1;
 static float sSFPNativeScreenScale = 0.0f;
@@ -1174,7 +1173,6 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (void)setServerURL:(NSString *)url;
 - (BOOL)isLoggedIn;
 - (NSString *)authToken;
-- (NSInteger)accountID;
 - (NSString *)gcPlayerID;
 - (NSString *)username;
 - (NSString *)displayName;
@@ -1953,11 +1951,6 @@ static NSString *SFPModeText(int mode, BOOL effective) {
 - (NSString *)authToken {
     @synchronized (self) {
         return [[_authToken retain] autorelease];
-    }
-}
-- (NSInteger)accountID {
-    @synchronized (self) {
-        return _accountID;
     }
 }
 - (NSString *)gcPlayerID {
@@ -3752,7 +3745,6 @@ typedef struct {
     uint32_t functorWords[4];
 } SFPWeatherSlot;
 
-static BOOL sSFPEngineHooksInstalled = NO;
 static uintptr_t sSFPEngineSlide = 0;
 static uint8_t *sSFPEngineDisableFogPtr = NULL;
 static int *sSFPEngineDiscardMipsPtr = NULL;
@@ -3781,7 +3773,6 @@ static volatile int32_t sSFPDesiredTodSymIdx = 0;
 static volatile int32_t sSFPLastAppliedTodSymIdx = 0;
 static volatile BOOL sSFPWeatherGettersHooked = NO;
 static void * volatile sSFPActiveWeatherSystem = NULL;
-static volatile uint32_t sSFPLastKnownWeatherSym = 0;
 static NSString *sSFPServerWeatherSummary = nil;
 
 typedef uint32_t (*SFPGetLotAttrFn)(void *weatherSystem);
@@ -3806,12 +3797,9 @@ static uint32_t sfp_GetLotWeather(void *ws) {
         }
         uint32_t sym = 0;
         sSFPGetSymbolHash(&sym, (uint32_t)idx);
-        sSFPLastKnownWeatherSym = sym;
         return sym;
     }
-    uint32_t sym = sOrigGetLotWeather ? sOrigGetLotWeather(ws) : 0;
-    sSFPLastKnownWeatherSym = sym;
-    return sym;
+    return sOrigGetLotWeather ? sOrigGetLotWeather(ws) : 0;
 }
 
 static uint32_t sfp_GetLotToD(void *ws) {
@@ -3901,7 +3889,6 @@ static BOOL SFPComputeEffectiveDiscardMips(void) {
 }
 
 static void SFPSetVramSaverMode(int mode) {
-    sSFPCachedVramMode = (int32_t)mode;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setInteger:mode forKey:kSFPPrefVRAMSaver];
     [ud synchronize];
@@ -4132,7 +4119,6 @@ static void SFPTriggerWeatherReloadIfNeeded(void) {
             *sSFPEngineDisableFogPtr = 0;
         }
         uint32_t curSym = *(uint32_t *)((uint8_t *)ws + 0x2c);
-        sSFPLastKnownWeatherSym = curSym;
         uint32_t targetSym = 0;
         if (sSFPDesiredWeatherSymIdx > 0) {
             sSFPGetSymbolHash(&targetSym, (uint32_t)sSFPDesiredWeatherSymIdx);
@@ -4355,7 +4341,6 @@ static void SFPInstallEngineRegistryHooks(NSString *bundleID) {
     hookFn((void *)addrFloat,  (void *)sfp_DebugAddFloat,  (void **)&sOrigDebugAddFloat);
     hookFn((void *)addrInt,    (void *)sfp_DebugAddInt,    (void **)&sOrigDebugAddInt);
     hookFn((void *)addrAction, (void *)sfp_DebugAddAction, (void **)&sOrigDebugAddAction);
-    sSFPEngineHooksInstalled = YES;
     SFPRecordBreadcrumbC("eng", "hooks_ok");
 
     uintptr_t addrAnimSlot = slide + 0x00e61dd0UL;
@@ -4575,7 +4560,6 @@ static void SFPPrivateInitialize(void) {
     // 1. Price formatter, EnableDLC unlock, CADisplayLink 60 FPS & iOS 7+ App Store receipt URL swizzles
     sSFPMainBundle = [[NSBundle mainBundle] retain];
     sSFP60FPSEnabled = SFPIs60FPSEnabled();
-    sSFPCachedVramMode = (int32_t)SFPVramSaverMode();
     sSFPCachedTurboMode = (int32_t)SFPTurboMode();
     sSFPEAGLLayerClass = objc_getClass("CAEAGLLayer");
     OSMemoryBarrier();

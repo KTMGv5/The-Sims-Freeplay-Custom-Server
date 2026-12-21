@@ -3,17 +3,6 @@
 
 .field public static final DEFAULT_SERVER_URL:Ljava/lang/String; = "http://127.0.0.1:80"
 
-.field private static final PREF_NAME:Ljava/lang/String; = "sfp_private_prefs"
-.field private static final KEY_SERVER_URL:Ljava/lang/String; = "server_url"
-.field private static final KEY_AUTH_TOKEN:Ljava/lang/String; = "auth_token"
-.field private static final KEY_GC_ID:Ljava/lang/String; = "gc_player_id"
-.field private static final KEY_USERNAME:Ljava/lang/String; = "username"
-.field private static final KEY_DISPLAY_NAME:Ljava/lang/String; = "display_name"
-.field private static final KEY_POINTS:Ljava/lang/String; = "playtime_points"
-.field private static final KEY_PPM:Ljava/lang/String; = "points_per_minute"
-.field private static final KEY_HUD_X:Ljava/lang/String; = "hud_x"
-.field private static final KEY_HUD_Y:Ljava/lang/String; = "hud_y"
-
 .field public static volatile sServerUrl:Ljava/lang/String; = "http://127.0.0.1:80"
 .field public static volatile sAuthToken:Ljava/lang/String; = ""
 .field public static volatile sGcPlayerId:Ljava/lang/String; = ""
@@ -2015,63 +2004,6 @@
     return-object v0
 .end method
 
-.method public static makeStyledInput(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Z)Landroid/widget/EditText;
-    .locals 5
-
-    new-instance v0, Landroid/widget/EditText;
-    invoke-direct {v0, p0}, Landroid/widget/EditText;-><init>(Landroid/content/Context;)V
-
-    if-eqz p1, :cond_hint
-    invoke-virtual {v0, p1}, Landroid/widget/EditText;->setText(Ljava/lang/CharSequence;)V
-
-    :cond_hint
-    invoke-virtual {v0, p2}, Landroid/widget/EditText;->setHint(Ljava/lang/CharSequence;)V
-    const v1, 0xfff8fafc
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setTextColor(I)V
-    const v1, 0xff64748b
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setHintTextColor(I)V
-    const/high16 v1, 0x41500000    # 13.0f
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setTextSize(F)V
-    const/4 v1, 0x1
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setSingleLine(Z)V
-
-    if-eqz p3, :cond_text_uri
-    const/16 v1, 0x81
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setInputType(I)V
-    goto :cond_bg
-
-    :cond_text_uri
-    const v1, 0x80011
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setInputType(I)V
-
-    :cond_bg
-    const/16 v1, 0xa
-    invoke-static {p0, v1}, Lcom/sfp/privateclient/SFPPrivateClient;->dp(Landroid/content/Context;I)I
-    move-result v1
-    int-to-float v1, v1
-    const/4 v2, 0x1
-    invoke-static {p0, v2}, Lcom/sfp/privateclient/SFPPrivateClient;->dp(Landroid/content/Context;I)I
-    move-result v3
-    if-ge v3, v2, :cond_stroke
-    move v3, v2
-
-    :cond_stroke
-    const v2, 0xff1e293b
-    const v4, 0xff334155
-    invoke-static {v2, v4, v1, v3}, Lcom/sfp/privateclient/SFPPrivateClient;->makeRoundedBg(IIFI)Landroid/graphics/drawable/GradientDrawable;
-    move-result-object v1
-    invoke-virtual {v0, v1}, Landroid/widget/EditText;->setBackgroundDrawable(Landroid/graphics/drawable/Drawable;)V
-
-    const/16 v1, 0xb
-    invoke-static {p0, v1}, Lcom/sfp/privateclient/SFPPrivateClient;->dp(Landroid/content/Context;I)I
-    move-result v1
-    const/16 v2, 0x8
-    invoke-static {p0, v2}, Lcom/sfp/privateclient/SFPPrivateClient;->dp(Landroid/content/Context;I)I
-    move-result v2
-    invoke-virtual {v0, v1, v2, v1, v2}, Landroid/widget/EditText;->setPadding(IIII)V
-    return-object v0
-.end method
-
 .method public static makePillButton(Landroid/content/Context;Ljava/lang/String;I)Landroid/widget/Button;
     .locals 3
 
@@ -2104,22 +2036,6 @@
     invoke-static {p0, v2}, Lcom/sfp/privateclient/SFPPrivateClient;->dp(Landroid/content/Context;I)I
     move-result v2
     invoke-virtual {v0, v1, v2, v1, v2}, Landroid/widget/Button;->setPadding(IIII)V
-    return-object v0
-.end method
-
-.method public static makeWeightLp(II)Landroid/widget/LinearLayout$LayoutParams;
-    .locals 3
-
-    new-instance v0, Landroid/widget/LinearLayout$LayoutParams;
-    const/4 v1, 0x0
-    const/4 v2, -0x2
-    int-to-float p0, p0
-    invoke-direct {v0, v1, v2, p0}, Landroid/widget/LinearLayout$LayoutParams;-><init>(IIF)V
-    if-lez p1, :cond_done
-    const/4 v1, 0x0
-    invoke-virtual {v0, p1, v1, v1, v1}, Landroid/widget/LinearLayout$LayoutParams;->setMargins(IIII)V
-
-    :cond_done
     return-object v0
 .end method
 

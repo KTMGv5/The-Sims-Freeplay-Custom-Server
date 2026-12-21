@@ -103,6 +103,33 @@ def parse_sbin_chunks(data: bytes) -> tuple[int, list[SbinChunk]]:
     return version, chunks
 
 
+def _chunk_strings(ch: dict[bytes, bytes]) -> list[str]:
+    """Decode the `CHDR`/`CDAT` string table."""
+    cdat = ch[b"CDAT"]
+    return [
+        cdat[o : o + ln].decode("utf-8", errors="replace")
+        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
+    ]
+
+
+def _pack_strings(strs: list[str]) -> tuple[bytes, bytes]:
+    """Encode a string table as `(CHDR, CDAT)`, with `CDAT` zero-padded to 4 bytes."""
+    chdr = bytearray()
+    cdat = bytearray()
+    for s in strs:
+        raw = s.encode("utf-8")
+        chdr.extend(struct.pack("<II", len(cdat), len(raw)))
+        cdat.extend(raw)
+        cdat.append(0)
+    cdat.extend(b"\x00" * (-len(cdat) % 4))
+    return bytes(chdr), bytes(cdat)
+
+
+def _object_table(ohdr: bytes) -> list[tuple[int, int]]:
+    """Decode `OHDR` into `(data_offset, obj_type)` pairs."""
+    return [(v >> 3, v & 7) for v in struct.unpack_from(f"<{len(ohdr) // 4}I", ohdr)]
+
+
 def serialize_sbin(version: int, chunks: list[tuple[bytes, bytes]]) -> bytes:
     """Serialize `(tag, payload)` chunks into an SBIN binary with valid FNV-1 CRCs.
 
@@ -208,10 +235,7 @@ def normalize_animation_clip_extra_v3(
 
     chdr = bytearray(ch[b"CHDR"])
     cdat = bytearray(ch[b"CDAT"])
-    strs = [
-        cdat[o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", chdr)
-    ]
+    strs = _chunk_strings(ch)
     str_to_idx = {s: i for i, s in enumerate(strs)}
 
     stru = bytearray(ch[b"STRU"])
@@ -293,7 +317,7 @@ def normalize_animation_clip_extra_v3(
             idx = str_to_idx.get(text)
             if idx is not None:
                 return idx
-            # Strip trailing 4-byte zero pad before appending to CDAT? Keep safe: append at end!
+            # Append after any existing zero padding, so current string offsets stay valid
             raw_b = text.encode("utf-8")
             off = len(cdat)
             cdat.extend(raw_b)
@@ -371,7 +395,6 @@ def normalize_animation_clip_extra_v3(
             )
             if base + 20 < nxt:
                 data_buf[base + 20 : nxt] = b"\x00" * (nxt - (base + 20))
-            changed = True
 
         # Rewrite first 5 FIEL entries for AnimationClipExtra to exact v5.26.1 schema
         v3_spec = (
@@ -434,8 +457,7 @@ def parse_sba_texture(data: bytes) -> tuple[str, int, int, bytes]:
         if req not in ch:
             raise ValueError(f"Missing required SBIN chunk {req!r} in .sba texture")
 
-    chdr, cdat = ch[b"CHDR"], ch[b"CDAT"]
-    strings = [cdat[o : o + ln].decode("utf-8", errors="replace") for o, ln in struct.iter_unpack("<II", chdr)]
+    strings = _chunk_strings(ch)
 
     ohdr = ch[b"OHDR"]
     data_buf = ch[b"DATA"]
@@ -708,19 +730,7 @@ def build_datapush_manifest_sb(
                 )
             )
 
-    # Encode CHDR + CDAT
-    cdat_buf = bytearray()
-    chdr_buf = bytearray()
-    for s in str_list:
-        raw = s.encode("utf-8")
-        off = len(cdat_buf)
-        cdat_buf.extend(raw)
-        cdat_buf.append(0)
-        chdr_buf.extend(struct.pack("<II", off, len(raw)))
-    # Pad CDAT to 4-byte multiple cleanly
-    rem = len(cdat_buf) % 4
-    if rem:
-        cdat_buf.extend(b"\x00" * (4 - rem))
+    chdr_bytes, cdat_bytes = _pack_strings(str_list)
 
     ohdr_bytes = b"".join(struct.pack("<I", v) for v in ohdr_entries)
     bulk_bytes = b"".join(struct.pack("<II", o, s) for o, s in bulk_entries)
@@ -731,8 +741,8 @@ def build_datapush_manifest_sb(
         (b"FIEL", fiel_bytes),
         (b"OHDR", ohdr_bytes),
         (b"DATA", bytes(data_buf)),
-        (b"CHDR", bytes(chdr_buf)),
-        (b"CDAT", bytes(cdat_buf)),
+        (b"CHDR", chdr_bytes),
+        (b"CDAT", cdat_bytes),
         (b"BULK", bulk_bytes),
     ]
     if sbin_version != 4:
@@ -767,10 +777,7 @@ def shift_sbin_event_dates(
     if b"STRU" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     stru, fiel, ohdr = ch[b"STRU"], ch[b"FIEL"], ch[b"OHDR"]
     data = bytearray(ch[b"DATA"])
 
@@ -806,17 +813,12 @@ def shift_sbin_event_dates(
             patched_offsets.add(year_off)
             shifted += 1
 
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
     for oid, (off, ot) in enumerate(objs):
         nxt = objs[oid + 1][0] if oid + 1 < len(objs) else len(data)
         if ot == 0:
             si = struct.unpack_from("<H", data, off)[0]
-            if si in date_sis:
-                try_shift_date_at(off + 2)
-            elif si in daterange_sis:
+            if si in date_sis or si in daterange_sis:
                 try_shift_date_at(off + 2)
             else:
                 # Check any inline Date/DateTime/DateRange field (ftype == 0x10)
@@ -885,10 +887,7 @@ def clear_sbin_unlock_symbols(
     if b"STRU" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     if not strs or strs[0] != "":
         raise ValueError("SBIN string table index 0 is not empty string ''")
 
@@ -914,10 +913,7 @@ def clear_sbin_unlock_symbols(
             struct_target_offsets[si] = offs
 
     cleared = 0
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
     for oid, (off, ot) in enumerate(objs):
         nxt = objs[oid + 1][0] if oid + 1 < len(objs) else len(data)
         if ot == 0:
@@ -966,10 +962,7 @@ def disable_sbin_killswitches(
     if b"STRU" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     target_idxs = {
         idx for idx, s in enumerate(strs) if any(s.startswith(pref) for pref in feature_prefixes)
     }
@@ -998,10 +991,7 @@ def disable_sbin_killswitches(
         return raw, 0
 
     disabled = 0
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
     for oid, (off, ot) in enumerate(objs):
         nxt = objs[oid + 1][0] if oid + 1 < len(objs) else len(data)
         if ot == 0 and off + 2 <= nxt:
@@ -1045,7 +1035,8 @@ _OT1_FIELD_SIZES: dict[int, int] = {
 def patch_sbin_community_event_buildables(raw: bytes) -> tuple[bytes, int]:
     """Patch `ot == 1` dynamic extra dicts in `published/data/objects.sb` in-place.
 
-    Clears `only_build_during_community_event` (`0`) and `community_event_resources` (`""`),
+    Clears `only_build_during_community_event` and `hide_while_date_locked` (`0`),
+    `community_event_resources` and `lock_until_date_event` (`""`),
     and switches `construction_layout` from `_hud_construct_monument_build_ces` (which opens
     the retired live-event overlay) to `_hud_construct_building_build` so island buildables
     (Tropical Romance & Magical Rainforest) show the standard construction confirmation screen.
@@ -1056,20 +1047,14 @@ def patch_sbin_community_event_buildables(raw: bytes) -> tuple[bytes, int]:
     if b"OHDR" not in ch or b"DATA" not in ch or b"CHDR" not in ch or b"CDAT" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     str_to_idx = {s: idx for idx, s in enumerate(strs)}
     standard_layout_idx = str_to_idx.get("_hud_construct_building_build")
     ces_layout_idx = str_to_idx.get("_hud_construct_monument_build_ces")
 
     ohdr = ch[b"OHDR"]
     data = bytearray(ch[b"DATA"])
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
 
     patched = 0
     for oid, (off, ot) in enumerate(objs):
@@ -1090,19 +1075,11 @@ def patch_sbin_community_event_buildables(raw: bytes) -> tuple[bytes, int]:
                 break
             key = strs[k_idx] if k_idx < len(strs) else ""
             val_abs = off + voff
-            if key == "only_build_during_community_event" and ftype == 0x09:
+            if key in ("only_build_during_community_event", "hide_while_date_locked") and ftype == 0x09:
                 if data[val_abs] != 0:
                     data[val_abs] = 0
                     patched += 1
-            elif key == "community_event_resources" and ftype in (0x0D, 0x14, 0x15):
-                if struct.unpack_from("<H", data, val_abs)[0] != 0:
-                    struct.pack_into("<H", data, val_abs, 0)
-                    patched += 1
-            elif key == "hide_while_date_locked" and ftype == 0x09:
-                if data[val_abs] != 0:
-                    data[val_abs] = 0
-                    patched += 1
-            elif key == "lock_until_date_event" and ftype in (0x0D, 0x14, 0x15):
+            elif key in ("community_event_resources", "lock_until_date_event") and ftype in (0x0D, 0x14, 0x15):
                 if struct.unpack_from("<H", data, val_abs)[0] != 0:
                     struct.pack_into("<H", data, val_abs, 0)
                     patched += 1
@@ -1134,10 +1111,7 @@ def cap_sbin_object_unlock_level(
     if b"STRU" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     target_ids = set(object_ids)
     target_idxs = {idx for idx, s in enumerate(strs) if s in target_ids}
     if not target_idxs:
@@ -1163,10 +1137,7 @@ def cap_sbin_object_unlock_level(
     if not econ_layouts:
         return raw, 0
 
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
     patched = 0
     for oid, (off, ot) in enumerate(objs):
         if ot != 2:
@@ -1209,10 +1180,7 @@ def convert_sbin_event_buildable_costs_to_simoleons(raw: bytes) -> tuple[bytes, 
     if b"STRU" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return raw, 0
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     stru, fiel, ohdr = ch[b"STRU"], ch[b"FIEL"], ch[b"OHDR"]
     data = bytearray(ch[b"DATA"])
 
@@ -1236,10 +1204,7 @@ def convert_sbin_event_buildable_costs_to_simoleons(raw: bytes) -> tuple[bytes, 
     if not lot_layouts or not req_layouts:
         return raw, 0
 
-    objs = [
-        (struct.unpack_from("<I", ohdr, i * 4)[0] >> 3, struct.unpack_from("<I", ohdr, i * 4)[0] & 7)
-        for i in range(len(ohdr) // 4)
-    ]
+    objs = _object_table(ohdr)
 
     converted = 0
     for oid, (off, ot) in enumerate(objs):
@@ -1302,10 +1267,7 @@ def load_channelmap_keys(sb_bytes: bytes) -> set[tuple[str, int, int, str]]:
     ch = {c.tag: c.payload for c in chunks}
     if b"CHDR" not in ch or b"CDAT" not in ch or b"OHDR" not in ch or b"DATA" not in ch:
         return set()
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     stru = ch.get(b"STRU", b"")
     anim_chan_si = -1
     for idx in range(len(stru) // 6):
@@ -1348,10 +1310,7 @@ def strip_unmapped_animation_channels(
     if not ({b"STRU", b"FIEL", b"OHDR", b"DATA", b"CHDR", b"CDAT", b"BULK", b"BARG"} <= ch.keys()):
         return sb_bytes
 
-    strs = [
-        ch[b"CDAT"][o : o + ln].decode("utf-8", errors="replace")
-        for o, ln in struct.iter_unpack("<II", ch[b"CHDR"])
-    ]
+    strs = _chunk_strings(ch)
     stru, fiel, ohdr, db = ch[b"STRU"], ch[b"FIEL"], ch[b"OHDR"], ch[b"DATA"]
 
     # Parse InterleavedAnimationSource / NonInterleavedAnimationSource / AnimationData via STRU/FIEL
@@ -1555,7 +1514,6 @@ def strip_unmapped_animation_channels(
 
     # Rebuild DATA & OHDR for compacted channels array
     old_arr_len = 8 + old_cnt * 20
-    new_arr_len = 8 + new_cnt * 20
     # Compute byte shift to next object in DATA
     following_offs = [(v >> 3) for v in ohdr_vals if (v >> 3) > ch_off]
     old_next_off = min(following_offs) if following_offs else len(db)

@@ -8,7 +8,7 @@ Produces a standalone signed APK (`data/android/sfp-v119-private.apk`) with:
      `Sign In / Register / Sign Out`, `Redeem Playtime Key`, `Add Party Boat Friend`).
   3. Full `GooglePlayWorker` replacement for Cloud Save + Party Boat friends without GMS.
   4. Cleartext HTTP & custom/user CA support in `network_security_config.xml` and trust managers.
-  5. 4-byte / 4096-byte zipalign + APK Signature Scheme v1 & v2 signing (`tools/apk_signer.py`).
+  5. 4-byte / 16384-byte zipalign + APK Signature Scheme v1 & v2 signing (`tools/apk_signer.py`).
 """
 
 from __future__ import annotations

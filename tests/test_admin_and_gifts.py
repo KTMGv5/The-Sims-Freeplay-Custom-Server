@@ -11,69 +11,21 @@ from urllib.parse import urlparse
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter, double_box, double_unbox
+from sfp_server.cloudcell.blob import BinaryReader, BinaryWriter
 from sfp_server.cloudcell.sync import (
     SUBSYNC_ACK_ADHOC_GIFTS,
     SUBSYNC_CLOUDCELL_ID,
-    SUBSYNC_EVENT_COUNTERS,
     SUBSYNC_FETCH_ADHOC_GIFTS,
     SUBSYNC_FILE_REFRESH,
-    SUBSYNC_GAME_CONFIG,
     SUBSYNC_GET_DOWNLOAD_URLS,
     SUBSYNC_GET_UPLOAD_URL,
     SUBSYNC_IN_GAME_MESSAGE,
 )
-from sfp_server.config import ServerSettings
-
-
-def _make_settings(tmp_path: Path, **overrides) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        **overrides,
-    )
-
-
-def _cc_sync(
-    client: TestClient,
-    *,
-    member_id: int,
-    subsyncs: list[tuple[int, int, int, bytes]],
-    client_strings: list[str],
-) -> tuple[int, list[bytes]]:
-    w = BinaryWriter()
-    w.write_u32(31)
-    w.write_u32(36)
-    w.write_u32(1665)
-    w.write_u32(1)
-    for s in client_strings:
-        w.write_string(s)
-    w.write_u32(0)
-    w.write_u32(0)  # 0 auth records
-    w.write_u32(member_id)
-    for sid, ver, flag, payload in subsyncs:
-        w.write_u32(sid)
-        w.write_u32(ver)
-        w.write_u32(flag)
-        w.write_sub_blob(payload)
-
-    resp = client.post("/CC_Sync.php", content=double_box(w.to_bytes(), xor_seed=0x21))
-    assert resp.status_code == 200
-    r = BinaryReader(double_unbox(resp.content))
-    assert r.read_u32() == 1
-    _cfg_ver = r.read_u32()
-    out_mid = r.read_u32()
-    _b1 = r.read_bool()
-    _b2 = r.read_bool()
-    blobs = [r.read_sub_blob() for _ in subsyncs]
-    assert r.read_u32() == 0
-    assert r.eof()
-    return out_mid, blobs
+from tests.conftest import cc_sync, make_settings
 
 
 def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     ipad_strings = [
         "com.ea.sims3deluxe.ipad.inc",
         "02:00:00:00:00:01",
@@ -100,13 +52,13 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         assert "Sims FreePlay v5.26.1 Private Server" in ui_resp.text
 
         # 2. Register two devices via Cloudcell
-        mid1, _ = _cc_sync(
+        mid1, _ = cc_sync(
             client,
             member_id=0xFFFFFFFF,
             subsyncs=[(SUBSYNC_FETCH_ADHOC_GIFTS, 5610, 0, b"\x00\x00\x00\x00")],
             client_strings=ipad_strings,
         )
-        mid2, _ = _cc_sync(
+        mid2, _ = cc_sync(
             client,
             member_id=0xFFFFFFFF,
             subsyncs=[(SUBSYNC_FETCH_ADHOC_GIFTS, 5610, 0, b"\x00\x00\x00\x00")],
@@ -146,7 +98,7 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         assert gift["status"] == "pending"
 
         # 5. Player #100001 syncs FetchAdHocGifts (10480) -> receives exact binary gift payload
-        _, [blob_10480] = _cc_sync(
+        _, [blob_10480] = cc_sync(
             client,
             member_id=mid1,
             subsyncs=[(SUBSYNC_FETCH_ADHOC_GIFTS, 5610, 0, b"\x00\x00\x00\x00")],
@@ -162,7 +114,7 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         assert gr.eof()
 
         # Subsequent 10480 does NOT double-deliver
-        _, [blob_empty] = _cc_sync(
+        _, [blob_empty] = cc_sync(
             client,
             member_id=mid1,
             subsyncs=[(SUBSYNC_FETCH_ADHOC_GIFTS, 5610, 0, b"\x00\x00\x00\x00")],
@@ -176,7 +128,7 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         ack.write_u32(gift_id)
         ack.write_string("simoleons:50000,lifepoints:100,socialpoints:50,vippoints:2500")
         ack.write_u32(1)  # accepted = true
-        _cc_sync(
+        cc_sync(
             client,
             member_id=mid1,
             subsyncs=[(SUBSYNC_ACK_ADHOC_GIFTS, 1, 0, ack.to_bytes())],
@@ -201,7 +153,7 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         )
         assert r_msg.status_code == 200
 
-        _, [token_blob] = _cc_sync(
+        _, [token_blob] = cc_sync(
             client,
             member_id=mid2,
             subsyncs=[(SUBSYNC_CLOUDCELL_ID, 5557, 0, b"")],
@@ -209,7 +161,7 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
         )
         assert token_blob == b""
 
-        _, [msg_blob] = _cc_sync(
+        _, [msg_blob] = cc_sync(
             client,
             member_id=mid2,
             subsyncs=[(SUBSYNC_IN_GAME_MESSAGE, 969, 0, b"")],
@@ -230,13 +182,13 @@ def test_admin_ui_users_gifts_and_messages(tmp_path: Path) -> None:
 
 
 def test_cloud_save_upload_download_and_clone_between_devices(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     dev1 = ["com.ea.sims3deluxe.ipad.inc", "AA", "ID1", "iOS", "iPad3,4", "8.4.1", ""]
     dev2 = ["com.ea.sims3deluxe.ipad.inc", "BB", "ID2", "iOS", "iPhone2,1", "6.1.6", ""]
 
     with TestClient(create_app(cfg)) as client:
-        mid1, _ = _cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev1)
-        mid2, _ = _cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev2)
+        mid1, _ = cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev1)
+        mid2, _ = cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev2)
 
         # 1. Request upload URL via SubSync 10509 (client sends Base64 MD5 + meta_db)
         save_payload = b"SIMS-FREEPLAY-SAVE-PAYLOAD-TEST-DATA" * 64
@@ -246,7 +198,7 @@ def test_cloud_save_upload_download_and_clone_between_devices(tmp_path: Path) ->
         req_up = BinaryWriter()
         req_up.write_string(expected_md5_b64)
         req_up.write_string("U0JJTg==")
-        _, [up_blob] = _cc_sync(
+        _, [up_blob] = cc_sync(
             client,
             member_id=mid1,
             subsyncs=[(SUBSYNC_GET_UPLOAD_URL, 1, 0, req_up.to_bytes())],
@@ -273,7 +225,7 @@ def test_cloud_save_upload_download_and_clone_between_devices(tmp_path: Path) ->
         # index 2 is the unified cross-platform save slot, indices 0/1/3 return 404 (empty).
         req_dl = BinaryWriter()
         req_dl.write_u32(0)  # self
-        _, [dl_blob] = _cc_sync(
+        _, [dl_blob] = cc_sync(
             client,
             member_id=mid1,
             subsyncs=[(SUBSYNC_GET_DOWNLOAD_URLS, 1, 0, req_dl.to_bytes())],
@@ -313,7 +265,7 @@ def test_cloud_save_upload_download_and_clone_between_devices(tmp_path: Path) ->
         assert r_clone.status_code == 200
 
         # Device 2 now gets its own download URL at platform index 2 via SubSync 10508
-        _, [dl_blob_2] = _cc_sync(
+        _, [dl_blob_2] = cc_sync(
             client,
             member_id=mid2,
             subsyncs=[(SUBSYNC_GET_DOWNLOAD_URLS, 1, 0, req_dl.to_bytes())],
@@ -348,11 +300,11 @@ def test_cloud_save_upload_download_and_clone_between_devices(tmp_path: Path) ->
 
 
 def test_in_game_message_skips_subsync_64_and_delivers_natively(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     dev = ["com.ea.sims3deluxe.ipad.inc", "CC", "ID-MSG", "iOS", "iPad3,4", "8.4.1", ""]
 
     with TestClient(create_app(cfg)) as client:
-        mid, _ = _cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev)
+        mid, _ = cc_sync(client, member_id=0xFFFFFFFF, subsyncs=[], client_strings=dev)
         reg = client.post(
             "/private/register",
             json={"username": "ipaduser", "password": "secret123", "member_id": mid},
@@ -366,7 +318,7 @@ def test_in_game_message_skips_subsync_64_and_delivers_natively(tmp_path: Path) 
         assert r_queue.status_code == 200
 
         # Legacy SubSync 64 never pops HTML WebView regardless of batch type.
-        _, game_blobs = _cc_sync(
+        _, game_blobs = cc_sync(
             client,
             member_id=mid,
             subsyncs=[

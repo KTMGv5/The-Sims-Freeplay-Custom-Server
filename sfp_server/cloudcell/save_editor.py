@@ -207,18 +207,18 @@ def patch_cloud_save(raw: bytes, updates: dict[str, int]) -> tuple[bytes, dict[s
         struct.pack_into("<i", data, abs_off, int(value))
 
     applied: dict[str, int] = {}
-    for field_name, target_spec in (
-        ("simoleons", ("xored", pd, "money")),
-        ("lp", ("xored", pd, "lifeStylePoints")),
-        ("sp", ("xored", pd, "currency3")),
-        ("xp", ("xored", ms, "xp")),
-        ("level", ("xored", ms, "level")),
-        ("vip_points", ("xored", vs, "points")),
-        ("vip_level", ("xored", vs, "last_seen_level")),
+    for field_name, tbl, key in (
+        ("simoleons", pd, "money"),
+        ("lp", pd, "lifeStylePoints"),
+        ("sp", pd, "currency3"),
+        ("xp", ms, "xp"),
+        ("level", ms, "level"),
+        ("vip_points", vs, "points"),
+        ("vip_level", vs, "last_seen_level"),
     ):
         if field_name in updates and updates[field_name] is not None:
             val = _clamp(field_name, updates[field_name])
-            _write_xored_i32(target_spec[1], target_spec[2], val)
+            _write_xored_i32(tbl, key, val)
             applied[field_name] = val
 
     if "town_value" in updates and updates["town_value"] is not None:

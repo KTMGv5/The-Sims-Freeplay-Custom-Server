@@ -213,7 +213,7 @@ def main() -> int:
 
     print("=== SQLite -> PostgreSQL 16 Migration Parity ===")
     for tbl, (sc, pc) in res["counts"].items():
-        status = "OK" if sc == pc or pc >= sc else "FAIL"
+        status = "OK" if pc >= sc else "FAIL"
         print(f"  {tbl:30s} sqlite={sc:6d}  postgres={pc:6d}  [{status}]")
     print(f"Promoted admin accounts: {res['promoted_admins']}")
     if res["master_password"]:

@@ -14,7 +14,6 @@ Exact wire format reverse-engineered from `SIMS3_UNIVERSAL` v5.26.1:
 from __future__ import annotations
 
 import concurrent.futures
-import gzip
 import hashlib
 import os
 import struct

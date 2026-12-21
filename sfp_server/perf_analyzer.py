@@ -35,15 +35,25 @@ def _i(d: dict[str, Any] | None, key: str, default: int = 0) -> int:
         return default
 
 
+def _dict(d: dict[str, Any], key: str) -> dict[str, Any]:
+    v = d.get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def _list(d: dict[str, Any], key: str) -> list[Any]:
+    v = d.get(key)
+    return v if isinstance(v, list) else []
+
+
 def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
     """Classify frame/GL/CPU/RAM/stall telemetry into root-cause findings & recommendations."""
-    frames = payload.get("frames") if isinstance(payload.get("frames"), dict) else {}
-    gl = payload.get("gl") if isinstance(payload.get("gl"), dict) else {}
-    mem = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
-    cpu = payload.get("cpu") if isinstance(payload.get("cpu"), dict) else {}
-    cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-    stalls = payload.get("stalls") if isinstance(payload.get("stalls"), list) else []
-    threads = cpu.get("threads") if isinstance(cpu.get("threads"), list) else []
+    frames = _dict(payload, "frames")
+    gl = _dict(payload, "gl")
+    mem = _dict(payload, "memory")
+    cpu = _dict(payload, "cpu")
+    cfg = _dict(payload, "config")
+    stalls = _list(payload, "stalls")
+    threads = _list(cpu, "threads")
 
     avg_fps = _f(frames, "avg_fps")
     p95_ms = _f(frames, "p95_ms")
@@ -178,17 +188,17 @@ def analyze_perf_log(payload: dict[str, Any]) -> dict[str, Any]:
 
 def format_perf_report_text(record: dict[str, Any]) -> str:
     """Format a saved perf log JSON record into a clean readable diagnostic `.txt` report."""
-    diag = record.get("diagnosis") if isinstance(record.get("diagnosis"), dict) else {}
-    frames = record.get("frames") if isinstance(record.get("frames"), dict) else {}
-    gl = record.get("gl") if isinstance(record.get("gl"), dict) else {}
-    mem = record.get("memory") if isinstance(record.get("memory"), dict) else {}
-    cpu = record.get("cpu") if isinstance(record.get("cpu"), dict) else {}
-    cfg = record.get("config") if isinstance(record.get("config"), dict) else {}
-    buckets = frames.get("buckets") if isinstance(frames.get("buckets"), dict) else {}
-    hitches = record.get("hitches") if isinstance(record.get("hitches"), list) else []
-    stalls = record.get("stalls") if isinstance(record.get("stalls"), list) else []
-    threads = cpu.get("threads") if isinstance(cpu.get("threads"), list) else []
-    plugins = record.get("plugins") if isinstance(record.get("plugins"), list) else []
+    diag = _dict(record, "diagnosis")
+    frames = _dict(record, "frames")
+    gl = _dict(record, "gl")
+    mem = _dict(record, "memory")
+    cpu = _dict(record, "cpu")
+    cfg = _dict(record, "config")
+    buckets = _dict(frames, "buckets")
+    hitches = _list(record, "hitches")
+    stalls = _list(record, "stalls")
+    threads = _list(cpu, "threads")
+    plugins = _list(record, "plugins")
 
     lines = [
         f"ID: {record.get('id', '')}",
@@ -252,7 +262,7 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
     if plugins:
         lines.append("Plugins: " + ", ".join(str(p) for p in plugins))
 
-    opt = record.get("optimizer") if isinstance(record.get("optimizer"), dict) else None
+    opt = _dict(record, "optimizer")
     if opt:
         lines.extend([
             "",
@@ -293,7 +303,7 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
                     f"mod={pc_mod}  sym={s.get('symbol') or '?'}  pc={s.get('unslid_pc') or '?'}  lr={lr_str}"
                 )
 
-    samples = record.get("samples") if isinstance(record.get("samples"), dict) else {}
+    samples = _dict(record, "samples")
     total = int(_f(samples, "total"))
     if total > 0:
         in_game = int(_f(samples, "in_game"))
@@ -306,7 +316,7 @@ def format_perf_report_text(record: dict[str, Any]) -> str:
             if isinstance(row, dict):
                 n = int(_f(row, "n"))
                 lines.append(f"  {100.0 * n / total:5.1f}%  {n:6d}  SIMS3_UNIVERSAL+{row.get('pc') or '?'}")
-        mods = samples.get("other_modules") if isinstance(samples.get("other_modules"), dict) else {}
+        mods = _dict(samples, "other_modules")
         for name, n in sorted(mods.items(), key=lambda kv: -int(kv[1] or 0))[:8]:
             lines.append(f"  {100.0 * int(n or 0) / total:5.1f}%  {int(n or 0):6d}  {name}")
 

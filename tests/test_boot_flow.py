@@ -30,16 +30,7 @@ from sfp_server.cloudcell.sync import (
     SUBSYNC_TELEMETRY_68,
     SUBSYNC_TEXT_REFRESH,
 )
-from sfp_server.config import ServerSettings
-
-
-def _make_settings(tmp_path: Path, **overrides) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-        **overrides,
-    )
+from tests.conftest import make_settings
 
 
 def _build_client_sync_request(
@@ -88,7 +79,7 @@ def _build_client_sync_request(
 
 
 def test_full_ios_5261_boot_multi_domain(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         # 1. Synergy Director (force-update bypass + serverData array)
         r = client.get(
@@ -279,7 +270,7 @@ def test_full_ios_5261_boot_multi_domain(tmp_path: Path) -> None:
 
 
 def test_single_host_mode_rewrites_server_data(tmp_path: Path) -> None:
-    cfg = _make_settings(
+    cfg = make_settings(
         tmp_path,
         routing_mode="single_host",
         public_base_url="http://192.168.1.50:8080/",
@@ -295,7 +286,7 @@ def test_single_host_mode_rewrites_server_data(tmp_path: Path) -> None:
 
 
 def test_multi_device_synergy_and_cloudcell_isolation(tmp_path: Path) -> None:
-    cfg = _make_settings(tmp_path, routing_mode="multi_domain")
+    cfg = make_settings(tmp_path, routing_mode="multi_domain")
     with TestClient(create_app(cfg)) as client:
         # Two identical hardware models on different LAN IPs get distinct hwIds
         r_a1 = client.get(

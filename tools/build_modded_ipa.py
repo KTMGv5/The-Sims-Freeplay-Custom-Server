@@ -25,13 +25,12 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-import zlib
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from sfp_server.cdn.converter import IM3M3G_MAGIC, build_arc0_bar, parse_arc0_bar
+from sfp_server.cdn.converter import IM3M3G_MAGIC, IM4M3G_MAGIC, build_arc0_bar, parse_arc0_bar
 
 _THEOS_TOOLCHAIN = Path.home() / "theos" / "toolchain" / "linux" / "iphone"
 _TOOLCHAIN_BIN = Path(os.environ.get("SFP_TOOLCHAIN_BIN", str(_THEOS_TOOLCHAIN / "bin")))
@@ -54,9 +53,6 @@ DEFAULT_EMBED_NAME = "@executable_path/Frameworks/SFPPrivate.dylib"
 ADDONS_EMBED_NAME = "@executable_path/Frameworks/SFPPrivateAddons.dylib"
 _APP_DIR = "Payload/SIMS3_UNIVERSAL.app/"
 DEFAULT_DYLIB_CURRENT_VERSION = 0x00010803
-
-
-IM4M3G_MAGIC = b"\xabIM4M3G\xbb\x0d\x0a\x1a\x0a"
 
 
 def strip_im3m3g_top_mip(data: bytes, max_dim: int = 128) -> tuple[bytes, int, int]:
@@ -179,6 +175,7 @@ def _read_dylib_current_version(raw: bytes, default: int = DEFAULT_DYLIB_CURRENT
                 return cur_ver
     return default
 
+
 def _read_min_ios_version(raw: bytes) -> tuple[int, int, int] | None:
     """`LC_VERSION_MIN_IPHONEOS` of a 32-bit Mach-O as (major, minor, patch), if present."""
     try:
@@ -193,7 +190,7 @@ def _read_min_ios_version(raw: bytes) -> tuple[int, int, int] | None:
 
 
 def _parse_os_version(text: str) -> tuple[int, int, int]:
-    parts = [int(x) for x in (str(text).split(".") + ["0", "0"])[:3] if x.isdigit() or x == "0"]
+    parts = [int(x) for x in (str(text).split(".") + ["0", "0"])[:3] if x.isdigit()]
     while len(parts) < 3:
         parts.append(0)
     return (parts[0], parts[1], parts[2])
@@ -225,7 +222,7 @@ _FALLBACK_ENTITLEMENTS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 def _parse_macho32(buf: bytearray) -> dict:
     if len(buf) < 28:
         raise ValueError("Mach-O buffer too small")
-    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags = struct.unpack_from("<7I", buf, 0)
+    magic, _cpu, _subtype, _filetype, ncmds, sizeofcmds, _flags = struct.unpack_from("<7I", buf, 0)
     if magic != MH_MAGIC:
         raise ValueError(f"Expected 32-bit Mach-O MH_MAGIC (0x{MH_MAGIC:x}), got 0x{magic:x}")
 
@@ -246,7 +243,7 @@ def _parse_macho32(buf: bytearray) -> dict:
         cmds.append((pos, cmd, cmdsize))
         if cmd == LC_SEGMENT and cmdsize >= 56:
             segname = bytes(buf[pos + 8 : pos + 24]).split(b"\x00", 1)[0]
-            vmaddr, vmsize, fileoff, filesize, _mx, _in, nsects, _fl = struct.unpack_from("<8I", buf, pos + 24)
+            vmaddr, _vmsize, fileoff, _filesize, _mx, _in, nsects, _fl = struct.unpack_from("<8I", buf, pos + 24)
             if segname == b"__TEXT":
                 text_vm = vmaddr
                 text_foff = fileoff
@@ -311,7 +308,7 @@ def inject_load_dylib_and_patch_macho32(
         if linkedit_off is not None and sig_off < linkedit_off:
             linkedit_off -= sig_cmdsz
         if linkedit_off is not None:
-            le_vm, le_vmsz, le_foff, le_fsz = struct.unpack_from("<4I", buf, linkedit_off + 24)
+            _le_vm, _le_vmsz, le_foff, le_fsz = struct.unpack_from("<4I", buf, linkedit_off + 24)
             if le_foff < sig_dataoff <= le_foff + le_fsz:
                 new_fsz = sig_dataoff - le_foff
                 new_vmsz = max(0x1000, (new_fsz + 0xFFF) & ~0xFFF)
@@ -435,8 +432,8 @@ def build_modded_ipa(
         ent_path = tmp / "entitlements.xml"
 
         with zipfile.ZipFile(stock_ipa, "r") as zin:
-            stock_bin_raw = zin.read("Payload/SIMS3_UNIVERSAL.app/SIMS3_UNIVERSAL")
-            stock_plist_raw = zin.read("Payload/SIMS3_UNIVERSAL.app/Info.plist")
+            stock_bin_raw = zin.read(_APP_DIR + "SIMS3_UNIVERSAL")
+            stock_plist_raw = zin.read(_APP_DIR + "Info.plist")
 
         stock_bin_path.write_bytes(stock_bin_raw)
 
@@ -543,13 +540,13 @@ def build_modded_ipa(
                     ):
                         skipped += 1
                         continue
-                    if fn == "Payload/SIMS3_UNIVERSAL.app/SIMS3_UNIVERSAL":
+                    if fn == _APP_DIR + "SIMS3_UNIVERSAL":
                         bin_dt = item.date_time
                         continue
                     if fn in (
-                        "Payload/SIMS3_UNIVERSAL.app/Info.plist",
-                        "Payload/SIMS3_UNIVERSAL.app/Frameworks/SFPPrivate.dylib",
-                        "Payload/SIMS3_UNIVERSAL.app/Frameworks/SFPPrivateAddons.dylib",
+                        _APP_DIR + "Info.plist",
+                        _APP_DIR + "Frameworks/SFPPrivate.dylib",
+                        _APP_DIR + "Frameworks/SFPPrivateAddons.dylib",
                     ):
                         continue
                     if _should_drop_lite_entry(
@@ -590,26 +587,18 @@ def build_modded_ipa(
                     zout.writestr(zi, data)
                     copied += 1
 
-                zi_plist = zipfile.ZipInfo("Payload/SIMS3_UNIVERSAL.app/Info.plist", date_time=bin_dt)
-                zi_plist.external_attr = 0o100644 << 16
-                zi_plist.compress_type = zipfile.ZIP_DEFLATED
-                zout.writestr(zi_plist, mod_plist_raw)
-
-                zi_bin = zipfile.ZipInfo("Payload/SIMS3_UNIVERSAL.app/SIMS3_UNIVERSAL", date_time=bin_dt)
-                zi_bin.external_attr = 0o100755 << 16
-                zi_bin.compress_type = zipfile.ZIP_DEFLATED
-                zout.writestr(zi_bin, mod_bin_path.read_bytes())
-
-                zi_dy = zipfile.ZipInfo("Payload/SIMS3_UNIVERSAL.app/Frameworks/SFPPrivate.dylib", date_time=bin_dt)
-                zi_dy.external_attr = 0o100755 << 16
-                zi_dy.compress_type = zipfile.ZIP_DEFLATED
-                zout.writestr(zi_dy, mod_dylib_path.read_bytes())
-
+                added = [
+                    ("Info.plist", 0o100644, mod_plist_raw),
+                    ("SIMS3_UNIVERSAL", 0o100755, mod_bin_path.read_bytes()),
+                    ("Frameworks/SFPPrivate.dylib", 0o100755, mod_dylib_path.read_bytes()),
+                ]
                 if addons_path is not None:
-                    zi_ad = zipfile.ZipInfo(_APP_DIR + "Frameworks/SFPPrivateAddons.dylib", date_time=bin_dt)
-                    zi_ad.external_attr = 0o100755 << 16
-                    zi_ad.compress_type = zipfile.ZIP_DEFLATED
-                    zout.writestr(zi_ad, mod_addons_path.read_bytes())
+                    added.append(("Frameworks/SFPPrivateAddons.dylib", 0o100755, mod_addons_path.read_bytes()))
+                for rel, mode, blob in added:
+                    zi = zipfile.ZipInfo(_APP_DIR + rel, date_time=bin_dt)
+                    zi.external_attr = mode << 16
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(zi, blob)
 
         shutil.move(str(tmp_ipa), str(output_ipa))
         return {
@@ -641,7 +630,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None, help="Output IPA path (auto-selects lite vs standard if omitted)")
     parser.add_argument("--lite", action="store_true", help="Build ultra-lightweight Lite IPA (English-only + mip-0 texture stripping)")
     parser.add_argument("--tex-max-dim", type=int, default=None, help="Max texture dimension before stripping top PVRTC4 mips (default 128 in --lite)")
-    parser.add_argument("--map-max-dim", type=int, default=None, help="Max town map texture dimension in --lite (default 256)")
+    parser.add_argument("--map-max-dim", type=int, default=None, help="Max town map texture dimension in --lite (default 512)")
     parser.add_argument("--strip-retina-ui", action="store_true", help="Also drop @2x UI resources when building a Lite IPA")
     parser.add_argument("--compress-level", type=int, default=None, help="ZIP DEFLATE compression level (0-9)")
     args = parser.parse_args()

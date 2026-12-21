@@ -64,7 +64,7 @@ The HTTPS check keeps apps from sending credentials in the clear. It isn't proof
 
 **Passwords.** Clients don't send the typed password. They send PBKDF2-HMAC-SHA1 of it (salt `sfp-login-v1:` plus the lowercase username, 10,000 rounds, 32 bytes, hex). The server hashes that again with a random salt before storing it. The client hash works as a login secret, so it deserves HTTPS too.
 
-Accounts from before `2.6.4` have an older record that the client hash can't be checked against. The server answers `needs_password`; the iOS Core then sends the password once and the record is upgraded. The Android and current-iPhone clients don't do that, so those accounts need one password reset.
+Accounts from before `2.6.4` have an older record that the client hash can't be checked against. The server answers `needs_password`; the jailbroken iOS tweaks then send the password once and the record is upgraded. The Android and current-iPhone clients don't do that, so those accounts need one password reset.
 
 **Sessions.** Signing in returns a token, which clients send as `Authorization: Bearer`. It isn't put in URLs, where it would end up in logs. Changing the password replaces it, which signs out every other device. Failed sign-ins and sign-ups are rate limited, and passwords are removed from the traffic log.
 
@@ -157,8 +157,6 @@ The download's checksum comes from the same server as the file, so it catches da
 
 The IPA tool adds one load command in free header space, so no code moves. It drops the old signature and allows plain HTTP for home servers. It refuses an encrypted app, or one that already has the client. The source app is only read.
 
-> **Status:** it builds and the packaging is tested, but it hasn't run on a real device yet.
-
 ## Data and backups
 
 | Path | Contents |
@@ -176,6 +174,6 @@ None of these are in git.
 
 ## Tests
 
-`.venv/bin/python -m pytest -q` runs against temporary folders and SQLite; `tests/conftest.py` keeps it away from a real database. Tests that need game files are skipped when those are missing.
+`.venv/bin/python -m pytest -q` runs against temporary folders and SQLite; `tests/conftest.py` keeps it away from a real database. Tests that need game files are skipped when those are missing. Set `SFP_IPA_5261_PATH` to a decrypted `5.26.1` IPA to also check the iOS hooks against the real game.
 
 The tests cover the server, file formats and packaging. They can't show that a client works in the game, so client changes also need a run on a device or emulator. Point it at a separate test server: a client that is signed in to a live server can upload saves to it.

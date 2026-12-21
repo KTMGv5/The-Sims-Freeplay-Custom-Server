@@ -31,20 +31,7 @@ from sfp_server.cdn.sbin import (
 )
 from sfp_server.cdn.converter import convert_texturepack_v4_to_v3, extract_v3_texturepack_sprite
 from sfp_server.cdn.homestore_opt import validate_v3_sbin_integrity
-
-
-def _encode_str_table(strings: list[str]) -> tuple[bytes, bytes]:
-    cdat = bytearray()
-    chdr = bytearray()
-    for s in strings:
-        raw = s.encode("utf-8")
-        off = len(cdat)
-        cdat.extend(raw)
-        cdat.append(0)
-        chdr.extend(struct.pack("<II", off, len(raw)))
-    if len(cdat) % 4:
-        cdat.extend(b"\x00" * (4 - (len(cdat) % 4)))
-    return bytes(chdr), bytes(cdat)
+from tests.conftest import sbin_strings
 
 
 def _make_synthetic_surfaces_v3() -> bytes:
@@ -115,7 +102,7 @@ def _make_synthetic_surfaces_v3() -> bytes:
     data.extend(struct.pack("<IIHH", 0x0000000D, 2, si["WallInterior"], si["Floor"]))
     enum = struct.pack("<II", si["SurfaceType"], 2)
 
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     return serialize_sbin(
         3,
         [
@@ -151,7 +138,7 @@ def _make_synthetic_objects_econ_v3() -> bytes:
     arr_off = len(data)
     data.extend(struct.pack("<II", 0x00000010, 1) + row)
     ohdr = struct.pack("<II", (0 << 3) | 1, (arr_off << 3) | 2)
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     return serialize_sbin(
         3,
         [
@@ -271,7 +258,7 @@ def _make_synthetic_objects_v3(ip_field_defs: list[tuple[str, int, int]] | None 
     data.extend(struct.pack("<H", 0) + body)
     if len(data) % 4:
         data.extend(b"\x00" * (4 - len(data) % 4))
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     return serialize_sbin(
         3,
         [
@@ -313,7 +300,7 @@ def _make_synthetic_strings_v3() -> bytes:
     data.extend(struct.pack("<H", 1) + tbl)
     ohdr.append((len(data) << 3) | 2)
     data.extend(struct.pack("<II HHi", 0x00000010, 1, si["STR_OLD"], si["Old Text"], 0))
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     return serialize_sbin(
         3,
         [
@@ -487,7 +474,7 @@ def test_convert_texturepack_v4_remap_and_extra_sprites() -> None:
         "y",
         "prof/test.png",
     ]
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     s = {name: i for i, name in enumerate(strs)}
     stru = struct.pack("<HHH HHH HHH HHH", s["TexturePack"], 1, 2, s["Box"], 3, 19, s["Image"], 22, 4, s["Rectangle"], 26, 4)
     fiel = b"".join(
@@ -582,7 +569,7 @@ def test_convert_texturepack_v4_remap_and_extra_sprites() -> None:
 
 def test_patch_sbin_community_event_buildables_clears_date_locks() -> None:
     strs = ["", "hide_while_date_locked", "lock_until_date_event", "EVENT_HEALTHY_LIVING_QUEST_AVAILABLE"]
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     d = bytearray(struct.pack("<HH", 2, 24))
     d.extend(struct.pack("<HHHHBB", 1, 0x09, 12, 0, 1, 0))
     d.extend(struct.pack("<HHHHH", 2, 0x0D, 22, 0, 3))
@@ -619,7 +606,7 @@ def test_read_v119_texture_overrides_allows_safe_metadata_and_rejects_unsafe() -
         "construction_layout",
         "_hud_construct",
     ]
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     s = {name: i for i, name in enumerate(strs)}
 
     # obj 0: safe metadata + texture_overrides -> arr obj 1 -> subtable obj 2
@@ -759,7 +746,7 @@ def test_normalize_animation_clip_extra_v3_converts_v119_floats_and_angles() -> 
     if len(data) % 4:
         data.extend(b"\x00" * (4 - len(data) % 4))
 
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     raw = serialize_sbin(
         3,
         [
@@ -858,7 +845,7 @@ def test_strip_unmapped_animation_channels_supports_non_interleaved() -> None:
     ch1 = struct.pack("<IIIII", si["J_belly"], 5678, 2, 0, 0)
     data.extend(struct.pack("<II", (0 << 16) | 0x0010, 2) + ch0 + ch1)
 
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     raw = serialize_sbin(
         3,
         [
@@ -934,7 +921,7 @@ def _make_v119_ip_doc(
     if len(data) % 4:
         data.extend(b"\x00" * (4 - len(data) % 4))
 
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     raw = serialize_sbin(
         3,
         [
@@ -1085,7 +1072,7 @@ def test_collect_inline_struct_field_reads_action_ids_not_all_strings() -> None:
     ohdr = [(0 << 3) | 1, (len(data) << 3) | 2]
     data.extend(struct.pack("<II", 0x0010, 2))
     data.extend(struct.pack("<H2xi", si["ACTION_SIT"], 5) + struct.pack("<H2xi", si["ACTION_SLEEP"], 9))
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     doc = SbinDoc(
         serialize_sbin(
             3,
@@ -1144,7 +1131,7 @@ def test_normalize_animation_clip_extra_v3_flag_override_on_v3_layout() -> None:
     data.extend(b"\x00\x00")
     ohdr.append((len(data) << 3) | 0)
     data.extend(struct.pack("<H f I i i i 2x", 1, 0.25, 4, 3, -2, 90))
-    chdr, cdat = _encode_str_table(strs)
+    chdr, cdat = sbin_strings(strs)
     raw = serialize_sbin(
         3,
         [

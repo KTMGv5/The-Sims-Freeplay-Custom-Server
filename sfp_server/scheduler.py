@@ -1,9 +1,9 @@
-"""Dynamic World Weather Scheduler & Daily Login Streak Rewards."""
+"""World weather scheduler, daily login rewards, rolling backups and the plugin scanner."""
 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -35,15 +35,6 @@ DEFAULT_WEATHER_PLAYLIST: list[dict[str, str]] = [
     {"weather": "stormy", "time_of_day": "daynight"},
     {"weather": "snow_xmas", "time_of_day": "daynight"},
 ]
-
-DEFAULT_WEATHER_SCHEDULE: dict[str, Any] = {
-    "enabled": False,
-    "mode": "manual",
-    "interval_minutes": 30,
-    "playlist": list(DEFAULT_WEATHER_PLAYLIST),
-    "current_index": 0,
-    "last_rotated_at": 0,
-}
 
 # 7-day escalating daily login bonus table (PT + optional in-game Ad-Hoc gift)
 DAILY_REWARD_SCHEDULE: list[dict[str, Any]] = [
@@ -126,7 +117,7 @@ def set_weather_schedule(storage: ServerStorage, updates: dict[str, Any]) -> dic
 
 
 def _realistic_slot_for_time(now_ts: float) -> dict[str, str]:
-    """Pick weather/time-of-day naturally from UTC/local hour and month."""
+    """Pick weather/time-of-day naturally from the local hour and month."""
     dt = datetime.fromtimestamp(now_ts)
     hour = dt.hour
     tod = "day" if 6 <= hour < 19 else "night"
@@ -150,23 +141,20 @@ def advance_weather_schedule(
     """Advance weather according to schedule if due (or `force=True`)."""
     sched = get_weather_schedule(storage)
     mode = sched["mode"]
+    now = float(now_ts if now_ts is not None else time.time())
     if not force:
         if not sched["enabled"] or mode == "manual":
             return None
-        now = float(now_ts if now_ts is not None else time.time())
-        interval_sec = int(sched["interval_minutes"]) * 60
-        last_rot = int(sched.get("last_rotated_at") or 0)
-        if last_rot > 0 and (now - last_rot) < interval_sec:
+        last_rot = sched["last_rotated_at"]
+        if last_rot > 0 and (now - last_rot) < sched["interval_minutes"] * 60:
             return None
-    else:
-        now = float(now_ts if now_ts is not None else time.time())
 
     if mode == "realistic":
         slot = _realistic_slot_for_time(now)
         next_idx = sched["current_index"]
     else:
         playlist = sched["playlist"]
-        next_idx = (int(sched["current_index"]) + 1) % len(playlist)
+        next_idx = (sched["current_index"] + 1) % len(playlist)
         slot = playlist[next_idx]
 
     updated_ww = set_world_weather(
@@ -236,11 +224,6 @@ def _utc_day_str(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
-def _yesterday_utc_str(ts: float) -> str:
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc) - timedelta(days=1)
-    return dt.strftime("%Y-%m-%d")
-
-
 def _daily_kv_key(account_id: int) -> str:
     return f"daily_streak_acct_{int(account_id)}"
 
@@ -254,7 +237,7 @@ def get_daily_status(
     """Return current streak state and next claimable Daily Bonus reward."""
     now = float(now_ts if now_ts is not None else time.time())
     today = _utc_day_str(now)
-    yesterday = _yesterday_utc_str(now)
+    yesterday = _utc_day_str(now - 86400)
 
     raw = storage.get_kv(_daily_kv_key(account_id))
     streak = 0
@@ -431,6 +414,18 @@ def list_rolling_backups(cfg: ServerSettings) -> list[dict[str, Any]]:
     return out
 
 
+def _prune_rolling_backups(bdir: Path, keep: int) -> None:
+    existing = [
+        p for p in sorted(bdir.iterdir(), reverse=True)
+        if p.is_file() and SAFE_BACKUP_NAME_RE.match(p.name)
+    ]
+    for stale in existing[max(1, int(keep)):]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
 def _mirror_rolling_backup(cfg: ServerSettings, src: Path) -> str:
     """Copy a finished backup to `rolling_backup_mirror_dir` and prune it. Never raises."""
     raw_dir = (cfg.rolling_backup_mirror_dir or "").strip()
@@ -444,16 +439,7 @@ def _mirror_rolling_backup(cfg: ServerSettings, src: Path) -> str:
         tmp = mdir / f".{src.name}.{os.getpid()}.tmp"
         tmp.write_bytes(src.read_bytes())
         os.replace(tmp, mdir / src.name)
-        keep = max(1, int(cfg.rolling_backup_mirror_keep))
-        existing = [
-            p for p in sorted(mdir.iterdir(), reverse=True)
-            if p.is_file() and SAFE_BACKUP_NAME_RE.match(p.name)
-        ]
-        for stale in existing[keep:]:
-            try:
-                stale.unlink()
-            except OSError:
-                pass
+        _prune_rolling_backups(mdir, cfg.rolling_backup_mirror_keep)
         return str(mdir / src.name)
     except OSError as exc:
         logger.warning("Backup mirror to %s failed: %s", raw_dir, exc)
@@ -472,17 +458,7 @@ def write_rolling_backup(storage: ServerStorage, cfg: ServerSettings) -> dict[st
     os.replace(tmp, dest)
     storage.set_kv("last_rolling_backup_at", str(int(time.time())))
 
-    keep = max(1, int(cfg.rolling_backup_keep))
-    existing = [
-        p for p in sorted(cfg.backups_dir.iterdir(), reverse=True)
-        if p.is_file() and SAFE_BACKUP_NAME_RE.match(p.name)
-    ]
-    for stale in existing[keep:]:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-
+    _prune_rolling_backups(cfg.backups_dir, cfg.rolling_backup_keep)
     mirror = _mirror_rolling_backup(cfg, dest)
 
     st = dest.stat()
@@ -527,14 +503,8 @@ async def run_rolling_backup_loop(
 # Plugin Registry Scanner (`data/tweak` + `data/plugins`)
 # ----------------------------------------------------------------------
 def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def scan_plugins_on_disk(storage: ServerStorage, cfg: ServerSettings) -> list[dict[str, Any]]:
@@ -567,22 +537,14 @@ def scan_plugins_on_disk(storage: ServerStorage, cfg: ServerSettings) -> list[di
             present.add(p.name)
             stem = re.sub(r"[^a-zA-Z0-9._-]", "_", p.stem)
             stem = stem[len("sfp-plugin-"):] if stem.lower().startswith("sfp-plugin-") else stem
-            plat = "android" if p.suffix.lower() == ".apk" else "ios"
-            meta = {
-                "plugin_id": f"com.sfp.plugin.{stem.lower()}",
-                "name": stem.replace("-", " ").replace("_", " ").title(),
-                "platform": plat,
-                "required_role": "player",
-                "description": f"Dynamic modular plugin ({p.name}).",
-            }
             storage.upsert_plugin(
-                plugin_id=meta["plugin_id"],
-                name=meta["name"],
+                plugin_id=f"com.sfp.plugin.{stem.lower()}",
+                name=stem.replace("-", " ").replace("_", " ").title(),
                 version=__version__,
-                platform=meta["platform"],
-                required_role=meta["required_role"],
+                platform="android" if p.suffix.lower() == ".apk" else "ios",
+                required_role="player",
                 filename=p.name,
-                description=meta["description"],
+                description=f"Dynamic modular plugin ({p.name}).",
                 sha256=_file_sha256(p),
                 size_bytes=p.stat().st_size,
             )

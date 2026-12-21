@@ -94,7 +94,23 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
         if not writer.is_closing():
             writer.close()
         await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
-    except (OSError, asyncio.TimeoutError, Exception):
+    except Exception:
+        pass
+
+
+def _peer_ip(writer: asyncio.StreamWriter) -> str:
+    peer = writer.get_extra_info("peername")
+    return str(peer[0]) if isinstance(peer, tuple) and peer else ""
+
+
+async def _send_error(writer: asyncio.StreamWriter, status: str, body: str) -> None:
+    """Send a small `Connection: close` error response, ignoring a client that is already gone."""
+    try:
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}".encode("ascii")
+        )
+        await writer.drain()
+    except OSError:
         pass
 
 
@@ -124,6 +140,27 @@ async def _pipe(
         pass
 
 
+async def _relay_until_response_done(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    up_reader: asyncio.StreamReader,
+    up_writer: asyncio.StreamWriter,
+) -> None:
+    t1 = asyncio.create_task(_pipe(client_reader, up_writer))
+    t2 = asyncio.create_task(_pipe(up_reader, client_writer))
+    try:
+        # Wait for the upstream->client pipe (`t2`) to complete; once upstream closes its
+        # response after `Connection: close`, any lingering client->upstream reader can stop.
+        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        if t1 in done and t2 in pending:
+            await t2
+    finally:
+        for t in (t1, t2):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(t1, t2, return_exceptions=True)
+
+
 def _inject_forwarded_for(chunk: bytes, client_ip: str) -> bytes:
     """Inject `X-Forwarded-For` and `Connection: close` into the first HTTP/1.1 request head."""
     if b"\r\n\r\n" not in chunk:
@@ -150,12 +187,11 @@ async def _forward_http_to_backend(
     backend_host: str,
     backend_port: int,
     *,
-    first_request_head: bytes = b"",
-    initial_payload: bytes = b"",
-    default_host_header: str = "",
-    client_ip: str = "",
+    first_request_head: bytes,
+    default_host_header: str,
+    client_ip: str,
 ) -> None:
-    """Forward an HTTP/1.1 stream (raw or already TLS-terminated) to the local FastAPI backend."""
+    """Forward one HTTP/1.1 request (raw or already TLS-terminated) to the local FastAPI backend."""
     up_writer: asyncio.StreamWriter | None = None
     try:
         try:
@@ -164,39 +200,14 @@ async def _forward_http_to_backend(
             )
         except (OSError, asyncio.TimeoutError) as exc:
             logger.error("Failed connecting to backend %s:%d: %s", backend_host, backend_port, exc)
-            try:
-                client_writer.write(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway"
-                )
-                await client_writer.drain()
-            except OSError:
-                pass
+            await _send_error(client_writer, "502 Bad Gateway", "Bad Gateway")
             return
 
-        if first_request_head:
-            rewritten = _rewrite_proxy_request_head(
-                first_request_head, default_host_header, force_close=True, client_ip=client_ip
-            )
-            up_writer.write(rewritten)
-            await up_writer.drain()
-        elif initial_payload:
-            payload = _inject_forwarded_for(initial_payload, client_ip)
-            up_writer.write(payload)
-            await up_writer.drain()
-
-        t1 = asyncio.create_task(_pipe(client_reader, up_writer))
-        t2 = asyncio.create_task(_pipe(up_reader, client_writer))
-        try:
-            # Wait for the backend->client pipe (`t2`) to complete; once backend closes its
-            # response after `Connection: close`, any lingering client->backend reader can stop.
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-            if t1 in done and t2 in pending:
-                await t2
-        finally:
-            for t in (t1, t2):
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(t1, t2, return_exceptions=True)
+        up_writer.write(
+            _rewrite_proxy_request_head(first_request_head, default_host_header, client_ip=client_ip)
+        )
+        await up_writer.drain()
+        await _relay_until_response_done(client_reader, client_writer, up_reader, up_writer)
     finally:
         if up_writer is not None:
             await _close_writer(up_writer)
@@ -207,10 +218,12 @@ def _rewrite_proxy_request_head(
     raw_head: bytes,
     default_host: str = "",
     *,
-    force_close: bool = False,
     client_ip: str = "",
 ) -> bytes:
-    """Convert absolute-form proxy request lines (`GET http://host/path HTTP/1.1`) to origin-form."""
+    """Convert absolute-form request lines (`GET http://host/path HTTP/1.1`) to origin-form.
+
+    Also forces `Connection: close` and replaces any client-supplied `X-Forwarded-For`.
+    """
     # Preserve the trailing blank line separator (\r\n\r\n)
     if raw_head.endswith(b"\r\n\r\n"):
         header_block = raw_head[:-4]
@@ -220,9 +233,6 @@ def _rewrite_proxy_request_head(
         suffix = b""
 
     lines = header_block.split(b"\r\n")
-    if not lines:
-        return raw_head
-
     parts = lines[0].split(b" ")
     host_from_uri = ""
     if len(parts) >= 3 and (parts[1].startswith(b"http://") or parts[1].startswith(b"https://")):
@@ -243,15 +253,14 @@ def _rewrite_proxy_request_head(
         line
         for line in lines[1:]
         if not line.lower().startswith(b"proxy-connection:")
-        and not (force_close and line.lower().startswith(b"connection:"))
+        and not line.lower().startswith(b"connection:")
         and not line.lower().startswith(b"x-forwarded-for:")
     ]
     if not has_host and (host_from_uri or default_host):
         filtered.insert(0, f"Host: {host_from_uri or default_host}".encode("latin-1"))
     if client_ip:
         filtered.append(f"X-Forwarded-For: {client_ip}".encode("latin-1"))
-    if force_close:
-        filtered.append(b"Connection: close")
+    filtered.append(b"Connection: close")
 
     return b"\r\n".join([lines[0], *filtered]) + suffix
 
@@ -317,7 +326,7 @@ class MitmProxyServer:
             await _close_writer(writer)
             return
 
-        method, target, _proto = parts[0].upper(), parts[1], parts[2]
+        method, target = parts[0].upper(), parts[1]
         if method == "CONNECT":
             await self._handle_connect(target, reader, writer)
             return
@@ -327,13 +336,7 @@ class MitmProxyServer:
             parsed = urlsplit(target)
             target_port = parsed.port or 80
         except ValueError:
-            try:
-                writer.write(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
-                )
-                await writer.drain()
-            except OSError:
-                pass
+            await _send_error(writer, "400 Bad Request", "Bad Request")
             await _close_writer(writer)
             return
 
@@ -344,8 +347,7 @@ class MitmProxyServer:
                     host = strip_host_port(line.split(b":", 1)[1].decode("latin-1"))
                     break
 
-        peer = writer.get_extra_info("peername")
-        client_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        client_ip = _peer_ip(writer)
         if is_game_domain(host) or target.startswith("/"):
             logger.info("PROXY HTTP INTERCEPT %s %s (host=%s, client=%s)", method, target, host, client_ip)
             await _forward_http_to_backend(
@@ -361,48 +363,25 @@ class MitmProxyServer:
 
         if not self.passthrough_unknown or not await _is_public_passthrough_target(host, target_port):
             logger.debug("PROXY HTTP BLOCKED non-game host=%s", host)
-            try:
-                writer.write(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 23\r\nConnection: close\r\n\r\nBlocked non-game domain"
-                )
-                await writer.drain()
-            except OSError:
-                pass
+            await _send_error(writer, "403 Forbidden", "Blocked non-game domain")
             await _close_writer(writer)
             return
 
         # Optional direct HTTP passthrough for public non-game domains
         logger.info("PROXY HTTP PASSTHROUGH %s %s (host=%s)", method, target, host)
-        port = target_port
         up_w: asyncio.StreamWriter | None = None
         try:
             try:
-                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=10.0)
+                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(host, target_port), timeout=10.0)
             except (OSError, asyncio.TimeoutError):
-                try:
-                    writer.write(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway"
-                    )
-                    await writer.drain()
-                except OSError:
-                    pass
+                await _send_error(writer, "502 Bad Gateway", "Bad Gateway")
                 return
             try:
-                up_w.write(_rewrite_proxy_request_head(raw_head, parsed.netloc, force_close=True))
+                up_w.write(_rewrite_proxy_request_head(raw_head, parsed.netloc))
                 await up_w.drain()
             except OSError:
                 return
-            t1 = asyncio.create_task(_pipe(reader, up_w))
-            t2 = asyncio.create_task(_pipe(up_r, writer))
-            try:
-                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-                if t1 in done and t2 in pending:
-                    await t2
-            finally:
-                for t in (t1, t2):
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(t1, t2, return_exceptions=True)
+            await _relay_until_response_done(reader, writer, up_r, up_w)
         finally:
             if up_w is not None:
                 await _close_writer(up_w)
@@ -431,8 +410,7 @@ class MitmProxyServer:
             host, port = strip_host_port(target), 443
 
         if is_game_domain(host):
-            peer = writer.get_extra_info("peername")
-            client_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+            client_ip = _peer_ip(writer)
             logger.info("PROXY HTTPS MITM %s:%d (client=%s)", host, port, client_ip)
             try:
                 ssl_ctx = await asyncio.to_thread(
@@ -473,13 +451,7 @@ class MitmProxyServer:
 
         if not self.passthrough_unknown or not await _is_public_passthrough_target(host, port):
             logger.debug("PROXY CONNECT BLOCKED non-game host=%s:%d", host, port)
-            try:
-                writer.write(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 23\r\nConnection: close\r\n\r\nBlocked non-game domain"
-                )
-                await writer.drain()
-            except OSError:
-                pass
+            await _send_error(writer, "403 Forbidden", "Blocked non-game domain")
             await _close_writer(writer)
             return
 
@@ -489,13 +461,7 @@ class MitmProxyServer:
             try:
                 up_r, up_w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=10.0)
             except (OSError, asyncio.TimeoutError):
-                try:
-                    writer.write(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway"
-                    )
-                    await writer.drain()
-                except OSError:
-                    pass
+                await _send_error(writer, "502 Bad Gateway", "Bad Gateway")
                 return
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
@@ -560,7 +526,7 @@ class SniHttpsGateway:
     ) -> None:
         ssl_obj = writer.get_extra_info("ssl_object")
         peer = writer.get_extra_info("peername")
-        client_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        client_ip = _peer_ip(writer)
         tls_ver = ssl_obj.version() if ssl_obj is not None else "unknown"
         sni_host = self.ca.hostname_for_context(ssl_obj.context if ssl_obj is not None else None) or "unknown"
         logger.info("SNI HTTPS ACCEPT from %s (sni=%s, %s)", peer, sni_host, tls_ver)

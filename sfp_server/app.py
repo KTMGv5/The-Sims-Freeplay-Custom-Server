@@ -33,6 +33,11 @@ from sfp_server.cloudcell.sync import CloudcellSyncHandler
 from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.dev_bridge import DevBridge
 from sfp_server.private.routes import create_private_router
+from sfp_server.scheduler import (
+    run_rolling_backup_loop,
+    run_weather_scheduler_loop,
+    scan_plugins_on_disk,
+)
 from sfp_server.storage import ServerStorage
 from sfp_server.synergy.routes import create_synergy_router
 from sfp_server.tls.ca import CertificateAuthority, build_ios_mobileconfig
@@ -221,19 +226,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     ca = CertificateAuthority(cfg.certs_dir)
     dev_bridge = DevBridge()
 
-    from sfp_server.scheduler import (
-        run_rolling_backup_loop,
-        run_weather_scheduler_loop,
-        scan_plugins_on_disk,
-    )
     scan_plugins_on_disk(storage, cfg)
     scheduler_stop = asyncio.Event()
-    scheduler_task: asyncio.Task[Any] | None = None
-    backup_task: asyncio.Task[Any] | None = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        nonlocal scheduler_task, backup_task
         _app.state.started_at = time.time()
         scheduler_task = asyncio.create_task(
             run_weather_scheduler_loop(storage, cfg, scheduler_stop)
@@ -254,12 +251,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         finally:
             scheduler_stop.set()
             for task in (scheduler_task, backup_task):
-                if task is not None:
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             storage.close()
 
     app = FastAPI(

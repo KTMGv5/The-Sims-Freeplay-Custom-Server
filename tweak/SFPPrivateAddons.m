@@ -1099,10 +1099,6 @@ static void SFPInstallGameHooks(void) {
                                        SFPJsonStr(ww, @"time_of_day", @""), SFPJsonInt(ww, @"revision", 0));
         }
     }];
-    [[NSNotificationCenter defaultCenter] addObserverForName:@"SFPNativeBuyCatalogChanged" object:nil
-        queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
-            SFPSetNativeBuyCatalogEnabled(SFPBuyCatalogEnabledPref());
-        }];
     NSLog(@"[SFPPrivateAddons] v%s attached to SFPAddonHost (SafeMode=%d).", SFP_ADDONS_BUILD_VERSION,
           (int)sSFPAddonsSafeMode);
 }

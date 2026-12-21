@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from sfp_server.cdn.backport import SbinDoc, english_strings_from_sbin
+from sfp_server.cdn.homestore_opt import EXCLUDE_FROM_HOME_STORE_MASK
 from sfp_server.cdn.pack import decompress_fmasz3, parse_asset_list_bytes
 
 EVENTS_LIST_NAME = "datapush_dlc_events.txt"
@@ -27,7 +28,6 @@ _ECONOMY = "/published/data/objects_economy.sb"
 _STRINGS = "/published/strings/ENG_US/sims3_deluxe_ios.sb"
 _SURFACES = "/published/data/surfaces.sb"
 _SOURCES = {_OBJECTS, _ECONOMY, _STRINGS, _SURFACES}
-EXCLUDE_FROM_HOME_STORE_MASK = 1 << 27
 
 # EA shipped these with "*FIXME*" placeholder names (5.26.1 and v119 alike); named after
 # their colors to match the rest of the Faded Stucco set (META_01..04).

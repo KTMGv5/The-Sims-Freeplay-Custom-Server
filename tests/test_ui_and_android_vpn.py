@@ -10,9 +10,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from sfp_server.app import create_app
-from sfp_server.config import PROJECT_ROOT, ServerSettings
+from sfp_server.config import PROJECT_ROOT
 from sfp_server.tls.ca import CertificateAuthority
 from sfp_server.ui_compat import UI_HEAD_BOOTSTRAP_SCRIPT, detect_client_profile
+from tests.conftest import make_settings
 
 _UA_IOS6 = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 6_1_6 like Mac OS X) "
@@ -38,14 +39,6 @@ _UA_DESKTOP = (
     "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 )
-
-
-def _make_cfg(tmp_path: Path) -> ServerSettings:
-    return ServerSettings(
-        data_dir=tmp_path / "data",
-        assets_dir=tmp_path / "assets",
-        certs_dir=tmp_path / "certs",
-    )
 
 
 def test_detect_client_profile_legacy_and_modern() -> None:
@@ -75,7 +68,7 @@ def test_detect_client_profile_legacy_and_modern() -> None:
 
 
 def test_ui_pages_serve_es5_and_adaptive_classes(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         for route in ("/admin", "/vpn", "/tweak"):
             r_old = client.get(route, headers={"User-Agent": _UA_IOS6})
@@ -117,7 +110,7 @@ def test_ui_scripts_are_strict_es5() -> None:
 
 
 def test_android_vpn_sswan_guide_and_apk_routes(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     with TestClient(create_app(cfg)) as client:
         # Configure VPN host + test user
         upd = client.post(
@@ -186,7 +179,7 @@ def test_android_vpn_sswan_guide_and_apk_routes(tmp_path: Path) -> None:
 
 
 def test_db_cascade_deletes_and_admin_cleanup_endpoint(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     app = create_app(cfg)
     with TestClient(app) as client:
         st = app.state.storage
@@ -318,7 +311,7 @@ def test_db_cascade_deletes_and_admin_cleanup_endpoint(tmp_path: Path) -> None:
 
 
 def test_admin_password_reset_catalog_picker_and_upgraded_ui(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = make_settings(tmp_path)
     app = create_app(cfg)
     with TestClient(app) as client:
         st = app.state.storage

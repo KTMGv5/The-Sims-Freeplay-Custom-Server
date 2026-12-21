@@ -15,7 +15,7 @@ How it all works inside is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Device | Game | How it is installed | Status |
 | --- | --- | --- | --- |
 | iOS 8.0+ jailbroken (`armv7`) | `5.26.1` | **Core** + **Addons** packages from Cydia | Stable (`2.7.3`) |
-| iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package, or the Lite IPA | Experimental |
+| iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package from Cydia | Working (`1.9.4`); tested on an iPhone 3GS |
 | Android 9+ | `119.0.286149` | Patched APK; the SFP client then updates itself | Working |
 | iPhone/iPad on iOS 15+, no jailbreak | `119.0.286149` | IPA you build and sign with your own Apple ID | Working; tested on one iPhone so far |
 
@@ -152,7 +152,7 @@ To move from SQLite to PostgreSQL, see `tools/migrate_sqlite_to_postgres.py --he
 .venv/bin/python -m pytest -q                  # tests
 
 bash tweak/build.sh                            # iOS Core, Addons and legacy packages
-.venv/bin/python tools/build_modded_ipa.py --ipa FreePlay-5.26.1.ipa       # 5.26.1 IPA (--lite for old devices)
+.venv/bin/python tools/build_modded_ipa.py --ipa FreePlay-5.26.1.ipa       # 5.26.1 IPA (--lite for devices with little memory)
 
 .venv/bin/python tools/patch_android_apk.py --input-apk FreePlay-v119.apk --output-apk data/android/sfp-v119-private.apk
 .venv/bin/python tools/build_android_client.py # client update only, no new APK
@@ -165,7 +165,7 @@ tweak/modern/build.sh                          # client for current iPhones
 
 > Both Android commands write to `data/android/`, which is what a running server hands out. Building there **publishes the client to players**. Use another output path to try something first.
 
-Other tools: `apply_game_tweaks.py` (game rules), `import_assets.py` (check DLC packs) and `build_townmap_sky_pack.py` (weather skies). Each has `--help`.
+Other tools: `apply_game_tweaks.py` (game rules), `import_assets.py` (check DLC packs), `build_townmap_sky_pack.py` (weather skies) and `preview_staged_dlc.py` (try a DLC update on one device first). Each has `--help`.
 
 ## Troubleshooting
 

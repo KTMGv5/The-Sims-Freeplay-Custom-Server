@@ -369,6 +369,7 @@ class ServerStorage:
                     starts_at REAL NOT NULL,
                     ends_at REAL NOT NULL,
                     active INTEGER NOT NULL DEFAULT 0,
+                    scheduled INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
 
@@ -441,6 +442,7 @@ class ServerStorage:
                 self._conn.add_column_if_missing("cloudcell_members", "notes", "TEXT DEFAULT ''")
                 self._conn.add_column_if_missing("private_accounts", "role", "TEXT NOT NULL DEFAULT 'player'")
                 self._conn.add_column_if_missing("private_accounts", "active_title", "TEXT NOT NULL DEFAULT ''")
+                self._conn.add_column_if_missing("community_events", "scheduled", "INTEGER NOT NULL DEFAULT 0")
                 # Ensure no two private_accounts share the same member_id before adding unique partial index
                 dup_rows = self._conn.execute(
                     """
@@ -2695,6 +2697,7 @@ class ServerStorage:
     def _event_row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         d = dict(row)
         d["active"] = bool(d.get("active"))
+        d["scheduled"] = bool(d.get("scheduled"))
         d["pt_multiplier"] = float(d.get("pt_multiplier") or 1.0)
         return d
 
@@ -2712,6 +2715,7 @@ class ServerStorage:
         starts_at: float | None = None,
         ends_at: float | None = None,
         active: bool = False,
+        scheduled: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         clean_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", (slug or "").strip()).strip("-")[:64]
@@ -2730,9 +2734,9 @@ class ServerStorage:
                 """
                 INSERT INTO community_events (
                     slug, title, description, weather, time_of_day, tweak_preset,
-                    pt_multiplier, announcement, starts_at, ends_at, active, created_at
+                    pt_multiplier, announcement, starts_at, ends_at, active, scheduled, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(slug) DO UPDATE SET
                     title = excluded.title,
                     description = excluded.description,
@@ -2743,7 +2747,8 @@ class ServerStorage:
                     announcement = excluded.announcement,
                     starts_at = excluded.starts_at,
                     ends_at = excluded.ends_at,
-                    active = excluded.active
+                    active = excluded.active,
+                    scheduled = excluded.scheduled
                 RETURNING *
                 """,
                 (
@@ -2758,6 +2763,7 @@ class ServerStorage:
                     s_at,
                     e_at,
                     1 if active else 0,
+                    1 if scheduled and not active else 0,
                     now,
                 ),
             ).fetchone()
@@ -2778,15 +2784,39 @@ class ServerStorage:
             ).fetchone()
             return self._event_row_to_dict(row) if row is not None else None
 
-    def set_community_event_active(self, event_id: int, active: bool) -> dict[str, Any] | None:
-        with self._lock, self._conn:
-            if active:
-                self._conn.execute("UPDATE community_events SET active = 0 WHERE active = 1")
+    def get_due_community_event(self, now: float) -> dict[str, Any] | None:
+        """The scheduled event that should be running at `now`; the latest start wins."""
+        with self._lock:
             row = self._conn.execute(
-                "UPDATE community_events SET active = ? WHERE id = ? RETURNING *",
-                (1 if active else 0, int(event_id)),
+                "SELECT * FROM community_events WHERE scheduled = 1 AND active = 0 "
+                "AND starts_at <= ? AND ends_at > ? ORDER BY starts_at DESC, id DESC LIMIT 1",
+                (float(now), float(now)),
             ).fetchone()
             return self._event_row_to_dict(row) if row is not None else None
+
+    def set_community_event_active(self, event_id: int, active: bool) -> dict[str, Any] | None:
+        """Start or stop an event. Either way it is no longer waiting for its scheduled start.
+
+        Starting one outside its time window moves the window to now, keeping its length.
+        """
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM community_events WHERE id = ?", (int(event_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            s_at, e_at = float(row["starts_at"]), float(row["ends_at"])
+            if active:
+                self._conn.execute("UPDATE community_events SET active = 0 WHERE active = 1")
+                if not s_at <= now < e_at:
+                    s_at, e_at = now, now + max(1800.0, e_at - s_at)
+            row = self._conn.execute(
+                "UPDATE community_events SET active = ?, scheduled = 0, starts_at = ?, ends_at = ? "
+                "WHERE id = ? RETURNING *",
+                (1 if active else 0, s_at, e_at, int(event_id)),
+            ).fetchone()
+            return self._event_row_to_dict(row)
 
     def delete_community_event(self, event_id: int) -> bool:
         with self._lock, self._conn:

@@ -1196,14 +1196,14 @@ function pickSetupPlat(p) {{
     # ------------------------------------------------------------------
     @router.api_route("/community", methods=["GET", "HEAD"], response_model=None)
     async def community_hub_page(request: Request) -> Response:
-        return _html_page(request, render_community_hub_html(auth_enabled=cfg.admin_auth_enabled))
+        return _html_page(request, render_community_hub_html())
 
     @router.get("/private/community/overview")
     async def private_community_overview() -> dict[str, Any]:
         active_ev = storage.get_active_community_event()
         now = time.time()
         all_evs = storage.list_community_events(limit=20)
-        upcoming = [e for e in all_evs if not e.get("active") and float(e.get("ends_at") or 0) > now]
+        upcoming = [e for e in all_evs if e["scheduled"] and float(e["ends_at"]) > now]
         return {
             "ok": True,
             "active_event": active_ev,

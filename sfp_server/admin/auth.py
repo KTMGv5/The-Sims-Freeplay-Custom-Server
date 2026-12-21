@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from collections import deque
 import html
 import json
 import re
-import threading
-import time
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -15,6 +12,7 @@ from fastapi import Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from sfp_server.config import ServerSettings
+from sfp_server.private.guard import SlidingWindowLimiter
 from sfp_server.storage import ServerStorage
 
 ADMIN_SESSION_COOKIE = "sfp_admin_session"
@@ -67,39 +65,17 @@ class AdminLoginRateLimiter:
     """Sliding-window per-IP login throttle (`max_failures` within `window_sec`)."""
 
     def __init__(self, *, max_failures: int = 5, window_sec: float = 300.0) -> None:
-        self.max_failures = max(1, int(max_failures))
-        self.window_sec = max(10.0, float(window_sec))
-        self._lock = threading.Lock()
-        self._failures: dict[str, deque[float]] = {}
-
-    def _prune_locked(self, ip: str, now: float) -> deque[float]:
-        dq = self._failures.get(ip)
-        if dq is None:
-            dq = deque()
-            self._failures[ip] = dq
-        cutoff = now - self.window_sec
-        while dq and dq[0] < cutoff:
-            dq.popleft()
-        return dq
+        self._limiter = SlidingWindowLimiter(max_events=max_failures, window_sec=max(10.0, float(window_sec)))
 
     def is_blocked(self, ip: str) -> tuple[bool, int]:
-        now = time.time()
-        with self._lock:
-            dq = self._prune_locked(ip or "unknown", now)
-            if len(dq) >= self.max_failures:
-                retry = max(1, int(self.window_sec - (now - dq[0])))
-                return True, retry
-            return False, 0
+        retry = self._limiter.retry_after(ip)
+        return retry > 0, retry
 
     def record_failure(self, ip: str) -> None:
-        now = time.time()
-        with self._lock:
-            dq = self._prune_locked(ip or "unknown", now)
-            dq.append(now)
+        self._limiter.record(ip)
 
     def clear(self, ip: str) -> None:
-        with self._lock:
-            self._failures.pop(ip or "unknown", None)
+        self._limiter.clear(ip)
 
 
 def extract_admin_token_from_headers(headers: Any, cookies: dict[str, str] | None = None) -> str:

@@ -1525,8 +1525,19 @@
             </select>
           </div>
         </div>
+        <div class="split-2" style="margin-top:8px">
+          <div class="col">
+            <label for="ev-start">Start (your local time; empty = now)</label>
+            <input type="datetime-local" id="ev-start" />
+          </div>
+          <div class="col">
+            <label for="ev-hours">Length in Hours</label>
+            <input type="number" min="0.5" max="1440" step="0.5" id="ev-hours" placeholder="48" />
+          </div>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:4px">Start and length also apply to the preset buttons above. A scheduled event replaces one that is already running.</div>
         <div class="btn-row" style="margin-top:10px">
-          <button type="button" class="primary sm" onclick="createCustomEvent()">Launch Custom Event (48h)</button>
+          <button type="button" class="primary sm" onclick="createCustomEvent()">Launch / Schedule Custom Event</button>
         </div>
         <div id="comm-events-list" style="margin-top:12px;font-size:12px">
           <span class="muted">Loading events...</span>
@@ -4103,13 +4114,15 @@ function loadCommunityAdmin() {
         for (var i = 0; i < evs.length; i++) {
           var ev = evs[i];
           var isOn = !!ev.active;
+          var waiting = ev.scheduled && ev.ends_at * 1000 > new Date().getTime();
+          var when = isOn ? (" · ends " + eventTime(ev.ends_at)) : (waiting ? (" · starts " + eventTime(ev.starts_at)) : "");
           rows += '<div class="clearfix" style="padding:6px 0;border-bottom:1px solid #334155">'
-            + '<b>' + esc(ev.title) + '</b> <span class="pill ' + (isOn ? "green" : "slate") + '">' + (isOn ? "LIVE" : "IDLE") + "</span>"
-            + ' <span class="muted">(' + esc(ev.pt_multiplier) + "x PT · " + esc(ev.weather) + ")</span>"
+            + '<b>' + esc(ev.title) + '</b> <span class="pill ' + (isOn ? "green" : (waiting ? "amber" : "slate")) + '">' + (isOn ? "LIVE" : (waiting ? "SCHEDULED" : "IDLE")) + "</span>"
+            + ' <span class="muted">(' + esc(ev.pt_multiplier) + "x PT · " + esc(ev.weather) + ")" + esc(when) + "</span>"
             + '<div class="btn-row" style="float:right">'
               + (isOn
                 ? ('<button type="button" class="sm warn" onclick="endCommunityEvent(' + ev.id + ')">End</button>')
-                : ('<button type="button" class="sm primary" onclick="activateCommunityEvent(' + ev.id + ')">Activate</button>'))
+                : ('<button type="button" class="sm primary" onclick="activateCommunityEvent(' + ev.id + ')">' + (waiting ? "Start now" : "Activate") + '</button>'))
               + '<button type="button" class="sm danger" onclick="deleteCommunityEvent(' + ev.id + ')">Del</button>'
             + "</div></div>";
         }
@@ -4168,34 +4181,52 @@ function loadCommunityAdmin() {
   });
 }
 
-function launchTemplateEvent(tpl) {
-  api("/admin/events", {
-    method: "POST",
-    body: JSON.stringify({ template: tpl, activate_now: true })
-  }, function(err, data) {
+// Reads the start and length fields into body; false (after a message) if the start can't be used.
+function addEventTiming(body) {
+  var raw = document.getElementById("ev-start").value;
+  var hours = parseFloat(document.getElementById("ev-hours").value);
+  if (hours) body.duration_hours = hours;
+  if (raw) {
+    // Built by hand: old browsers read "2026-12-24T18:00" as UTC
+    var p = raw.split(/[^0-9]+/);
+    var t = new Date(+p[0], p[1] - 1, +p[2], +(p[3] || 0), +(p[4] || 0)).getTime();
+    if (isNaN(t)) { toast("Enter the start as YYYY-MM-DD HH:MM", true); return false; }
+    if (t < new Date().getTime()) { toast("The start time has already passed", true); return false; }
+    body.starts_at = t / 1000;
+  }
+  return true;
+}
+
+function submitEvent(body, done) {
+  if (!addEventTiming(body)) return;
+  api("/admin/events", { method: "POST", body: JSON.stringify(body) }, function(err, data) {
     if (err) return toast(err.message, true);
-    toast("Event LIVE: " + ((data && data.event && data.event.title) || tpl));
+    var ev = data.event;
+    toast(ev.scheduled ? ("Scheduled: " + ev.title + ", " + eventTime(ev.starts_at)) : ("Event LIVE: " + ev.title));
+    document.getElementById("ev-start").value = "";
+    if (done) done();
     loadCommunityAdmin();
     loadWorldWeather();
   });
 }
 
+function eventTime(ts) {
+  return new Date(ts * 1000).toLocaleString();
+}
+
+function launchTemplateEvent(tpl) {
+  submitEvent({ template: tpl });
+}
+
 function createCustomEvent() {
-  var t = document.getElementById("ev-title").value;
-  var m = parseFloat(document.getElementById("ev-mult").value || "2.0");
-  var w = document.getElementById("ev-weather").value;
-  var tod = document.getElementById("ev-tod").value;
-  if (!t) return toast("Enter a custom event title", true);
-  api("/admin/events", {
-    method: "POST",
-    body: JSON.stringify({ title: t, pt_multiplier: m, weather: w, time_of_day: tod, activate_now: true })
-  }, function(err, data) {
-    if (err) return toast(err.message, true);
-    document.getElementById("ev-title").value = "";
-    toast("Launched event: " + ((data && data.event && data.event.title) || t));
-    loadCommunityAdmin();
-    loadWorldWeather();
-  });
+  var title = document.getElementById("ev-title");
+  if (!title.value) return toast("Enter a custom event title", true);
+  submitEvent({
+    title: title.value,
+    pt_multiplier: parseFloat(document.getElementById("ev-mult").value || "2.0"),
+    weather: document.getElementById("ev-weather").value,
+    time_of_day: document.getElementById("ev-tod").value
+  }, function() { title.value = ""; });
 }
 
 function activateCommunityEvent(id) {

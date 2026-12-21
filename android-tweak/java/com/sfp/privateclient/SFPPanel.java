@@ -405,6 +405,11 @@ public final class SFPPanel {
         body.addView(buttons(button("Save and test", ACCENT, new Runnable() {
             @Override public void run() {
                 SFPClientBridge.call("syncServerUrlFromActiveInput", new Class<?>[0]);
+                // Newer Android versions block home servers until the player allows local network access
+                if (!SFPClientBridge.serverUrl().startsWith("https://" + SFPClientBridge.PUBLIC_HOST)) {
+                    SFPClientBridge.call("requestLocalNetworkPermission",
+                            new Class<?>[] {android.app.Activity.class, boolean.class}, act, true);
+                }
                 start(ACT_TEST, null, null);
             }
         }), button("Reset SFP button position", LINE, new Runnable() {

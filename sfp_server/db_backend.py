@@ -12,7 +12,7 @@ import re
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 logger = logging.getLogger("sfp.db")
 
@@ -104,7 +104,8 @@ class DBConnection:
         self.db_path = db_path
         self.database_url = (database_url or "").strip()
         self.backend: str = "postgresql" if is_postgres_url(self.database_url) else "sqlite"
-        self._in_tx = False
+        self._tx_depth = 0
+        self._tx_used = False  # a statement has run in the current transaction
 
         if self.backend == "postgresql":
             if psycopg is None:
@@ -135,26 +136,35 @@ class DBConnection:
 
     def __enter__(self) -> "DBConnection":
         self._ensure_pg()
-        self._in_tx = True
-        self._conn.__enter__()
+        if self._tx_depth == 0:
+            self._tx_used = False
+        self._tx_depth += 1
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        # Not psycopg's own `with conn:`, which also closes the connection after every transaction.
+        # As with sqlite3, an inner block commits (or rolls back) everything done so far.
+        self._tx_depth -= 1
+        self._tx_used = False
+        if self.backend == "postgresql" and self._conn.closed:
+            if exc_type is None:
+                raise psycopg.OperationalError("PostgreSQL connection lost before commit")
+            return
+        if exc_type is None:
+            self._conn.commit()
+            return
         try:
-            return self._conn.__exit__(exc_type, exc_val, exc_tb)
-        finally:
-            self._in_tx = False
+            self._conn.rollback()
+        except Exception as exc:
+            logger.warning("Rollback failed: %s", exc)
 
-    def execute(self, sql: str, params: Sequence[Any] | tuple[Any, ...] = ()) -> Any:
+    def _run_pg(self, run: Callable[[Any], Any]) -> Any:
+        """Run `run(connection)`, reconnecting once if the connection dropped and no work would be lost."""
         self._ensure_pg()
-        if self.backend == "sqlite":
-            return self._conn.execute(sql, tuple(params))
-
-        pg_sql = translate_qmark_sql(sql)
         try:
-            return self._conn.execute(pg_sql, tuple(params))
+            res = run(self._conn)
         except (psycopg.OperationalError, psycopg.InterfaceError):
-            if self._in_tx:
+            if self._tx_depth and self._tx_used:
                 raise
             logger.warning("PostgreSQL connection dropped; reconnecting once")
             try:
@@ -162,17 +172,28 @@ class DBConnection:
             except Exception:
                 pass
             self._conn = self._connect_pg()
-            return self._conn.execute(pg_sql, tuple(params))
+            res = run(self._conn)
+        self._tx_used = True
+        return res
+
+    def execute(self, sql: str, params: Sequence[Any] | tuple[Any, ...] = ()) -> Any:
+        if self.backend == "sqlite":
+            return self._conn.execute(sql, tuple(params))
+        pg_sql = translate_qmark_sql(sql)
+        return self._run_pg(lambda conn: conn.execute(pg_sql, tuple(params)))
 
     def executemany(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> Any:
-        self._ensure_pg()
         items = [tuple(p) for p in seq_of_params]
         if self.backend == "sqlite":
             return self._conn.executemany(sql, items)
         pg_sql = translate_qmark_sql(sql)
-        cur = self._conn.cursor()
-        cur.executemany(pg_sql, items)
-        return cur
+
+        def run(conn: Any) -> Any:
+            cur = conn.cursor()
+            cur.executemany(pg_sql, items)
+            return cur
+
+        return self._run_pg(run)
 
     def execute_ddl(self, ddl_script: str) -> None:
         self._ensure_pg()

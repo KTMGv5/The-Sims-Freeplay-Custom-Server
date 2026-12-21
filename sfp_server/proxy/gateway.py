@@ -161,26 +161,6 @@ async def _relay_until_response_done(
         await asyncio.gather(t1, t2, return_exceptions=True)
 
 
-def _inject_forwarded_for(chunk: bytes, client_ip: str) -> bytes:
-    """Inject `X-Forwarded-For` and `Connection: close` into the first HTTP/1.1 request head."""
-    if b"\r\n\r\n" not in chunk:
-        return chunk
-    head, rest = chunk.split(b"\r\n\r\n", 1)
-    lines = head.split(b"\r\n")
-    if not lines or b"HTTP/" not in lines[0]:
-        return chunk
-    filtered = [
-        line
-        for line in lines[1:]
-        if not line.lower().startswith(b"connection:")
-        and not line.lower().startswith(b"x-forwarded-for:")
-    ]
-    if client_ip:
-        filtered.append(f"X-Forwarded-For: {client_ip}".encode("latin-1"))
-    filtered.append(b"Connection: close")
-    return b"\r\n".join([lines[0], *filtered]) + b"\r\n\r\n" + rest
-
-
 async def _forward_http_to_backend(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,

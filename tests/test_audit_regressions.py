@@ -32,7 +32,7 @@ from sfp_server.cdn.sbin import (
 )
 from sfp_server.config import ServerSettings, strip_host_port
 from sfp_server.proxy.dns import GameDnsServer
-from sfp_server.proxy.gateway import _inject_forwarded_for, _is_public_passthrough_target
+from sfp_server.proxy.gateway import _is_public_passthrough_target, _rewrite_proxy_request_head
 from sfp_server.storage import ServerStorage
 from sfp_server.vpn.routes import is_local_or_vpn_client
 from tools.apk_signer import ensure_signing_keypair, sign_apk_v1_v2, verify_apk_v2_signature
@@ -115,7 +115,7 @@ def test_proxy_ssrf_guard_xff_sanitization_and_strip_host_port() -> None:
     asyncio.run(_run())
 
     raw_req = b"GET /test HTTP/1.1\r\nHost: 0036-connect.cloudcell.com\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n"
-    rewritten = _inject_forwarded_for(raw_req, "10.0.0.5")
+    rewritten = _rewrite_proxy_request_head(raw_req, client_ip="10.0.0.5")
     assert b"X-Forwarded-For: 1.2.3.4" not in rewritten
     assert b"X-Forwarded-For: 10.0.0.5\r\n" in rewritten
 

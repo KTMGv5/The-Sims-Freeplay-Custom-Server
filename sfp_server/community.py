@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
 import time
@@ -10,8 +11,10 @@ from typing import Any
 
 from sfp_server.cdn.game_tweaks import (
     BASE_TWEAK_FILES,
+    DEFAULT_TWEAKS_CONFIG,
     GAME_TWEAK_PRESETS,
     apply_game_tweaks_to_datapush,
+    normalize_tweaks_config,
     rebuild_android_v119_weather_datapush,
     set_world_weather,
 )
@@ -217,6 +220,35 @@ def evaluate_achievements(storage: ServerStorage, account_id: int) -> dict[str, 
     }
 
 
+def _event_preset(event: dict[str, Any] | None) -> str:
+    preset = str((event or {}).get("tweak_preset") or "").strip().lower()
+    return preset if preset in GAME_TWEAK_PRESETS else ""
+
+
+def _apply_game_tweaks(cfg: ServerSettings, tweaks: dict[str, Any]) -> None:
+    base_dir = cfg.data_dir / "base_sbins"
+    if not all((base_dir / fn).is_file() for fn in BASE_TWEAK_FILES):
+        return
+    try:
+        base_sbins = {fn: (base_dir / fn).read_bytes() for fn in BASE_TWEAK_FILES}
+        apply_game_tweaks_to_datapush(cfg.assets_dir / "fm-0036", base_sbins, tweaks)
+    except Exception as exc:
+        logger.warning("Failed applying game tweaks for event: %s", exc)
+
+
+def saved_tweaks_config(storage: ServerStorage) -> dict[str, Any]:
+    """The game tweaks chosen in the dashboard. Event presets are applied on top and never saved here."""
+    saved_json = storage.get_all_kv().get("game_tweaks_config")
+    if saved_json:
+        try:
+            parsed = json.loads(saved_json)
+            if isinstance(parsed, dict):
+                return normalize_tweaks_config(parsed)
+        except ValueError:
+            pass
+    return dict(DEFAULT_TWEAKS_CONFIG)
+
+
 def _apply_event_world_effects(
     storage: ServerStorage,
     cfg: ServerSettings,
@@ -244,19 +276,9 @@ def _apply_event_world_effects(
     except Exception as exc:
         logger.warning("Android v119 weather rebuild failed during event activation: %s", exc)
 
-    preset = str(event.get("tweak_preset") or "").strip().lower()
-    if preset and preset in GAME_TWEAK_PRESETS:
-        base_dir = cfg.data_dir / "base_sbins"
-        if all((base_dir / fn).is_file() for fn in BASE_TWEAK_FILES):
-            try:
-                base_sbins = {fn: (base_dir / fn).read_bytes() for fn in BASE_TWEAK_FILES}
-                apply_game_tweaks_to_datapush(
-                    cfg.assets_dir / "fm-0036",
-                    base_sbins,
-                    GAME_TWEAK_PRESETS[preset],
-                )
-            except Exception as exc:
-                logger.warning("Failed applying preset %s for event: %s", preset, exc)
+    preset = _event_preset(event)
+    if preset:
+        _apply_game_tweaks(cfg, GAME_TWEAK_PRESETS[preset])
 
     msg = str(event.get("announcement") or "").strip()
     if announce and msg:
@@ -274,9 +296,12 @@ def activate_event(
     *,
     announce: bool = True,
 ) -> dict[str, Any] | None:
+    previous = storage.get_active_community_event()
     ev = storage.set_community_event_active(int(event_id), True)
     if ev is None:
         return None
+    if _event_preset(previous) and not _event_preset(ev):
+        _apply_game_tweaks(cfg, saved_tweaks_config(storage))
     _apply_event_world_effects(storage, cfg, ev, announce=announce)
     return ev
 
@@ -296,8 +321,10 @@ def end_event(
         rebuild_android_v119_weather_datapush(
             cfg.assets_dir, cfg.data_dir / "base_sbins", ww_state
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Android v119 weather rebuild failed when an event ended: %s", exc)
+    if _event_preset(ev):
+        _apply_game_tweaks(cfg, saved_tweaks_config(storage))
     return ev
 
 
@@ -312,23 +339,18 @@ def get_active_pt_multiplier(storage: ServerStorage) -> float:
 
 
 def sync_active_community_events(storage: ServerStorage, cfg: ServerSettings) -> dict[str, Any] | None:
-    """Auto-end expired events and auto-activate due scheduled events."""
+    """Start a scheduled event when it is due (replacing a running one), or end the running one on time."""
     now = time.time()
+    due = storage.get_due_community_event(now)
+    if due is not None:
+        started = activate_event(storage, cfg, int(due["id"]))
+        logger.info("Started scheduled community event: %s", due["slug"])
+        return {"action": "started", "event": started}
     active_ev = storage.get_active_community_event()
-    if active_ev is not None and float(active_ev.get("ends_at") or 0) <= now:
+    if active_ev is not None and float(active_ev["ends_at"]) <= now:
         ended = end_event(storage, cfg, int(active_ev["id"]))
-        logger.info("Auto-ended expired community event: %s", active_ev.get("slug"))
+        logger.info("Ended expired community event: %s", active_ev["slug"])
         return {"action": "ended", "event": ended}
-
-    if active_ev is None:
-        events = storage.list_community_events(limit=25)
-        for ev in events:
-            s_at = float(ev.get("starts_at") or 0)
-            e_at = float(ev.get("ends_at") or 0)
-            if not ev.get("active") and s_at <= now < e_at and ev.get("created_at") == ev.get("starts_at"):
-                started = activate_event(storage, cfg, int(ev["id"]), announce=True)
-                logger.info("Auto-activated scheduled community event: %s", ev.get("slug"))
-                return {"action": "started", "event": started}
     return None
 
 
@@ -342,7 +364,7 @@ def touch_architect_manifest_if_present(cfg: ServerSettings) -> None:
             pass
 
 
-def render_community_hub_html(*, auth_enabled: bool = True) -> str:
+def render_community_hub_html() -> str:
     """Return strict-ES5 Material 3 Dark Community Hub portal (`/community`)."""
     return """<!DOCTYPE html>
 <html lang="en">

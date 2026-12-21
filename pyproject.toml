@@ -8,7 +8,9 @@ dependencies = [
     "uvicorn[standard]>=0.30.0",
     "pydantic-settings>=2.4.0",
     "cryptography>=43.0.0",
+    "psycopg[binary]>=3.2.0",
     "Pillow>=10.0.0",
+    "lz4>=4.3.0",
     "texture2ddecoder>=1.0.5",
 ]
 

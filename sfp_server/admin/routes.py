@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from sfp_server.community import (
     activate_event,
     end_event,
     evaluate_achievements,
+    saved_tweaks_config,
     touch_architect_manifest_if_present,
 )
 from sfp_server.admin.auth import (
@@ -32,7 +34,6 @@ from sfp_server.admin.auth import (
 )
 from sfp_server.cdn.game_tweaks import (
     BASE_TWEAK_FILES,
-    DEFAULT_TWEAKS_CONFIG,
     GAME_TWEAK_PRESETS,
     _read_manifest_meta,
     apply_game_tweaks_to_datapush,
@@ -250,7 +251,8 @@ class CommunityEventCreateRequest(BaseModel):
     tweak_preset: str = ""
     pt_multiplier: float = 1.0
     announcement: str = ""
-    duration_hours: float = 48.0
+    duration_hours: float | None = None  # default: the template's, else 48
+    starts_at: float | None = None  # Unix time; in the future: the event starts by itself then
     activate_now: bool = True
 
 
@@ -1175,17 +1177,6 @@ def create_admin_router(
                         pass
         return {"deleted": removed}
 
-    def _saved_tweaks_config() -> dict[str, Any]:
-        saved_json = storage.get_all_kv().get("game_tweaks_config")
-        if saved_json:
-            try:
-                parsed = json.loads(saved_json)
-                if isinstance(parsed, dict):
-                    return normalize_tweaks_config(parsed)
-            except ValueError:
-                pass
-        return dict(DEFAULT_TWEAKS_CONFIG)
-
     @router.get("/admin/game-tweaks")
     async def get_game_tweaks() -> dict[str, Any]:
         report: dict[str, Any] | None = None
@@ -1196,7 +1187,7 @@ def create_admin_router(
             except ValueError:
                 report = None
         return {
-            "config": _saved_tweaks_config(),
+            "config": saved_tweaks_config(storage),
             "presets": GAME_TWEAK_PRESETS,
             "base_sbins_ready": _base_sbins_ready(),
             "manifest_data_push_id": _manifest_push_id(),
@@ -1206,7 +1197,7 @@ def create_admin_router(
     @router.post("/admin/game-tweaks")
     async def update_game_tweaks(body: GameTweaksUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
-        current_cfg = _saved_tweaks_config()
+        current_cfg = saved_tweaks_config(storage)
         req_preset = str(updates.get("preset") or "").strip().lower()
         cur_preset = str(current_cfg.get("preset") or "").strip().lower()
         if req_preset in GAME_TWEAK_PRESETS and (req_preset != cur_preset or set(updates.keys()) == {"preset"}):
@@ -1630,24 +1621,31 @@ def create_admin_router(
         now = time.time()
         if tpl is not None:
             title = body.title.strip() or tpl["title"]
-            slug = body.slug.strip() or f"{body.template.strip().lower()}-{int(now)}"
+            slug = body.slug.strip() or f"{body.template.strip().lower()}-{int(now)}-{secrets.token_hex(2)}"
             desc = body.description.strip() or tpl["description"]
             weather = body.weather if body.weather != "auto" else tpl["weather"]
             tod = body.time_of_day if body.time_of_day != "auto" else tpl["time_of_day"]
             tweak_preset = body.tweak_preset or tpl["tweak_preset"]
             mult = body.pt_multiplier if body.pt_multiplier > 1.0 else tpl["pt_multiplier"]
             ann = body.announcement.strip() or tpl["announcement"]
-            dur_h = max(0.5, float(body.duration_hours or tpl["default_duration_hours"]))
+            dur_h = float(body.duration_hours or tpl["default_duration_hours"])
         else:
             title = body.title.strip()
-            slug = body.slug.strip() or f"custom-{int(now)}"
+            slug = body.slug.strip() or f"custom-{int(now)}-{secrets.token_hex(2)}"
             desc = body.description.strip()
             weather = body.weather
             tod = body.time_of_day
             tweak_preset = body.tweak_preset
             mult = body.pt_multiplier
             ann = body.announcement.strip()
-            dur_h = max(0.5, float(body.duration_hours or 48.0))
+            dur_h = float(body.duration_hours or 48.0)
+        if not 0.5 <= dur_h <= 24 * 60:
+            raise HTTPException(status_code=400, detail="An event can last from half an hour to 60 days")
+        starts_at = now if body.starts_at is None else body.starts_at
+        if not now - 3600 <= starts_at <= now + 366 * 86400:
+            raise HTTPException(status_code=400, detail="The start time must be within the next year")
+        scheduled = starts_at > now
+        starts_at = max(starts_at, now)
         try:
             ev = storage.create_community_event(
                 slug=slug,
@@ -1658,13 +1656,13 @@ def create_admin_router(
                 tweak_preset=tweak_preset,
                 pt_multiplier=mult,
                 announcement=ann,
-                starts_at=now,
-                ends_at=now + dur_h * 3600.0,
-                active=False,
+                starts_at=starts_at,
+                ends_at=starts_at + dur_h * 3600.0,
+                scheduled=scheduled,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if body.activate_now:
+        if body.activate_now and not scheduled:
             ev = await asyncio.to_thread(activate_event, storage, cfg, int(ev["id"])) or ev
         return {"ok": True, "event": ev}
 
@@ -1684,6 +1682,9 @@ def create_admin_router(
 
     @router.delete("/admin/events/{event_id}")
     async def admin_delete_event(event_id: int) -> dict[str, Any]:
+        active_ev = storage.get_active_community_event()
+        if active_ev is not None and int(active_ev["id"]) == event_id:
+            await asyncio.to_thread(end_event, storage, cfg, event_id)  # undo its weather and game tweaks
         if not storage.delete_community_event(event_id):
             raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
         return {"ok": True, "deleted": True, "event_id": event_id}

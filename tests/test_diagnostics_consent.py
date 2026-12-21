@@ -116,6 +116,17 @@ def test_core_diagnostics_are_opt_in() -> None:
     assert '#import "SFPProfiler.h"' in core
 
 
+def test_legacy_crash_reports_are_opt_in() -> None:
+    src = (REPO / "tweak" / "legacy" / "SFPPrivateLegacy.m").read_text(encoding="utf-8")
+    assert '@"sfp_diagnostics_consent"' in src  # same setting as the iOS 8+ tweak
+    assert "return [[NSUserDefaults standardUserDefaults] boolForKey:kSFPPrefDiagnosticsConsent];" in src
+    assert "if (sSFPCrashUploadInFlight || sSFPCrashUploadDone || ![self diagnosticsEnabled]) return;" in src
+    assert "if ([self diagnosticsEnabled]) [self uploadPendingCrashReports];" in src
+    assert '[NSNumber numberWithBool:YES], @"consent",' in src
+    assert '@"/private/diagnostics/consent"' in src and "up to 30 days" in src
+    assert "case SFPRowDiag:" in src
+
+
 def test_profiler_avoids_unexported_libc_calls() -> None:
     """The armv7 libSystem stub in this SDK lacks memcpy/memset/strncmp: linking fails if used."""
     src = (REPO / "tweak" / "SFPProfiler.h").read_text(encoding="utf-8")

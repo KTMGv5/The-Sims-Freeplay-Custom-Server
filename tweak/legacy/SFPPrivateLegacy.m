@@ -1137,7 +1137,7 @@ static void SFPInstallCrashHandlers(void) {
 typedef void (^SFPJSONCallback)(NSDictionary *json, NSError *error);
 typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 
-@interface SFPPrivateManager : NSObject {
+@interface SFPPrivateManager : NSObject <UIAlertViewDelegate> {
     NSString *_serverURL;
     NSString *_authToken;
     NSInteger _accountID;
@@ -1220,6 +1220,9 @@ typedef void (^SFPLoginDoneBlock)(BOOL loggedIn);
 - (void)savePillNormalizedPosition;
 - (void)resetHUDPillPosition;
 - (void)uploadPendingCrashReports;
+- (BOOL)diagnosticsEnabled;
+- (void)setDiagnosticsEnabled:(BOOL)enabled;
+- (void)askDiagnosticsConsentIfNeeded;
 - (NSString *)devDeviceIdentifier;
 @end
 
@@ -1495,6 +1498,9 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
             if (done) {
                 done(YES);
             }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[SFPPrivateManager shared] askDiagnosticsConsentIfNeeded];
+            });
         }];
     }];
 }
@@ -1525,7 +1531,7 @@ static NSString *SFPLoginPrehash(NSString *username, NSString *password) {
 typedef enum {
     SFPRowAccount, SFPRowPoints, SFPRowSignIn, SFPRowSync, SFPRowLogOut,
     SFPRowFPS, SFPRowTurbo, SFPRowVRAM, SFPRowScale,
-    SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill,
+    SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill, SFPRowDiag,
     SFPRowServer, SFPRowWeather, SFPRowDLC, SFPRowCatalog, SFPRowVersion
 } SFPPanelRow;
 
@@ -1577,12 +1583,12 @@ static NSArray *SFPRows(int n, const SFPPanelRow *rows) {
     const SFPPanelRow acctIn[] = { SFPRowAccount, SFPRowPoints, SFPRowSync, SFPRowSignIn, SFPRowLogOut };
     const SFPPanelRow acctOut[] = { SFPRowAccount, SFPRowSignIn };
     const SFPPanelRow perf[] = { SFPRowFPS, SFPRowTurbo, SFPRowVRAM, SFPRowScale };
-    const SFPPanelRow tools[] = { SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill };
+    const SFPPanelRow tools[] = { SFPRowFixUpdate, SFPRowResetPill, SFPRowHidePill, SFPRowDiag };
     const SFPPanelRow about[] = { SFPRowServer, SFPRowWeather, SFPRowDLC, SFPRowCatalog, SFPRowVersion };
     BOOL retina = SFPGetNativeScreenScale() > 1.25f;
     [_sections release];
     _sections = [[NSArray alloc] initWithObjects:(in ? SFPRows(5, acctIn) : SFPRows(2, acctOut)),
-                 SFPRows(retina ? 4 : 3, perf), SFPRows(3, tools), SFPRows(5, about), nil];
+                 SFPRows(retina ? 4 : 3, perf), SFPRows(4, tools), SFPRows(5, about), nil];
     [_table reloadData];
 }
 
@@ -1680,6 +1686,7 @@ static NSString *SFPModeText(int mode, BOOL effective) {
         case SFPRowFixUpdate: t = @"Fix Stuck Update"; break;
         case SFPRowResetPill: t = @"Reset Button Position"; break;
         case SFPRowHidePill:  t = @"Hide Button Until Restart"; break;
+        case SFPRowDiag:      t = @"Send crash reports"; d = [m diagnosticsEnabled] ? @"On" : @"Off"; break;
         case SFPRowServer:    t = @"Change Server"; d = [m serverURL]; break;
         case SFPRowWeather:   tap = NO; t = @"Weather"; d = [SFPServerWeatherDisplayText() stringByReplacingOccurrencesOfString:@"World Weather: " withString:@""]; break;
         case SFPRowDLC:       tap = NO; t = @"Game update"; d = SFPHasDownloadedDataPushDLC() ? @"Ready" : @"Pending"; break;
@@ -1765,6 +1772,10 @@ static NSString *SFPModeText(int mode, BOOL effective) {
         case SFPRowResetPill:
             [m resetHUDPillPosition];
             [self note:@"Button moved back to the top right"];
+            break;
+        case SFPRowDiag:
+            [m setDiagnosticsEnabled:![m diagnosticsEnabled]];
+            [self note:[m diagnosticsEnabled] ? @"Crash reports on: thank you!" : @"Crash reports off: server copies deleted"];
             break;
         case SFPRowHidePill:
             [m hideHUDPill];
@@ -2369,6 +2380,7 @@ static volatile BOOL sSFPCrashUploadDone = NO;
         }
 
         NSDictionary *payload = [NSDictionary dictionaryWithObjectsAndKeys:
+            [NSNumber numberWithBool:YES], @"consent",
             source, @"source",
             filename, @"filename",
             [NSString stringWithUTF8String:sDeviceModel], @"device_model",
@@ -2411,8 +2423,51 @@ static volatile BOOL sSFPCrashUploadDone = NO;
     });
 }
 
+// Crash reports: nothing is sent until the player agrees (asked once after signing in; panel row).
+// Same setting and server endpoint as the iOS 8+ tweak; turning it off deletes the server's copies.
+static NSString *const kSFPPrefDiagnosticsConsent = @"sfp_diagnostics_consent";
+static UIAlertView *sSFPDiagAlert = nil;
+
+- (BOOL)diagnosticsEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kSFPPrefDiagnosticsConsent];
+}
+
+- (void)setDiagnosticsEnabled:(BOOL)enabled {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:enabled forKey:kSFPPrefDiagnosticsConsent];
+    [ud synchronize];
+    if ([self isLoggedIn]) {
+        NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                              [NSNumber numberWithBool:enabled], @"enabled",
+                              @SFP_TWEAK_VERSION, @"tweak_version", nil];
+        [self requestPath:@"/private/diagnostics/consent" method:@"POST" body:body completion:nil];
+    }
+    if (enabled) {
+        sSFPCrashUploadDone = NO;
+        [self uploadPendingCrashReports];
+    }
+}
+
+- (void)askDiagnosticsConsentIfNeeded {
+    if (sSFPDiagAlert || ![self isLoggedIn] ||
+        [[NSUserDefaults standardUserDefaults] objectForKey:kSFPPrefDiagnosticsConsent] != nil) return;
+    sSFPDiagAlert = [[UIAlertView alloc] initWithTitle:@"Help fix crashes?"
+        message:@"Send crash reports to this server, linked to your account. They are used only to fix bugs, "
+                @"kept up to 30 days, and you can turn this off any time in the SFP menu, which also deletes "
+                @"what was sent."
+        delegate:self cancelButtonTitle:@"No Thanks" otherButtonTitles:@"Send Reports", nil];
+    [sSFPDiagAlert show];
+}
+
+- (void)alertView:(UIAlertView *)av didDismissWithButtonIndex:(NSInteger)i {
+    if (av != sSFPDiagAlert) return;
+    [sSFPDiagAlert autorelease];
+    sSFPDiagAlert = nil;
+    [self setDiagnosticsEnabled:(i != av.cancelButtonIndex)];
+}
+
 - (void)uploadPendingCrashReports {
-    if (sSFPCrashUploadInFlight || sSFPCrashUploadDone) return;
+    if (sSFPCrashUploadInFlight || sSFPCrashUploadDone || ![self diagnosticsEnabled]) return;
     sSFPCrashUploadInFlight = YES;
     NSArray *sentSnapshot = [[NSUserDefaults standardUserDefaults] arrayForKey:@"sfp_uploaded_apple_crashes"] ?: [NSArray array];
     NSArray *alreadySent = [[NSArray alloc] initWithArray:sentSnapshot];
@@ -2521,7 +2576,8 @@ static volatile BOOL sSFPCrashUploadDone = NO;
     }
     if (!sSFPCrashUploadDone && !sSFPCrashUploadInFlight) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self uploadPendingCrashReports];
+            if ([self diagnosticsEnabled]) [self uploadPendingCrashReports];
+            else [self askDiagnosticsConsentIfNeeded];
         });
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

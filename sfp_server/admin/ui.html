@@ -1252,12 +1252,7 @@
         </div>
       </div>
       <div id="v119-exp-stats" class="muted" style="font-size:12.5px;margin-top:6px">Loading v119 export catalog...</div>
-      <div class="split-2" style="margin-top:12px">
-        <div class="col">
-          <label for="v119-music-sel">Stream 39 New v119 Soundtrack Tracks</label>
-          <select id="v119-music-sel" onchange="previewV119Track()"></select>
-          <audio id="v119-audio-player" controls="controls" style="width:100%;margin-top:8px"></audio>
-        </div>
+      <div style="margin-top:12px">
         <div class="col">
           <label>Top Compatible v119 Architect Houses (912 Total)</label>
           <div class="table-wrap" style="max-height:220px;overflow-y:auto">
@@ -3022,29 +3017,6 @@ function loadV119Exports() {
       }
     }
   });
-  api("/private/soundpacks", function(err, sdata) {
-    var sel = document.getElementById("v119-music-sel");
-    if (!sel || err || !sdata) return;
-    var tracks = sdata.tracks || [];
-    if (!tracks.length) {
-      sel.innerHTML = '<option value="">No server music tracks found</option>';
-      return;
-    }
-    var opts = "";
-    for (var i = 0; i < tracks.length; i++) {
-      var t = tracks[i];
-      opts += '<option value="' + esc(t.stream_url || t.download_url || "") + '">' + esc(t.title || t.filename) + " (" + Math.round((t.size_bytes || 0) / 1024) + " KB)</option>";
-    }
-    sel.innerHTML = opts;
-    previewV119Track();
-  });
-}
-
-function previewV119Track() {
-  var sel = document.getElementById("v119-music-sel");
-  var aud = document.getElementById("v119-audio-player");
-  if (!sel || !aud) return;
-  if (sel.value) aud.src = sel.value;
 }
 
 function openEditUserModal(memberId) {

@@ -14,8 +14,8 @@ How it all works inside is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Device | Game | How it is installed | Status |
 | --- | --- | --- | --- |
-| iOS 8.0+ jailbroken (`armv7`) | `5.26.1` | **Core** + **Addons** packages from Cydia | Stable (`2.7.3`) |
-| iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package from Cydia | Working (`1.9.4`); tested on an iPhone 3GS |
+| iOS 8.0+ jailbroken (`armv7`) | `5.26.1` | **Core** + **Addons** packages from Cydia | Stable (`2.7.4`) |
+| iOS 5.1.1 – 7.1.2 jailbroken | `5.26.1` | One legacy package from Cydia | Working (`1.9.5`); `1.9.4` tested on an iPhone 3GS |
 | Android 9+ | `119.0.286149` | Patched APK; the SFP client then updates itself | Working |
 | iPhone/iPad on iOS 15+, no jailbreak | `119.0.286149` | IPA you build and sign with your own Apple ID | Working; tested on one iPhone so far |
 

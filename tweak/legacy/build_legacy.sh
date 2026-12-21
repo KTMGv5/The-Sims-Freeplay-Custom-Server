@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="${1:-$PROJECT_ROOT/data/tweak}"
-LEGACY_VER="1.9.4"
+LEGACY_VER="1.9.5"
 
 THEOS="${THEOS:-$HOME/theos}"
 TOOLCHAIN="$THEOS/toolchain/linux/iphone"

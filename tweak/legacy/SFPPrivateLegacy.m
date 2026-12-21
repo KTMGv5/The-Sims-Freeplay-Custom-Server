@@ -44,7 +44,7 @@
 #import <time.h>
 #import <unistd.h>
 
-#define SFP_TWEAK_VERSION "1.9.3"
+#define SFP_TWEAK_VERSION "1.9.4"
 
 static void SFPRequestWeatherReapply(void);
 
